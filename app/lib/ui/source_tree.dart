@@ -287,6 +287,8 @@ class _SourceTile extends StatelessWidget {
       ),
       title: Text(
         '${source.name}${duplicatedName ? ' ·#${_shortSourceId(source.sourceId)}' : ''}',
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 13),
       ),
       subtitle: compact

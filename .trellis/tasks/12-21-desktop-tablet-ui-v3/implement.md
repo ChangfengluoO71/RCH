@@ -25,3 +25,4 @@
 - 按用户选择“先窄栏试试”：`tabletSinglePane`（600–839dp，含竖屏）改用 `WindowsWorkspaceRail` 72dp 窄栏 + 弹出完整导航/书源面板（touchTargets 保持 48dp），`tabletTwoPane` 横屏保留 260dp 常驻触控侧栏。
 - 新增回归：Android tablet 竖屏 667×1067dp 下显示窄栏、无 `NavigationBar`/无常驻 `SourceTreePanel`，点开窄栏可见“阅读统计/设置”。
 - 验证：`adaptive_desktop_tablet_ui_test` 16 项及相关 39 项 Flutter 测试通过；`flutter analyze --no-pub` 无问题。
+- 侧栏书源标题限制 2 行并省略，避免长路径在 230dp 侧栏/飞层中占 5 行。

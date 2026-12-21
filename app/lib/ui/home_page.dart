@@ -23,6 +23,10 @@ import 'package:app/theme/system_dynamic_color_scope.dart';
 import 'package:app/theme/window_material_scope.dart';
 import 'package:app/ui/book_detail_page.dart';
 import 'package:app/ui/book_navigation.dart';
+import 'package:app/ui/wide_continue_reading.dart';
+import 'package:app/ui/adaptive_search_scope.dart';
+import 'package:app/ui/adaptive_library_shell.dart';
+import 'package:app/ui/windows_workspace_rail.dart';
 import 'package:app/ui/backup_panel.dart';
 import 'package:app/ui/cache_manager.dart';
 import 'package:app/ui/cloud115_folder_picker.dart';
@@ -30,6 +34,7 @@ import 'package:app/ui/cloud115_qr_scan.dart';
 import 'package:app/ui/quark_qr_scan.dart';
 import 'package:app/ui/comic_cover.dart';
 import 'package:app/ui/common.dart';
+import 'package:app/ui/desktop_home_task_lane.dart';
 import 'package:app/ui/eh_auto_scrape_panel.dart';
 import 'package:app/store/eh_subscription_store.dart';
 import 'package:app/store/eh_torrent_summary.dart';
@@ -42,13 +47,17 @@ import 'package:app/ui/remote_scan_status.dart';
 import 'package:app/ui/source_browser.dart';
 import 'package:app/ui/source_tree.dart';
 import 'package:app/ui/sync_panel.dart';
+import 'package:app/ui/tablet_home_viewport.dart';
+import 'package:app/ui/tablet_sidebar_presentation.dart';
 import 'package:app/ui/sftp_host_key_dialog.dart';
 import 'package:app/ui/scrape_panel.dart';
 import 'package:app/ui/update_panel.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:app/ui/rch_overlay.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show HitTestResult;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderBox, RendererBinding;
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -75,7 +84,17 @@ class _SettingsCategorySpec {
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key}) : _layoutFixtureTags = null;
+
+  /// Exercise the real Home layout with only in-memory completion names.
+  @visibleForTesting
+  const HomePage.forLayoutTesting({
+    super.key,
+    required List<String> tagNames,
+  }) : _layoutFixtureTags = tagNames;
+
+  final List<String>? _layoutFixtureTags;
+
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -88,6 +107,14 @@ class _HomePageState extends State<HomePage> {
   final Set<String> _tags = {}; // 已完成的标签
   String _tagDraft = ''; // 正在输入的标签片段（#后文字）
   final TextEditingController _searchCtrl = TextEditingController();
+  final _scrollingSearchKey = GlobalKey();
+  final _tabletSearchKey = GlobalKey(debugLabel: 'tablet sidebar search');
+  final _scrollingSearchFocus = FocusNode(debugLabel: 'scrolling sidebar search');
+  final _stationaryHomeSearchFocus = FocusNode(debugLabel: 'Windows Home search');
+  final _stationaryHomeSearchKey = GlobalKey(debugLabel: 'Windows Home search');
+  final _windowsHeaderMenu = MenuController();
+  FocusManager? _homeSearchShortcutManager;
+  ModalRoute<dynamic>? _homeSearchShortcutRoute;
   final PageStorageBucket _compactPageStorageBucket = PageStorageBucket();
   bool _globalMode = false; // false=筛选当前视图, true=跨书源搜索
   bool _compactRecentSearchOpen = false;
@@ -96,6 +123,7 @@ class _HomePageState extends State<HomePage> {
   bool _compactTagSearchOpen = false;
   String _compactTagQuery = '';
   String _compactTagSort = 'count';
+  String? _windowsTagSort;
   final TextEditingController _compactTagSearchCtrl = TextEditingController();
   final ValueNotifier<int> _globalCount = ValueNotifier<int>(0);
   String? _detailTag;
@@ -127,8 +155,14 @@ class _HomePageState extends State<HomePage> {
       TagRepository.instance,
     ]);
     LibraryStore.instance.addListener(_onLayoutSettingsChanged);
-    LibraryStore.instance.load();
-    _scheduleUpdateCheck();
+    if (_supportsHomeSearchShortcut) {
+      _homeSearchShortcutManager = FocusManager.instance;
+      _homeSearchShortcutManager!.addLateKeyEventHandler(_handleHomeSearchShortcut);
+    }
+    if (widget._layoutFixtureTags == null) {
+      LibraryStore.instance.load();
+      _scheduleUpdateCheck();
+    }
   }
 
   /// 启动后静默检查一次更新；发现新版本时用 SnackBar 提示。
@@ -164,7 +198,79 @@ class _HomePageState extends State<HomePage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (_homeSearchShortcutManager != null) {
+      _homeSearchShortcutRoute = ModalRoute.of(context);
+    }
     _syncOrientation();
+  }
+
+  bool get _supportsHomeSearchShortcut =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+
+  bool get _usesWindowsWorkspace =>
+      _supportsHomeSearchShortcut &&
+      LibraryStore.instance.settings.tabletLayout != 'mobile';
+
+  bool get _usesCompactHomeSearch =>
+      !_usesWindowsWorkspace && isCompact(context);
+
+  KeyEventResult _handleHomeSearchShortcut(KeyEvent event) {
+    final keyboard = HardwareKeyboard.instance;
+    if (!mounted ||
+        !_supportsHomeSearchShortcut ||
+        _homeSearchShortcutRoute?.isCurrent != true ||
+        _windowsHeaderMenu.isOpen ||
+        event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.keyF ||
+        !keyboard.isControlPressed ||
+        keyboard.isAltPressed ||
+        keyboard.isMetaPressed ||
+        keyboard.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    final stationary = _stationaryHomeSearchKey.currentContext;
+    final scrolling = stationary == null;
+    final field = stationary ?? _scrollingSearchKey.currentContext;
+    final node = scrolling ? _scrollingSearchFocus : _stationaryHomeSearchFocus;
+    if (field == null ||
+        !field.mounted ||
+        !node.canRequestFocus ||
+        !identical(ModalRoute.of(field), _homeSearchShortcutRoute)) {
+      return KeyEventResult.ignored;
+    }
+
+    // Never take focus from another active text editor in the Home route.
+    final focused = FocusManager.instance.primaryFocus;
+    final focusedContext = focused?.context;
+    if (!identical(focused, node) &&
+        focusedContext != null &&
+        focusedContext.mounted &&
+        (focusedContext.widget is EditableText ||
+            focusedContext.findAncestorWidgetOfExactType<EditableText>() !=
+                null ||
+            focusedContext.findAncestorWidgetOfExactType<TextField>() != null)) {
+      return KeyEventResult.ignored;
+    }
+
+    final box = field.findRenderObject();
+    final view = View.maybeOf(field);
+    if (box is! RenderBox ||
+        !box.attached ||
+        !box.hasSize ||
+        box.size.isEmpty ||
+        view == null) {
+      return KeyEventResult.ignored;
+    }
+    final center = box.localToGlobal(box.size.center(Offset.zero));
+    if (!center.isFinite) return KeyEventResult.ignored;
+    final result = HitTestResult();
+    RendererBinding.instance.hitTestInView(result, center, view.viewId);
+    if (!result.path.any((entry) => identical(entry.target, box))) {
+      return KeyEventResult.ignored;
+    }
+
+    node.requestFocus();
+    return KeyEventResult.handled;
   }
 
   void _onLayoutSettingsChanged() {
@@ -180,6 +286,9 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     LibraryStore.instance.removeListener(_onLayoutSettingsChanged);
+    _homeSearchShortcutManager?.removeLateKeyEventHandler(_handleHomeSearchShortcut);
+    _stationaryHomeSearchFocus.dispose();
+    _scrollingSearchFocus.dispose();
     _searchCtrl.dispose();
     _compactTagSearchCtrl.dispose();
     super.dispose();
@@ -236,14 +345,14 @@ class _HomePageState extends State<HomePage> {
     } else {
       _tagDraft = '';
     }
-    if (isCompact(context) && _section == 'recent') {
+    if (_usesCompactHomeSearch && _section == 'recent') {
       _compactRecentQuery = raw;
       _compactRecentGlobalSearch = _globalMode;
     }
     setState(() {});
   }
 
-  void _onTapCompletion(String tag) {
+  void _onTapCompletion(String tag, {bool revealSidebarSearch = false}) {
     final text = _searchCtrl.text;
     final lastHash = text.lastIndexOf('#');
     final before = text.substring(0, lastHash);
@@ -252,6 +361,56 @@ class _HomePageState extends State<HomePage> {
       offset: _searchCtrl.text.length,
     );
     _onSearch(_searchCtrl.text);
+    if (revealSidebarSearch) _restoreScrolledSearchAfterCompletion();
+  }
+
+  void _restoreScrolledSearchAfterCompletion() {
+    final field = _scrollingSearchKey.currentContext;
+    if (!mounted ||
+        field == null ||
+        !field.mounted ||
+        ModalRoute.of(field)?.isCurrent != true ||
+        !_scrollingSearchFocus.canRequestFocus) {
+      return;
+    }
+
+    // A mouse click on a completion can move focus away from the input.
+    // Restore it only for this action, not when an overlay closes or navigates.
+    _scrollingSearchFocus.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !field.mounted ||
+          !identical(_scrollingSearchKey.currentContext, field) ||
+          !_scrollingSearchFocus.hasFocus ||
+          ModalRoute.of(field)?.isCurrent != true) {
+        return;
+      }
+      unawaited(Scrollable.ensureVisible(field, duration: Duration.zero));
+    });
+  }
+
+  void _revealTabletSearchAfterCompletion() {
+    final field = _tabletSearchKey.currentContext;
+    if (!mounted || field == null || !field.mounted) return;
+    final route = ModalRoute.of(field);
+    if (route == null || !route.isCurrent) return;
+    final viewportSize = MediaQuery.sizeOf(field);
+    final selectedText = _searchCtrl.text;
+
+    // Touch and pointer focus remain under the existing client policy. Only
+    // reveal the live field if the same Home and viewport still own the pick.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !field.mounted ||
+          !identical(_tabletSearchKey.currentContext, field) ||
+          !route.isCurrent ||
+          !identical(ModalRoute.of(field), route) ||
+          MediaQuery.sizeOf(field) != viewportSize ||
+          _searchCtrl.text != selectedText) {
+        return;
+      }
+      unawaited(Scrollable.ensureVisible(field, duration: Duration.zero));
+    });
   }
 
   void _onRemoveTag(String tag) {
@@ -266,18 +425,220 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) => AnimatedBuilder(
     animation: LibraryStore.instance,
     builder: (c, _) {
-      if (isCompact(c)) return _buildCompactShell();
+      final profile = resolveLayoutProfile(c);
+      if (_usesWindowsWorkspace) {
+        final media = MediaQuery.of(c);
+        final usable = Size(
+          media.size.width - media.padding.horizontal,
+          media.size.height - media.padding.vertical,
+        );
+        final shell = resolveAdaptiveLibraryShell(
+          platform: TargetPlatform.windows,
+          tabletProfile: false,
+          web: false,
+          usableWindow: usable,
+          displayFeaturesKnownSafe: media.displayFeatures.isEmpty,
+        );
+        if (shell != AdaptiveLibraryShell.legacy) {
+          return _buildWindowsWorkspace(c, usable, shell);
+        }
+      }
+      if (profile.compact) return _buildCompactShell();
       return Scaffold(
-        body: Row(
-          children: [
-            _buildSidebar(),
-            const VerticalDivider(width: 1),
-            Expanded(child: _buildContent()),
-          ],
+        body: TabletHomeViewport(
+          profile: profile,
+          child: Row(
+            children: [
+              _buildWideNavigation(c),
+              const VerticalDivider(width: 1),
+              Expanded(
+                child: DesktopHomeTaskLane(
+                  windows: !kIsWeb &&
+                      defaultTargetPlatform == TargetPlatform.windows,
+                  child: _buildContent(),
+                ),
+              ),
+            ],
+          ),
         ),
       );
     },
   );
+
+  Widget _buildWindowsWorkspace(
+    BuildContext context,
+    Size usable,
+    AdaptiveLibraryShell shell,
+  ) {
+    final header = shell == AdaptiveLibraryShell.windowsHeader;
+    // Only navigation moves when a Windows window docks or resizes. Keep the
+    // workspace at the same element slot across all three presentations.
+    return Scaffold(
+      body: Column(
+        children: [
+          header ? _buildWindowsHeader(context, usable) : const SizedBox.shrink(),
+          Expanded(
+            child: Row(
+              children: [
+                header ? const SizedBox.shrink() : _buildWideNavigation(context),
+                header ? const SizedBox.shrink() : const VerticalDivider(width: 1),
+                Expanded(
+                  child: DesktopHomeTaskLane(
+                    windows: true,
+                    child: _buildContent(windowsHeader: header),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWindowsHeader(BuildContext context, Size usable) {
+    final panelHeight = (usable.height - 48).clamp(0.0, 600.0).toDouble();
+    final searchHeight = (usable.height * 0.32).clamp(0.0, 190.0).toDouble();
+    return Material(
+      key: const ValueKey<String>('windows-home-navigation-header'),
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
+      child: SafeArea(
+        bottom: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                WindowsWorkspaceRail(
+                  inHeader: true,
+                  menuController: _windowsHeaderMenu,
+                  panelHeight: panelHeight,
+                  sidebarBuilder: (close) => _buildSidebar(
+                    beforeBrowse: close,
+                    scrollHeader: true,
+                    showSearch: false,
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    _source?.name ?? _compactTitle(),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
+                if (_section == 'tags')
+                  _buildTagSortButton(
+                    (sort) => setState(() => _windowsTagSort = sort),
+                  ),
+                if (_section == 'source' && _source != null)
+                  IconButton(
+                    tooltip: '返回书源列表',
+                    icon: const Icon(Icons.arrow_back),
+                    onPressed: () => _select('source'),
+                  ),
+              ],
+            ),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: searchHeight),
+              child: SingleChildScrollView(
+                primary: false,
+                child: _buildSearchHeader(
+                  scrollWithSidebar: true,
+                  stationaryWindowsSearchShortcut: true,
+                  windowsHeaderSearch: true,
+                ),
+              ),
+            ),
+            const Divider(height: 1),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWideNavigation(BuildContext context) {
+    if (isAndroidPlatform && resolveLayoutProfile(context).tablet) {
+      return _buildWideTabletSidebar(context);
+    }
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) {
+      return _buildSidebar();
+    }
+    final media = MediaQuery.of(context);
+    final usable = Size(
+      media.size.width - media.padding.horizontal,
+      media.size.height - media.padding.vertical,
+    );
+    final shell = resolveAdaptiveLibraryShell(
+      platform: defaultTargetPlatform,
+      tabletProfile: false,
+      web: kIsWeb,
+      usableWindow: usable,
+      displayFeaturesKnownSafe: media.displayFeatures.isEmpty,
+    );
+    // Leave other layouts exactly where they are. This replaces only the
+    // existing sidebar slot, never the workspace sibling or its route.
+    if (shell != AdaptiveLibraryShell.windowsRail) return _buildSidebar();
+    final panelHeight = (usable.height - 48).clamp(0.0, 600.0).toDouble();
+    // The 230dp flyout reserves space for search, up to 150dp of tag
+    // completions, navigation, and a usable source list. Keep a scrollable
+    // inline sidebar if that budget or the nominal text size is exceeded.
+    if (panelHeight < 560 ||
+        !(media.textScaler.scale(14) <= 17.5) ||
+        !(media.textScaler.scale(16) <= 20)) {
+      return _buildSidebar(scrollHeader: true);
+    }
+    return WindowsWorkspaceRail(
+      panelHeight: panelHeight,
+      sidebarBuilder: (close) => _buildSidebar(
+        beforeBrowse: close,
+        scrollHeader: true,
+      ),
+    );
+  }
+
+  Widget _buildWideTabletSidebar(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final usable = Size(
+      media.size.width - media.padding.horizontal,
+      media.size.height - media.padding.vertical,
+    );
+    final shell = resolveAdaptiveLibraryShell(
+      platform: TargetPlatform.android,
+      tabletProfile: true,
+      web: false,
+      usableWindow: usable,
+      displayFeaturesKnownSafe: media.displayFeatures.isEmpty,
+    );
+    final layout = tabletSidebarPresentation(
+      shell: shell,
+      usableHeight: usable.height,
+    );
+    // Keep the same in-flow subtree when a wide tablet rotates or narrows.
+    // This is not a flyout: selection and browse keep their old callbacks.
+    return _buildSidebar(
+      width: layout.width,
+      touchTargets: layout.touchTargets,
+      scrollHeader: true,
+      restoreSearchFocus: false,
+    );
+  }
+
+  Widget _buildTagSortButton(ValueChanged<String> onSelected) =>
+      PopupMenuButton<String>(
+        tooltip: '标签排序',
+        padding: EdgeInsets.zero,
+        onSelected: onSelected,
+        itemBuilder: (context) => [
+          const PopupMenuItem(value: 'name', child: Text('按名称升序')),
+          const PopupMenuItem(value: 'count', child: Text('按漫画数降序')),
+        ],
+        child: const SizedBox(
+          width: 48,
+          height: 48,
+          child: Center(child: Icon(Icons.sort)),
+        ),
+      );
 
   Widget _buildCompactShell() {
     final showRecentSearch = _section == 'recent' && _compactRecentSearchOpen;
@@ -339,20 +700,9 @@ class _HomePageState extends State<HomePage> {
               onPressed: _toggleCompactTagSearch,
             ),
           if (_section == 'tags')
-            PopupMenuButton<String>(
-              tooltip: '标签排序',
-              padding: EdgeInsets.zero,
-              child: const SizedBox(
-                width: 48,
-                height: 48,
-                child: Center(child: Icon(Icons.sort)),
-              ),
-              onSelected: (sort) => setState(() => _compactTagSort = sort),
-              itemBuilder: (context) => [
-                const PopupMenuItem(value: 'name', child: Text('按名称升序')),
-                const PopupMenuItem(value: 'count', child: Text('按漫画数降序')),
-              ],
-            ),
+             _buildTagSortButton(
+               (sort) => setState(() => _compactTagSort = sort),
+             ),
         ],
       ),
       body: Column(
@@ -480,34 +830,107 @@ class _HomePageState extends State<HomePage> {
   // ============================================================
   // 侧栏
   // ============================================================
-  Widget _buildSidebar() {
+  Widget _buildSidebar({
+    VoidCallback? beforeBrowse,
+    bool scrollHeader = false,
+    bool restoreSearchFocus = true,
+    bool showSearch = true,
+    double width = 230,
+    bool touchTargets = false,
+  }) {
+    Widget sidebarNav(IconData icon, String title, String destination) => _nav(
+      icon,
+      title,
+      destination,
+      beforeNavigate: beforeBrowse,
+      touchTargets: touchTargets,
+    );
+
+    final header = [
+      if (showSearch)
+        _buildSearchHeader(
+          scrollWithSidebar: scrollHeader,
+          restoreScrolledSearchFocus: scrollHeader && restoreSearchFocus,
+          stationaryWindowsSearchShortcut: _supportsHomeSearchShortcut &&
+              !scrollHeader && beforeBrowse == null,
+        ),
+      sidebarNav(Icons.history, '最近阅读', 'recent'),
+      sidebarNav(Icons.analytics, '阅读统计', 'stats'),
+      sidebarNav(Icons.label, '标签管理', 'tags'),
+      const Divider(height: 18),
+    ];
+    Widget sidebarColumn([double? headerLimit]) => Column(
+      children: [
+        if (headerLimit != null)
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: headerLimit),
+            child: SingleChildScrollView(
+              key: const ValueKey('home-sidebar-header-scroll'),
+              primary: false,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: header,
+              ),
+            ),
+          )
+        else
+          ...header,
+        Expanded(
+          child: _buildSourceList(
+            beforeBrowse: beforeBrowse,
+            touchTargets: touchTargets,
+          ),
+        ),
+        const Divider(height: 8),
+        sidebarNav(Icons.settings, '设置', 'settings'),
+      ],
+    );
     return Material(
       color: Theme.of(context).colorScheme.surfaceContainerLow,
       child: SizedBox(
-        width: 230,
-        child: Column(
-          children: [
-            _buildSearchHeader(),
-            _nav(Icons.history, '最近阅读', 'recent'),
-            _nav(Icons.analytics, '阅读统计', 'stats'),
-            _nav(Icons.label, '标签管理', 'tags'),
-            const Divider(height: 18),
-            Expanded(child: _buildSourceList()),
-            const Divider(height: 8),
-            _nav(Icons.settings, '设置', 'settings'),
-          ],
-        ),
+        width: width,
+        child: scrollHeader
+            ? LayoutBuilder(
+                builder: (context, limits) {
+                  final height = limits.hasBoundedHeight
+                      ? limits.maxHeight
+                      : MediaQuery.sizeOf(context).height;
+                  // The header uses its actual height up to 45% of the
+                  // available panel; the source tree gets all unused space.
+                  return sidebarColumn(height * 0.45);
+                },
+              )
+            : sidebarColumn(),
       ),
     );
   }
 
-  Widget _buildSearchHeader() {
-    final store = LibraryStore.instance;
-    final compact = isCompact(context);
+  bool get _usesAdaptiveSearchScope => useAdaptiveSearchScope(
+    defaultTargetPlatform,
+    tablet: isAndroidPlatform && resolveLayoutProfile(context).tablet,
+    web: kIsWeb,
+  );
+
+  Widget _completionInkSurface(Widget list) {
+    final wideTablet = isAndroidPlatform &&
+        resolveLayoutProfile(context).tablet &&
+        !isCompact(context);
+    if (!_usesWindowsWorkspace && !wideTablet) return list;
+    return Material(type: MaterialType.transparency, child: list);
+  }
+
+  Widget _buildSearchHeader({
+    bool scrollWithSidebar = false,
+    bool restoreScrolledSearchFocus = false,
+    bool stationaryWindowsSearchShortcut = false,
+    bool windowsHeaderSearch = false,
+  }) {
+    final compact = !windowsHeaderSearch && isCompact(context);
+    final revealTabletSearch =
+        isAndroidPlatform && scrollWithSidebar && !restoreScrolledSearchFocus;
     final completions = _tagDraft.isEmpty
         ? <String>[]
-        : store
-              .allTags()
+        : (widget._layoutFixtureTags ?? LibraryStore.instance.allTags())
               .where((t) => t.toLowerCase().contains(_tagDraft.toLowerCase()))
               .take(8)
               .toList();
@@ -520,6 +943,18 @@ class _HomePageState extends State<HomePage> {
             children: [
               Expanded(
                 child: TextField(
+                  key: restoreScrolledSearchFocus
+                      ? _scrollingSearchKey
+                      : revealTabletSearch
+                      ? _tabletSearchKey
+                      : stationaryWindowsSearchShortcut
+                      ? _stationaryHomeSearchKey
+                      : null,
+                  focusNode: restoreScrolledSearchFocus
+                      ? _scrollingSearchFocus
+                      : stationaryWindowsSearchShortcut
+                      ? _stationaryHomeSearchFocus
+                      : null,
                   controller: _searchCtrl,
                   decoration: InputDecoration(
                     hintText: _globalMode ? '文字 / #标签 跨源搜索' : '文字 / #标签 筛选',
@@ -549,7 +984,7 @@ class _HomePageState extends State<HomePage> {
                   onChanged: _onSearch,
                 ),
               ),
-              if (!isCompact(context)) ...[
+              if (!compact) ...[
                 const SizedBox(width: 4),
                 Tooltip(
                   message: _globalMode ? '切换为视图筛选' : '切换为跨书源搜索',
@@ -583,6 +1018,14 @@ class _HomePageState extends State<HomePage> {
               ],
             ],
           ),
+          if (_usesAdaptiveSearchScope)
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: AdaptiveSearchSummary(global: _globalMode),
+              ),
+            ),
           // 标签补全
           if (completions.isNotEmpty)
             Container(
@@ -591,10 +1034,16 @@ class _HomePageState extends State<HomePage> {
                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                 borderRadius: BorderRadius.circular(8),
               ),
-              constraints: const BoxConstraints(maxHeight: 150),
-              child: ListView(
+              constraints: scrollWithSidebar
+                  ? null
+                  : const BoxConstraints(maxHeight: 150),
+              child: _completionInkSurface(ListView(
                 padding: EdgeInsets.zero,
                 shrinkWrap: true,
+                primary: scrollWithSidebar ? false : null,
+                physics: scrollWithSidebar
+                    ? const NeverScrollableScrollPhysics()
+                    : null,
                 children: completions
                     .map(
                       (t) => ListTile(
@@ -611,11 +1060,19 @@ class _HomePageState extends State<HomePage> {
                             fontWeight: FontWeight.w600,
                           ),
                         ),
-                        onTap: () => _onTapCompletion(t),
+                        onTap: () {
+                          _onTapCompletion(
+                            t,
+                            revealSidebarSearch: restoreScrolledSearchFocus,
+                          );
+                          if (revealTabletSearch) {
+                            _revealTabletSearchAfterCompletion();
+                          }
+                        },
                       ),
                     )
                     .toList(),
-              ),
+              )),
             ),
           // 已选标签 Chip
           if (_tags.isNotEmpty)
@@ -677,13 +1134,17 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildSourceList() {
+  Widget _buildSourceList({
+    VoidCallback? beforeBrowse,
+    bool touchTargets = false,
+  }) {
     return Column(
       children: [
         Builder(
           builder: (context) {
             final compact = isCompact(context);
-            final refreshAction = compact
+            final useTouchActions = compact || touchTargets;
+            final refreshAction = useTouchActions
                 ? IconButton(
                     tooltip: '刷新书源',
                     constraints: const BoxConstraints(
@@ -729,7 +1190,17 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                   );
-            final addAction = compact
+            void openAdd() {
+              final owner = beforeBrowse == null ? context : this.context;
+              if (!owner.mounted) return;
+              beforeBrowse?.call();
+              showRchDialog(
+                context: owner,
+                builder: (c) => const AddSourceDialog(),
+              );
+            }
+
+            final addAction = useTouchActions
                 ? IconButton(
                     tooltip: '添加书源',
                     constraints: const BoxConstraints(
@@ -737,17 +1208,11 @@ class _HomePageState extends State<HomePage> {
                       minHeight: 48,
                     ),
                     visualDensity: VisualDensity.standard,
-                    onPressed: () => showRchDialog(
-                      context: context,
-                      builder: (c) => const AddSourceDialog(),
-                    ),
+                    onPressed: openAdd,
                     icon: const Icon(Icons.add),
                   )
                 : InkWell(
-                    onTap: () => showRchDialog(
-                      context: context,
-                      builder: (c) => const AddSourceDialog(),
-                    ),
+                    onTap: openAdd,
                     borderRadius: BorderRadius.circular(4),
                     child: Padding(
                       padding: const EdgeInsets.all(2),
@@ -758,6 +1223,10 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                   );
+            Widget sourceButton(Widget child) => touchTargets
+                ? SizedBox.square(dimension: 48, child: child)
+                : child;
+
             return Padding(
               padding: EdgeInsets.symmetric(horizontal: compact ? 16 : 14),
               child: Row(
@@ -771,8 +1240,8 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                   const Spacer(),
-                  refreshAction,
-                  addAction,
+                  sourceButton(refreshAction),
+                  sourceButton(addAction),
                 ],
               ),
             );
@@ -781,17 +1250,27 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(height: 4),
         Expanded(
           child: SourceTreePanel(
+            beforeBrowse: beforeBrowse,
             onEditSource: (s) {
               final src = LibraryStore.instance.sourceById(s.sourceId);
-              if (src != null) _showEditSource(src);
+              if (src != null && mounted) {
+                beforeBrowse?.call();
+                _showEditSource(src);
+              }
             },
             onShowDetail: (s) {
               final src = LibraryStore.instance.sourceById(s.sourceId);
-              if (src != null) _showSourceDetail(src, availability: s);
+              if (src != null && mounted) {
+                beforeBrowse?.call();
+                _showSourceDetail(src, availability: s);
+              }
             },
             onDeleteSource: (s) {
               final src = LibraryStore.instance.sourceById(s.sourceId);
-              if (src != null) _deleteSource(src);
+              if (src != null && mounted) {
+                beforeBrowse?.call();
+                _deleteSource(src);
+              }
             },
           ),
         ),
@@ -848,25 +1327,35 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Widget _nav(IconData icon, String label, String s) => Padding(
+  Widget _nav(
+    IconData icon,
+    String label,
+    String s, {
+    VoidCallback? beforeNavigate,
+    bool touchTargets = false,
+  }) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
     child: ListTile(
-      dense: true,
+      dense: !touchTargets,
+      minTileHeight: touchTargets ? 48 : null,
       leading: Icon(icon, size: 20),
       title: Text(label, style: const TextStyle(fontSize: 14)),
       selected: _section == s,
       selectedTileColor: Theme.of(context).colorScheme.surfaceContainerHighest,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-      onTap: () => _select(s),
+      onTap: () {
+        beforeNavigate?.call();
+        _select(s);
+      },
     ),
   );
 
   // ============================================================
   // 右侧内容区 —— 全局模式 vs 筛选模式共用 _textSearch + _tags
   // ============================================================
-  Widget _buildContent() {
+  Widget _buildContent({bool windowsHeader = false}) {
     // 桌面端保留全局搜索语义；紧凑端只在最近页展示跨书源结果。
-    if (_globalMode && (!isCompact(context) || _section == 'recent')) {
+    if (_globalMode && (!_usesCompactHomeSearch || _section == 'recent')) {
       return _buildGlobalResults();
     }
     // 筛选模式：过滤当前视图
@@ -875,7 +1364,9 @@ class _HomePageState extends State<HomePage> {
       'stats' => _buildStats(),
       'source' =>
         _source == null
-            ? (isCompact(context)
+            ? (windowsHeader
+                  ? const Center(child: Text('请打开页头导航选择一个书源'))
+                  : isCompact(context)
                   ? _buildSourceList()
                   : const Center(child: Text('请从左侧选择一个书源')))
             : SourceBrowser(
@@ -884,7 +1375,7 @@ class _HomePageState extends State<HomePage> {
                 search: _textSearch,
                 selectedTags: _tags,
               ),
-      'tags' => _buildTagManager(),
+      'tags' => _buildTagManager(windowsHeader: windowsHeader),
       'settings' => _buildSettings(),
       _ => const SizedBox(),
     };
@@ -1011,31 +1502,7 @@ class _HomePageState extends State<HomePage> {
           onAction: _closeCompactRecentSearch,
         );
       }
-      if (!LibraryCatalogStore.instance.loaded) {
-        return _buildCompactEmptyState(
-          icon: Icons.help_outline,
-          title: '暂无法确认书库状态',
-          message: '查看书源状态后，再选择下一步。',
-          actionLabel: '查看书源',
-          onAction: () => _onCompactNav(3),
-        );
-      }
-      if (_hasReadableIndexedComics()) {
-        return _buildCompactEmptyState(
-          icon: Icons.menu_book_outlined,
-          title: '还没有阅读记录',
-          message: '从已索引的可读漫画中随机挑一本开始。',
-          actionLabel: '随机一本',
-          onAction: _randomPickFrom,
-        );
-      }
-      return _buildCompactEmptyState(
-        icon: Icons.add_to_photos_outlined,
-        title: '还没有可读漫画',
-        message: '添加书源并完成索引后，就能从这里开始阅读。',
-        actionLabel: '添加书源',
-        onAction: () => _onCompactNav(3),
-      );
+      return _buildUnfilteredCompactRecentEmpty();
     }
 
     final ordered = List<ReadRecord>.of(records)
@@ -1249,11 +1716,39 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Widget _buildUnfilteredCompactRecentEmpty() {
+    if (!LibraryCatalogStore.instance.loaded) {
+      return _buildCompactEmptyState(
+        icon: Icons.help_outline,
+        title: '暂无法确认书库状态',
+        message: '查看书源状态后，再选择下一步。',
+        actionLabel: '查看书源',
+        onAction: () => _onCompactNav(3),
+      );
+    }
+    if (_hasReadableIndexedComics()) {
+      return _buildCompactEmptyState(
+        icon: Icons.menu_book_outlined,
+        title: '还没有阅读记录',
+        message: '从已索引的可读漫画中随机挑一本开始。',
+        actionLabel: '随机一本',
+        onAction: _randomPickFrom,
+      );
+    }
+    return _buildCompactEmptyState(
+      icon: Icons.add_to_photos_outlined,
+      title: '还没有可读漫画',
+      message: '添加书源并完成索引后，就能从这里开始阅读。',
+      actionLabel: '添加书源',
+      onAction: () => _onCompactNav(3),
+    );
+  }
+
   Widget _buildLocalResults(List<ReadRecord> records, String title) {
     var list = records;
     final store = LibraryStore.instance;
     final searchActive =
-        !isCompact(context) ||
+        !_usesCompactHomeSearch ||
         (_section == 'recent' && _compactRecentSearchOpen);
     if (searchActive && _textSearch.isNotEmpty) {
       final q = _textSearch.toLowerCase();
@@ -1271,9 +1766,25 @@ class _HomePageState extends State<HomePage> {
         return _tags.every(assigned.contains);
       }).toList();
     }
-    if (isCompact(context) && _section == 'recent') {
+    if (_usesCompactHomeSearch && _section == 'recent') {
       return _buildCompactRecentResults(list);
     }
+    final showContinue = !kIsWeb &&
+        _section == 'recent' &&
+        showWideContinueReading(
+          defaultTargetPlatform,
+          tablet: resolveLayoutProfile(context).tablet,
+          unfiltered: _textSearch.trim().isEmpty &&
+              _tags.isEmpty &&
+              _tagDraft.trim().isEmpty,
+        );
+    final latest = showContinue
+        ? latestReadable(
+            list,
+            compareFreshness: (a, b) => a.lastReadAt.compareTo(b.lastReadAt),
+            canRead: (r) => store.sourceById(r.sourceId)?.remoteOnly == false,
+          )
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1281,7 +1792,7 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
           child: Row(
             children: [
-              if (!isCompact(context))
+              if (!_usesCompactHomeSearch)
                 Text(
                   title,
                   style: const TextStyle(
@@ -1304,6 +1815,19 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
         ),
+        if (latest != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+            child: WideContinueReading(
+              title: latest.title,
+              page: latest.lastPage + 1,
+              onOpen: () {
+                final source = store.sourceById(latest.sourceId);
+                if (source == null || source.remoteOnly) return;
+                openBook(context, source, latest.path, latest.title);
+              },
+            ),
+          ),
         Expanded(
           child: list.isEmpty
               ? Center(
@@ -1316,7 +1840,7 @@ class _HomePageState extends State<HomePage> {
                   ),
                 )
               : GridView.builder(
-                  key: isCompact(context)
+                  key: _usesCompactHomeSearch
                       ? PageStorageKey<String>(
                           'compact-recent:$_compactRecentQuery',
                         )
@@ -1605,24 +2129,27 @@ class _HomePageState extends State<HomePage> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            const Icon(Icons.public, size: 16, color: Colors.amber),
-            const SizedBox(width: 8),
-            const Text(
-              '跨书源搜索',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            ),
-            const Spacer(),
-            Text(
-              '$count 本',
-              style: TextStyle(
-                fontSize: 13,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+        if (_usesAdaptiveSearchScope)
+          AdaptiveSearchSummary(global: true, count: count)
+        else
+          Row(
+            children: [
+              const Icon(Icons.public, size: 16, color: Colors.amber),
+              const SizedBox(width: 8),
+              const Text(
+                '跨书源搜索',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),
-            ),
-          ],
-        ),
+              const Spacer(),
+              Text(
+                '$count 本',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
         if (_textSearch.isNotEmpty || _tags.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 6),
@@ -2384,11 +2911,12 @@ class _HomePageState extends State<HomePage> {
   // ============================================================
   int _compareCompactTagRows(
     (String, int, int) left,
-    (String, int, int) right,
-  ) {
+    (String, int, int) right, {
+    String? sort,
+  }) {
     final leftName = left.$1.toLowerCase();
     final rightName = right.$1.toLowerCase();
-    if (_compactTagSort == 'name') {
+    if ((sort ?? _compactTagSort) == 'name') {
       final byName = leftName.compareTo(rightName);
       return byName != 0 ? byName : left.$1.compareTo(right.$1);
     }
@@ -2398,7 +2926,7 @@ class _HomePageState extends State<HomePage> {
     return byName != 0 ? byName : left.$1.compareTo(right.$1);
   }
 
-  Widget _buildTagManager() => ListenableBuilder(
+  Widget _buildTagManager({required bool windowsHeader}) => ListenableBuilder(
     // Metadata/resource tags live in TagRepository, while BookMeta fields
     // live in LibraryStore. Listen to both so returning from a detail page
     // cannot leave the tag list showing a stale projection.
@@ -2424,13 +2952,21 @@ class _HomePageState extends State<HomePage> {
             ),
           )
           .toList(growable: false);
-      final q = (isCompact(c) ? _compactTagQuery : _textSearch).toLowerCase();
+      final compactTagEditor = !_usesWindowsWorkspace && isCompact(c);
+      final q = (compactTagEditor ? _compactTagQuery : _textSearch).toLowerCase();
+      final desktopSort = _usesWindowsWorkspace
+          ? (_windowsTagSort ?? (windowsHeader ? 'count' : null))
+          : null;
       final filtered =
           (q.isEmpty
                   ? stats
                   : stats.where((s) => s.$1.toLowerCase().contains(q)))
               .toList();
-      if (isCompact(c)) filtered.sort(_compareCompactTagRows);
+      if (compactTagEditor) {
+        filtered.sort(_compareCompactTagRows);
+      } else if (desktopSort != null) {
+        filtered.sort((a, b) => _compareCompactTagRows(a, b, sort: desktopSort));
+      }
       final metaTags = filtered.where((s) => metaSet.contains(s.$1)).toList();
       final normalTags = filtered
           .where((s) => !metaSet.contains(s.$1))
@@ -2554,9 +3090,18 @@ class _HomePageState extends State<HomePage> {
             child: filtered.isEmpty
                 ? _buildTagManagerEmptyState(
                     c,
-                    showNoResults:
-                        isCompact(c) && q.isNotEmpty && stats.isNotEmpty,
-                  )
+                    showNoResults: (compactTagEditor || windowsHeader) &&
+                         q.isNotEmpty && stats.isNotEmpty,
+                     onClear: () {
+                       if (compactTagEditor) {
+                         _compactTagSearchCtrl.clear();
+                         setState(() => _compactTagQuery = '');
+                       } else {
+                         _searchCtrl.clear();
+                         _onSearch('');
+                       }
+                     },
+                   )
                 : ListView(
                     key: isCompact(c)
                         ? const PageStorageKey<String>('compact-tags-v2')
@@ -2608,6 +3153,7 @@ class _HomePageState extends State<HomePage> {
   Widget _buildTagManagerEmptyState(
     BuildContext context, {
     required bool showNoResults,
+    required VoidCallback onClear,
   }) {
     final theme = Theme.of(context);
     if (!showNoResults) {
@@ -2630,10 +3176,7 @@ class _HomePageState extends State<HomePage> {
           ),
           const SizedBox(height: 8),
           TextButton.icon(
-            onPressed: () {
-              _compactTagSearchCtrl.clear();
-              setState(() => _compactTagQuery = '');
-            },
+            onPressed: onClear,
             icon: const Icon(Icons.clear),
             label: const Text('清除搜索'),
           ),

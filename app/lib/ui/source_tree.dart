@@ -76,20 +76,50 @@ String _sourceAvailabilityLabel(frb.SourceAvailabilityDto source) {
   };
 }
 
+class _SourceTreeFixture {
+  final List<frb.SourceTreeNodeDto> devices;
+  final BookSource? Function(String) sourceById;
+  final Widget Function(BuildContext, BookSource, bool) buildBrowser;
+
+  const _SourceTreeFixture(this.devices, this.sourceById, this.buildBrowser);
+}
+
 class SourceTreePanel extends StatelessWidget {
+  final _SourceTreeFixture? _fixture;
   final SourceAction? onEditSource;
   final SourceAction? onDeleteSource;
   final SourceAction? onShowDetail;
+  final VoidCallback? beforeBrowse;
 
   const SourceTreePanel({
     super.key,
     this.onEditSource,
     this.onDeleteSource,
     this.onShowDetail,
-  });
+    this.beforeBrowse,
+  }) : _fixture = null;
+
+  /// Uses already-loaded synthetic local devices, not the application stores.
+  @visibleForTesting
+  SourceTreePanel.forTesting({
+    super.key,
+    required List<frb.SourceTreeNodeDto> devices,
+    required BookSource? Function(String) sourceById,
+    required Widget Function(BuildContext, BookSource, bool) buildBrowser,
+    this.onEditSource,
+    this.onDeleteSource,
+    this.onShowDetail,
+    this.beforeBrowse,
+  }) : _fixture = _SourceTreeFixture(
+         List<frb.SourceTreeNodeDto>.unmodifiable(devices),
+         sourceById,
+         buildBrowser,
+       );
 
   @override
   Widget build(BuildContext context) {
+    final fixture = _fixture;
+    if (fixture != null) return _buildDevices(context, fixture.devices);
     return ListenableBuilder(
       listenable: Listenable.merge([
         LibraryCatalogStore.instance,
@@ -110,51 +140,61 @@ class SourceTreePanel extends StatelessWidget {
           }
           return const Center(child: CircularProgressIndicator());
         }
-        if (store.devices.isEmpty) {
-          return Center(
-            child: Text(
-              '暂无书源',
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-            ),
-          );
-        }
-        // 同名源消歧：树里只用 `name` 做标题时，直连 115 与它的同步镜像
-        // （都叫「115 网盘」）长得一模一样——删掉其中一个后看起来"没反应"。
-        // 这里统计重名，重名的书源在标题后补一段短 id。
-        final nameCounts = <String, int>{};
-        for (final device in store.devices) {
-          for (final src in device.sources) {
-            nameCounts[src.name] = (nameCounts[src.name] ?? 0) + 1;
-          }
-        }
-        final duplicatedNames = nameCounts.entries
-            .where((entry) => entry.value > 1)
-            .map((entry) => entry.key)
-            .toSet();
-        return ListView(
-          key: isCompact(context)
-              ? const PageStorageKey<String>('compact-source-tree')
-              : null,
-          children: [
-            for (var i = 0; i < store.devices.length; i++)
-              _DeviceTile(
-                device: store.devices[i],
-                initiallyExpanded: i == 0,
-                duplicatedNames: duplicatedNames,
-                onEditSource: onEditSource,
-                onDeleteSource: onDeleteSource,
-                onShowDetail: onShowDetail,
-              ),
-          ],
-        );
+        return _buildDevices(context, store.devices);
       },
+    );
+  }
+
+  Widget _buildDevices(
+    BuildContext context,
+    List<frb.SourceTreeNodeDto> devices,
+  ) {
+    if (devices.isEmpty) {
+      return Center(
+        child: Text(
+          '暂无书源',
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+      );
+    }
+    // 同名源消歧：树里只用 `name` 做标题时，直连 115 与它的同步镜像
+    // （都叫「115 网盘」）长得一模一样——删掉其中一个后看起来"没反应"。
+    // 这里统计重名，重名的书源在标题后补一段短 id。
+    final nameCounts = <String, int>{};
+    for (final device in devices) {
+      for (final src in device.sources) {
+        nameCounts[src.name] = (nameCounts[src.name] ?? 0) + 1;
+      }
+    }
+    final duplicatedNames = nameCounts.entries
+        .where((entry) => entry.value > 1)
+        .map((entry) => entry.key)
+        .toSet();
+    return ListView(
+      key: isCompact(context)
+          ? const PageStorageKey<String>('compact-source-tree')
+          : null,
+      children: [
+        for (var i = 0; i < devices.length; i++)
+          _DeviceTile(
+            device: devices[i],
+            initiallyExpanded: i == 0,
+            duplicatedNames: duplicatedNames,
+            onEditSource: onEditSource,
+            onDeleteSource: onDeleteSource,
+            onShowDetail: onShowDetail,
+            beforeBrowse: beforeBrowse,
+            fixture: _fixture,
+          ),
+      ],
     );
   }
 }
 
 class _DeviceTile extends StatelessWidget {
+  final _SourceTreeFixture? fixture;
   final frb.SourceTreeNodeDto device;
   final bool initiallyExpanded;
 
@@ -163,6 +203,7 @@ class _DeviceTile extends StatelessWidget {
   final SourceAction? onEditSource;
   final SourceAction? onDeleteSource;
   final SourceAction? onShowDetail;
+  final VoidCallback? beforeBrowse;
 
   const _DeviceTile({
     required this.device,
@@ -171,6 +212,8 @@ class _DeviceTile extends StatelessWidget {
     this.onEditSource,
     this.onDeleteSource,
     this.onShowDetail,
+    this.beforeBrowse,
+    this.fixture,
   });
 
   @override
@@ -195,6 +238,8 @@ class _DeviceTile extends StatelessWidget {
             onEditSource: onEditSource,
             onDeleteSource: onDeleteSource,
             onShowDetail: onShowDetail,
+            beforeBrowse: beforeBrowse,
+            fixture: fixture,
           ),
       ],
     );
@@ -202,6 +247,7 @@ class _DeviceTile extends StatelessWidget {
 }
 
 class _SourceTile extends StatelessWidget {
+  final _SourceTreeFixture? fixture;
   final frb.SourceAvailabilityDto source;
 
   /// 是否与其它书源同名（同名时标题补短 id 以区分）。
@@ -209,6 +255,7 @@ class _SourceTile extends StatelessWidget {
   final SourceAction? onEditSource;
   final SourceAction? onDeleteSource;
   final SourceAction? onShowDetail;
+  final VoidCallback? beforeBrowse;
 
   const _SourceTile({
     required this.source,
@@ -216,6 +263,8 @@ class _SourceTile extends StatelessWidget {
     this.onEditSource,
     this.onDeleteSource,
     this.onShowDetail,
+    this.beforeBrowse,
+    this.fixture,
   });
 
   @override
@@ -316,8 +365,11 @@ class _SourceTile extends StatelessWidget {
   }
 
   void _openBrowser(BuildContext context) {
+    final injected = fixture;
     final src =
-        LibraryStore.instance.sourceById(source.sourceId) ??
+        (injected == null
+            ? LibraryStore.instance.sourceById(source.sourceId)
+            : injected.sourceById(source.sourceId)) ??
         BookSource(
           id: source.sourceId,
           type: source.type,
@@ -326,9 +378,13 @@ class _SourceTile extends StatelessWidget {
           remoteOnly: source.isRemote,
           originDeviceId: source.deviceId,
         );
-    Navigator.of(context).push(
+    final navigator = Navigator.of(context);
+    beforeBrowse?.call();
+    navigator.push(
       MaterialPageRoute(
-        builder: (_) => SourceBrowser(source: src, showBack: true),
+        builder: (context) =>
+            injected?.buildBrowser(context, src, true) ??
+            SourceBrowser(source: src, showBack: true),
       ),
     );
   }

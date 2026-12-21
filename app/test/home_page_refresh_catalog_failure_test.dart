@@ -84,7 +84,7 @@ void main() {
             findsOneWidget,
           );
 
-          final refresh = find.byTooltip('重载书源列表与本机索引视图');
+          final refresh = find.byTooltip('刷新书源');
           expect(refresh, findsOneWidget);
           await tester.tap(refresh);
 

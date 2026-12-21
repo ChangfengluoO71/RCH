@@ -206,11 +206,11 @@ void main() {
     expect(find.byType(NavigationBar), findsNothing);
     final sourceHeader = find
         .ancestor(
-          of: find.byTooltip('重载书源列表与本机索引视图'),
+          of: find.byTooltip('刷新书源'),
           matching: find.byType(Row),
         )
         .first;
-    expect(find.byTooltip('重载书源列表与本机索引视图'), findsOneWidget);
+    expect(find.byTooltip('刷新书源'), findsOneWidget);
     expect(
       find.descendant(
         of: sourceHeader,

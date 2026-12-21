@@ -18,3 +18,6 @@ REV P2 修订：panic 退出和正常退出都表示线程不再运行，但暂�
 - v0.7.1 提交包含该任务的浮条/圆形样式、退出屏障与提示、远程扫描停止确认、Windows 同目录 DLL 加载路径，并移除了未提交的 Cloud115 D+ 相关联动；Cloud115 Monitor 使用 d50a6a4 基线实现（`isPolling`、`stopForExit`、`refreshSummary`）。
 - 本轮自动化：`long_task_registry`、`long_task_surface`、`exit_work_dialog`、`remote_scan_coordinator`、`remote_scan_status`、`eh_daily_result_retention`、`task_exit_surface_regression`、`native_library_path` 等均通过；Rust lib 隔离套件 600 通过 / 4 忽略 / 0 失败；`flutter analyze` 无问题。
 - 仍未闭合（文档记录，不改写为通过）：最新版远程扫描停止契约的最终独立 Reviewer 复审结论未归档；完整远程扫描持久化此前在隔离用例中出现过的 storage/封面断言与旧源 fingerprint NULL 属历史夹具现象，后续新鲜扫描返回 complete；Windows 真实应用进程模块加载与最终版 MuMu/Windows 端到端退出、停止协议仍未重测。设备/真机项保持待办。
+## 2026-12-21 独立复核
+
+- 独立 Reviewer：代码 PASS；实机与持久化 UNVERIFIED。详见 `review.md`（含三个非阻断停止竞态风险与 Windows/MuMu 未验项）。

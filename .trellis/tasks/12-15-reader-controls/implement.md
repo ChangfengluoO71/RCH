@@ -41,3 +41,6 @@ If hiding controls changes navigation, page progress, webtoon anchoring, or OS/w
 - 实现文件：`app/lib/ui/reader_page.dart`、`app/lib/ui/reader_page_services.dart`、`app/test/reader_chrome_visibility_test.dart`。
 - 本轮运行：`reader_chrome_visibility_test.dart`、`reader_swipe_webtoon_test.dart`、`reader_zoom_reset_test.dart`、`reader_display_test.dart`、`webtoon_navigation_test.dart` 与长任务/退出/扫描停止回归合计 183 项通过；`flutter analyze --no-pub` 无问题。
 - PRD 中除“Android/MuMu 与桌面视觉检查”外的自动化验收项已由上述测试覆盖并勾选；该视觉检查与独立 Reviewer 最终结论仍未记录完成。
+## 2026-12-21 独立复核
+
+- 独立 Reviewer：代码 PASS；任务整体因 Android/MuMu 与桌面视觉/真机手势验收未做而 BLOCKED，不能记为 PASS。详见 `review.md`。

@@ -123,10 +123,6 @@ class _EhAutoScrapePanelState extends State<EhAutoScrapePanel> {
   Future<void> _run() async {
     final store = EhSubscriptionStore.instance;
     if (!store.rulesLoaded) await store.init();
-    if (!store.hasOutDir) {
-      _snack('请先在「EH 订阅（可选插件）」里选择保存目录', error: true);
-      return;
-    }
     final items = await _collectWorkItems();
     if (items.isEmpty) {
       _snack('该范围内没有可识别的刮削结果（先在「智能刮削」里跑一轮）', error: true);

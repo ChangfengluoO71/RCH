@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:app/src/rust/api/library.dart' as frb;
 import 'package:app/src/rust/api/source.dart';
@@ -32,6 +31,9 @@ import 'package:app/ui/quark_qr_scan.dart';
 import 'package:app/ui/comic_cover.dart';
 import 'package:app/ui/common.dart';
 import 'package:app/ui/eh_auto_scrape_panel.dart';
+import 'package:app/store/eh_subscription_store.dart';
+import 'package:app/store/eh_torrent_summary.dart';
+import 'package:app/ui/eh_torrent_summary_card.dart';
 import 'package:app/ui/eh_subscription_panel.dart';
 import 'package:app/ui/global_search.dart';
 import 'package:app/ui/opener.dart';
@@ -48,7 +50,6 @@ import 'package:app/ui/rch_overlay.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -57,6 +58,20 @@ String safeImportedFileName(String raw) {
   final name = raw.replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_').trim();
   if (name.isEmpty || name == '.' || name == '..') return 'imported_comic.cbz';
   return name;
+}
+
+class _SettingsCategorySpec {
+  const _SettingsCategorySpec({
+    required this.title,
+    required this.icon,
+    required this.buildChildren,
+    this.buildSubtitle,
+  });
+
+  final String title;
+  final IconData icon;
+  final List<Widget> Function(AppSettings settings) buildChildren;
+  final Widget? Function()? buildSubtitle;
 }
 
 class HomePage extends StatefulWidget {
@@ -73,7 +88,15 @@ class _HomePageState extends State<HomePage> {
   final Set<String> _tags = {}; // 已完成的标签
   String _tagDraft = ''; // 正在输入的标签片段（#后文字）
   final TextEditingController _searchCtrl = TextEditingController();
+  final PageStorageBucket _compactPageStorageBucket = PageStorageBucket();
   bool _globalMode = false; // false=筛选当前视图, true=跨书源搜索
+  bool _compactRecentSearchOpen = false;
+  bool _compactRecentGlobalSearch = false;
+  String _compactRecentQuery = '';
+  bool _compactTagSearchOpen = false;
+  String _compactTagQuery = '';
+  String _compactTagSort = 'count';
+  final TextEditingController _compactTagSearchCtrl = TextEditingController();
   final ValueNotifier<int> _globalCount = ValueNotifier<int>(0);
   String? _detailTag;
   String? _tagManagerProjectionKey;
@@ -158,6 +181,7 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     LibraryStore.instance.removeListener(_onLayoutSettingsChanged);
     _searchCtrl.dispose();
+    _compactTagSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -169,6 +193,12 @@ class _HomePageState extends State<HomePage> {
     _tagDraft = '';
     _searchCtrl.clear();
     _globalMode = false;
+    _compactRecentSearchOpen = false;
+    _compactRecentGlobalSearch = false;
+    _compactRecentQuery = '';
+    _compactTagSearchOpen = false;
+    _compactTagQuery = '';
+    _compactTagSearchCtrl.clear();
   });
 
   Future<void> _add115SourceFromEhWorkflow() async {
@@ -205,6 +235,10 @@ class _HomePageState extends State<HomePage> {
       }
     } else {
       _tagDraft = '';
+    }
+    if (isCompact(context) && _section == 'recent') {
+      _compactRecentQuery = raw;
+      _compactRecentGlobalSearch = _globalMode;
     }
     setState(() {});
   }
@@ -246,18 +280,92 @@ class _HomePageState extends State<HomePage> {
   );
 
   Widget _buildCompactShell() {
+    final showRecentSearch = _section == 'recent' && _compactRecentSearchOpen;
+    final showTagSearch = _section == 'tags' && _compactTagSearchOpen;
     return Scaffold(
       appBar: AppBar(
-        title: Text(_compactTitle()),
+        title: Text(
+          _section == 'recent' && _globalMode ? '跨书源搜索' : _compactTitle(),
+        ),
         leading: _section == 'source' && _source != null
             ? BackButton(onPressed: () => _select('source'))
             : null,
+        actions: [
+          if (_section == 'recent')
+            PopupMenuButton<String>(
+              tooltip: '搜索范围',
+              padding: EdgeInsets.zero,
+              child: const SizedBox(
+                width: 48,
+                height: 48,
+                child: Center(child: Icon(Icons.search)),
+              ),
+              onSelected: (scope) {
+                if (scope == 'local') {
+                  _openCompactRecentSearch(global: false);
+                } else if (scope == 'global') {
+                  _openCompactRecentSearch(global: true);
+                } else {
+                  _closeCompactRecentSearch();
+                }
+              },
+              itemBuilder: (context) => [
+                const PopupMenuItem(value: 'local', child: Text('筛选最近阅读')),
+                const PopupMenuItem(value: 'global', child: Text('跨书源搜索')),
+                if (_compactRecentSearchOpen)
+                  const PopupMenuItem(value: 'close', child: Text('清除并收起')),
+              ],
+            ),
+          if (_section == 'recent' && _hasReadableIndexedComics())
+            IconButton(
+              tooltip: '随机一本',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              visualDensity: VisualDensity.standard,
+              onPressed: _randomPicking ? null : _randomPickFrom,
+              icon: _randomPicking
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.casino_outlined),
+            ),
+          if (_section == 'tags')
+            IconButton(
+              tooltip: _compactTagSearchOpen ? '关闭标签搜索' : '搜索标签',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              visualDensity: VisualDensity.standard,
+              icon: Icon(_compactTagSearchOpen ? Icons.close : Icons.search),
+              onPressed: _toggleCompactTagSearch,
+            ),
+          if (_section == 'tags')
+            PopupMenuButton<String>(
+              tooltip: '标签排序',
+              padding: EdgeInsets.zero,
+              child: const SizedBox(
+                width: 48,
+                height: 48,
+                child: Center(child: Icon(Icons.sort)),
+              ),
+              onSelected: (sort) => setState(() => _compactTagSort = sort),
+              itemBuilder: (context) => [
+                const PopupMenuItem(value: 'name', child: Text('按名称升序')),
+                const PopupMenuItem(value: 'count', child: Text('按漫画数降序')),
+              ],
+            ),
+        ],
       ),
       body: Column(
         children: [
-          _buildSearchHeader(),
-          const Divider(height: 1),
-          Expanded(child: _buildContent()),
+          if (showRecentSearch) _buildSearchHeader(),
+          if (showTagSearch) _buildCompactTagSearchHeader(),
+          if (showRecentSearch || showTagSearch) const Divider(height: 1),
+          Expanded(
+            child: PageStorage(
+              bucket: _compactPageStorageBucket,
+              child: _buildContent(),
+            ),
+          ),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -300,18 +408,64 @@ class _HomePageState extends State<HomePage> {
   };
 
   void _onCompactNav(int i) {
-    switch (i) {
-      case 0:
-        _select('recent');
-      case 1:
-        _select('stats');
-      case 2:
-        _select('tags');
-      case 3:
-        _select('source');
-      case 4:
-        _select('settings');
+    final target = switch (i) {
+      0 => 'recent',
+      1 => 'stats',
+      2 => 'tags',
+      3 => 'source',
+      4 => 'settings',
+      _ => 'recent',
+    };
+    if (target == _section && _source == null) return;
+    if (_section == 'recent') {
+      _compactRecentQuery = _searchCtrl.text;
+      _compactRecentGlobalSearch = _globalMode;
     }
+    setState(() {
+      _section = target;
+      _source = null;
+      _textSearch = '';
+      _tags.clear();
+      _tagDraft = '';
+      _searchCtrl.clear();
+      _globalMode = false;
+      if (target == 'recent') {
+        _searchCtrl.text = _compactRecentQuery;
+        _globalMode = _compactRecentSearchOpen && _compactRecentGlobalSearch;
+      }
+    });
+    if (target == 'recent') _onSearch(_compactRecentQuery);
+  }
+
+  void _openCompactRecentSearch({required bool global}) {
+    setState(() {
+      _compactRecentSearchOpen = true;
+      _compactRecentGlobalSearch = global;
+      _globalMode = global;
+      _searchCtrl.text = _compactRecentQuery;
+    });
+    _onSearch(_compactRecentQuery);
+  }
+
+  void _closeCompactRecentSearch() {
+    setState(() {
+      _compactRecentSearchOpen = false;
+      _compactRecentGlobalSearch = false;
+      _globalMode = false;
+      _compactRecentQuery = '';
+      _searchCtrl.clear();
+    });
+    _onSearch('');
+  }
+
+  void _toggleCompactTagSearch() {
+    setState(() {
+      _compactTagSearchOpen = !_compactTagSearchOpen;
+      if (!_compactTagSearchOpen) {
+        _compactTagQuery = '';
+        _compactTagSearchCtrl.clear();
+      }
+    });
   }
 
   String _compactTitle() => switch (_section) {
@@ -349,6 +503,7 @@ class _HomePageState extends State<HomePage> {
 
   Widget _buildSearchHeader() {
     final store = LibraryStore.instance;
+    final compact = isCompact(context);
     final completions = _tagDraft.isEmpty
         ? <String>[]
         : store
@@ -357,7 +512,7 @@ class _HomePageState extends State<HomePage> {
               .take(8)
               .toList();
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 10, 10, 0),
+      padding: EdgeInsets.fromLTRB(compact ? 16 : 10, 10, compact ? 16 : 10, 0),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -394,36 +549,38 @@ class _HomePageState extends State<HomePage> {
                   onChanged: _onSearch,
                 ),
               ),
-              const SizedBox(width: 4),
-              Tooltip(
-                message: _globalMode ? '切换为视图筛选' : '切换为跨书源搜索',
-                child: Material(
-                  color: _globalMode
-                      ? Theme.of(context).colorScheme.primary
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(8),
-                  child: InkWell(
+              if (!isCompact(context)) ...[
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: _globalMode ? '切换为视图筛选' : '切换为跨书源搜索',
+                  child: Material(
+                    color: _globalMode
+                        ? Theme.of(context).colorScheme.primary
+                        : Colors.transparent,
                     borderRadius: BorderRadius.circular(8),
-                    onTap: () {
-                      _searchCtrl.clear();
-                      _textSearch = '';
-                      _tags.clear();
-                      _tagDraft = '';
-                      setState(() => _globalMode = !_globalMode);
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Icon(
-                        _globalMode ? Icons.public : Icons.public_off,
-                        size: 18,
-                        color: _globalMode
-                            ? Theme.of(context).colorScheme.onPrimary
-                            : Theme.of(context).colorScheme.onSurfaceVariant,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () {
+                        _searchCtrl.clear();
+                        _textSearch = '';
+                        _tags.clear();
+                        _tagDraft = '';
+                        setState(() => _globalMode = !_globalMode);
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Icon(
+                          _globalMode ? Icons.public : Icons.public_off,
+                          size: 18,
+                          color: _globalMode
+                              ? Theme.of(context).colorScheme.onPrimary
+                              : Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
+              ],
             ],
           ),
           // 标签补全
@@ -489,75 +646,137 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Widget _buildCompactTagSearchHeader() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: TextField(
+        controller: _compactTagSearchCtrl,
+        decoration: InputDecoration(
+          hintText: '搜索标签',
+          prefixIcon: const Icon(Icons.label_outline),
+          suffixIcon: _compactTagQuery.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: '清除标签搜索',
+                  icon: const Icon(Icons.close),
+                  onPressed: () {
+                    _compactTagSearchCtrl.clear();
+                    setState(() => _compactTagQuery = '');
+                  },
+                ),
+          isDense: true,
+          filled: true,
+          fillColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: BorderSide.none,
+          ),
+        ),
+        onChanged: (value) => setState(() => _compactTagQuery = value),
+      ),
+    );
+  }
+
   Widget _buildSourceList() {
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          child: Row(
-            children: [
-              Text(
-                '书源',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  fontSize: 12,
-                ),
-              ),
-              const Spacer(),
-              Tooltip(
-                message: '重载书源列表与本机索引视图',
-                child: InkWell(
-                  onTap: _refreshingSources
-                      ? null
-                      : () => _refreshSources(showFeedback: true),
-                  borderRadius: BorderRadius.circular(4),
-                  child: Padding(
-                    padding: const EdgeInsets.all(2),
-                    child: _refreshingSources
+        Builder(
+          builder: (context) {
+            final compact = isCompact(context);
+            final refreshAction = compact
+                ? IconButton(
+                    tooltip: '刷新书源',
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    visualDensity: VisualDensity.standard,
+                    onPressed: _refreshingSources
+                        ? null
+                        : () => _refreshSources(showFeedback: true),
+                    icon: _refreshingSources
                         ? const SizedBox(
-                            width: 14,
-                            height: 14,
+                            width: 18,
+                            height: 18,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : Icon(
-                            Icons.refresh,
-                            size: 18,
-                            color: Theme.of(
-                              context,
-                            ).colorScheme.onSurfaceVariant,
-                          ),
-                  ),
-                ),
+                        : const Icon(Icons.refresh),
+                  )
+                : Tooltip(
+                    message: '重载书源列表与本机索引视图',
+                    child: InkWell(
+                      onTap: _refreshingSources
+                          ? null
+                          : () => _refreshSources(showFeedback: true),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: _refreshingSources
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : Icon(
+                                Icons.refresh,
+                                size: 18,
+                                color: Theme.of(
+                                  context,
+                                ).colorScheme.onSurfaceVariant,
+                              ),
+                      ),
+                    ),
+                  );
+            final addAction = compact
+                ? IconButton(
+                    tooltip: '添加书源',
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    visualDensity: VisualDensity.standard,
+                    onPressed: () => showRchDialog(
+                      context: context,
+                      builder: (c) => const AddSourceDialog(),
+                    ),
+                    icon: const Icon(Icons.add),
+                  )
+                : InkWell(
+                    onTap: () => showRchDialog(
+                      context: context,
+                      builder: (c) => const AddSourceDialog(),
+                    ),
+                    borderRadius: BorderRadius.circular(4),
+                    child: Padding(
+                      padding: const EdgeInsets.all(2),
+                      child: Icon(
+                        Icons.add,
+                        size: 18,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  );
+            return Padding(
+              padding: EdgeInsets.symmetric(horizontal: compact ? 16 : 14),
+              child: Row(
+                children: [
+                  if (!compact)
+                    Text(
+                      '书源',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
+                    ),
+                  const Spacer(),
+                  refreshAction,
+                  addAction,
+                ],
               ),
-              InkWell(
-                onTap: () => _importLocalComics(),
-                borderRadius: BorderRadius.circular(4),
-                child: Padding(
-                  padding: EdgeInsets.all(2),
-                  child: Icon(
-                    Icons.add_photo_alternate_outlined,
-                    size: 18,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              InkWell(
-                onTap: () => showRchDialog(
-                  context: context,
-                  builder: (c) => const AddSourceDialog(),
-                ),
-                borderRadius: BorderRadius.circular(4),
-                child: Padding(
-                  padding: EdgeInsets.all(2),
-                  child: Icon(
-                    Icons.add,
-                    size: 18,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-            ],
-          ),
+            );
+          },
         ),
         const SizedBox(height: 4),
         Expanded(
@@ -593,7 +812,13 @@ class _HomePageState extends State<HomePage> {
     var failure = '';
     try {
       await store.load(force: true, persist: false);
-      await LibraryCatalogStore.instance.loadTree();
+      final catalog = LibraryCatalogStore.instance;
+      await catalog.loadTree();
+      // loadTree() catches its own errors and returns with loaded=false.
+      // Do not report the refresh as successful when that projection failed.
+      if (!catalog.loaded) {
+        failure = '书源树加载失败';
+      }
       await RemoteScanCoordinator.instance.restoreStatuses(store.sources);
     } catch (error) {
       // 不能再静默：刷新失败必须让用户**看见**，否则就是"点了没反应"。
@@ -623,110 +848,6 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// 从系统文件选择器（Android=SAF）导入本地漫画：流式复制进应用私有 books/
-  /// 目录，并创建/复用指向该目录的本地书源，随后跳转到该书源。
-  Future<void> _importLocalComics() async {
-    final files = await openFiles(
-      acceptedTypeGroups: const [
-        XTypeGroup(
-          label: '漫画文件',
-          extensions: [
-            'cbz',
-            'zip',
-            'epub',
-            'cb7',
-            '7z',
-            'cbt',
-            'tar',
-            'pdf',
-            'cbr',
-            'rar',
-            'mobi',
-            'azw',
-            'azw3',
-          ],
-        ),
-      ],
-    );
-    if (files.isEmpty || !mounted) return;
-
-    final supportDir = await getApplicationSupportDirectory();
-    final booksDir = Directory(
-      '${supportDir.path}${Platform.pathSeparator}books',
-    );
-    await booksDir.create(recursive: true);
-
-    var copied = 0;
-    final failed = <String>[];
-    for (final f in files) {
-      final name = safeImportedFileName(f.name);
-      try {
-        var dest = File('${booksDir.path}${Platform.pathSeparator}$name');
-        if (await dest.exists()) {
-          final dot = name.lastIndexOf('.');
-          final stem = dot > 0 ? name.substring(0, dot) : name;
-          final ext = dot > 0 ? name.substring(dot) : '';
-          var n = 2;
-          while (await dest.exists()) {
-            dest = File(
-              '${booksDir.path}${Platform.pathSeparator}$stem ($n)$ext',
-            );
-            n++;
-          }
-        }
-        await f.saveTo(dest.path);
-        copied++;
-      } catch (e) {
-        failed.add('${f.name.isEmpty ? name : f.name}: $e');
-      }
-    }
-
-    final store = LibraryStore.instance;
-    final booksPath = booksDir.path;
-    BookSource? src;
-    for (final s in store.sources) {
-      if (s.type == 'local' && s.path == booksPath) {
-        src = s;
-        break;
-      }
-    }
-    if (src == null) {
-      src = BookSource(
-        id: 'local_import',
-        type: 'local',
-        name: '导入的漫画',
-        path: booksPath,
-      );
-      try {
-        await store.addSource(src);
-      } catch (e) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('文件已导入，但创建本地书源失败：$e')));
-        return;
-      }
-    }
-
-    if (!mounted) return;
-    setState(() {
-      _section = 'source';
-      _source = src;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          failed.isEmpty
-              ? '已导入 $copied 本漫画'
-              : '已导入 $copied 本，${failed.length} 本失败',
-        ),
-      ),
-    );
-    if (failed.isNotEmpty) {
-      debugPrint('[import] 导入失败: ${failed.join('; ')}');
-    }
-  }
-
   Widget _nav(IconData icon, String label, String s) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
     child: ListTile(
@@ -744,8 +865,10 @@ class _HomePageState extends State<HomePage> {
   // 右侧内容区 —— 全局模式 vs 筛选模式共用 _textSearch + _tags
   // ============================================================
   Widget _buildContent() {
-    // 全局模式：使用 globalSearch() 跨所有书源搜索
-    if (_globalMode) return _buildGlobalResults();
+    // 桌面端保留全局搜索语义；紧凑端只在最近页展示跨书源结果。
+    if (_globalMode && (!isCompact(context) || _section == 'recent')) {
+      return _buildGlobalResults();
+    }
     // 筛选模式：过滤当前视图
     return switch (_section) {
       'recent' => _buildLocalResults(LibraryStore.instance.recent, '最近阅读'),
@@ -790,6 +913,19 @@ class _HomePageState extends State<HomePage> {
 
   // ---- 本地视图结果（最近/最多） ----
   /// 从完整的已索引书库中随机挑一本并打开。
+  bool _hasReadableIndexedComics() {
+    final catalog = LibraryCatalogStore.instance;
+    if (!catalog.loaded) return false;
+    return catalog.devices
+        .expand((device) => device.sources)
+        .any(
+          (source) =>
+              source.comicCount.toInt() > 0 &&
+              source.hasLocalSource &&
+              (source.status == 'read' || source.status == 'needs_network'),
+        );
+  }
+
   Future<void> _randomPickFrom() async {
     if (_randomPicking) return;
     setState(() => _randomPicking = true);
@@ -814,14 +950,316 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Widget _buildCompactEmptyState({
+    required IconData icon,
+    required String title,
+    required String message,
+    required String actionLabel,
+    required VoidCallback onAction,
+  }) {
+    final theme = Theme.of(context);
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 40, color: theme.colorScheme.primary),
+              const SizedBox(height: 12),
+              Text(
+                title,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
+                onPressed: onAction,
+                icon: const Icon(Icons.arrow_forward),
+                label: Text(actionLabel),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCompactRecentResults(List<ReadRecord> records) {
+    final filtersActive =
+        _compactRecentSearchOpen &&
+        (_textSearch.trim().isNotEmpty ||
+            _tags.isNotEmpty ||
+            _tagDraft.trim().isNotEmpty);
+    if (records.isEmpty) {
+      if (filtersActive) {
+        return _buildCompactEmptyState(
+          icon: Icons.search_off,
+          title: '没有匹配的最近阅读',
+          message: '试试调整关键词或标签条件。',
+          actionLabel: '清除筛选',
+          onAction: _closeCompactRecentSearch,
+        );
+      }
+      if (!LibraryCatalogStore.instance.loaded) {
+        return _buildCompactEmptyState(
+          icon: Icons.help_outline,
+          title: '暂无法确认书库状态',
+          message: '查看书源状态后，再选择下一步。',
+          actionLabel: '查看书源',
+          onAction: () => _onCompactNav(3),
+        );
+      }
+      if (_hasReadableIndexedComics()) {
+        return _buildCompactEmptyState(
+          icon: Icons.menu_book_outlined,
+          title: '还没有阅读记录',
+          message: '从已索引的可读漫画中随机挑一本开始。',
+          actionLabel: '随机一本',
+          onAction: _randomPickFrom,
+        );
+      }
+      return _buildCompactEmptyState(
+        icon: Icons.add_to_photos_outlined,
+        title: '还没有可读漫画',
+        message: '添加书源并完成索引后，就能从这里开始阅读。',
+        actionLabel: '添加书源',
+        onAction: () => _onCompactNav(3),
+      );
+    }
+
+    final ordered = List<ReadRecord>.of(records)
+      ..sort((a, b) {
+        final byReadTime = b.lastReadAt.compareTo(a.lastReadAt);
+        return byReadTime != 0 ? byReadTime : a.title.compareTo(b.title);
+      });
+    final latest = ordered.first;
+    final history = ordered.skip(1).toList();
+
+    return CustomScrollView(
+      key: PageStorageKey<String>('compact-recent:$_compactRecentQuery'),
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          sliver: SliverToBoxAdapter(
+            child: _buildCompactContinueReadingCard(latest),
+          ),
+        ),
+        if (history.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Text(
+                '阅读历史',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+            ),
+          ),
+        if (history.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.all(16),
+            sliver: SliverGrid(
+              gridDelegate: comicPosterGridDelegate(
+                context,
+                maxCrossAxisExtent: 180,
+                childAspectRatio: 0.66,
+                mobileCoverAspectRatio: 0.66,
+                crossAxisSpacing: 12,
+                mainAxisSpacing: 12,
+                mobileHorizontalPadding: 32,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (context, index) =>
+                    _buildCompactRecentHistoryCard(history[index]),
+                childCount: history.length,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildCompactContinueReadingCard(ReadRecord record) {
+    final theme = Theme.of(context);
+    final source = LibraryStore.instance.sourceById(record.sourceId);
+    final canRead = source != null && !source.remoteOnly;
+    final coverWidth = (MediaQuery.sizeOf(context).width * 0.24)
+        .clamp(72.0, 96.0)
+        .toDouble();
+    final cover = source == null
+        ? DecoratedBox(
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest,
+            ),
+            child: Icon(
+              Icons.menu_book_outlined,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          )
+        : ComicCover(source: source, path: record.path);
+
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(
+                width: coverWidth,
+                child: AspectRatio(aspectRatio: 0.66, child: cover),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '上次阅读',
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: theme.colorScheme.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    record.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '读到第 ${record.lastPage + 1} 页 · 看过 ${record.readCount} 次',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 48,
+                    child: FilledButton.icon(
+                      onPressed: canRead
+                          ? () => openBook(
+                              context,
+                              source,
+                              record.path,
+                              record.title,
+                            )
+                          : null,
+                      icon: const Icon(Icons.menu_book_outlined),
+                      label: Text(canRead ? '继续阅读' : '书源不可用'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCompactRecentHistoryCard(ReadRecord record) {
+    final source = LibraryStore.instance.sourceById(record.sourceId);
+    if (source == null) {
+      final theme = Theme.of(context);
+      return Card(
+        child: Column(
+          children: [
+            Expanded(
+              child: Center(
+                child: Icon(
+                  Icons.menu_book_outlined,
+                  color: theme.colorScheme.onSurfaceVariant,
+                  size: 36,
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(6, 5, 6, 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    record.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall,
+                  ),
+                  Text(
+                    '读到 ${record.lastPage + 1} 页 · 看过 ${record.readCount} 次',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    void details() {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => BookDetailPage(
+            source: source,
+            path: record.path,
+            title: record.title,
+          ),
+        ),
+      );
+    }
+
+    return comicDetailContextMenu(
+      context,
+      onDetails: details,
+      child: ComicCard(
+        source: source,
+        path: record.path,
+        title: record.title,
+        subtitle: '读到 ${record.lastPage + 1} 页 · 看过 ${record.readCount} 次',
+        onTap: comicTapHandler(
+          context,
+          canRead: !source.remoteOnly,
+          onRead: () => openBook(context, source, record.path, record.title),
+          onDetails: details,
+          onDesktopTap: details,
+        ),
+        onLongPress: () => showComicDetailPrompt(context, onDetails: details),
+      ),
+    );
+  }
+
   Widget _buildLocalResults(List<ReadRecord> records, String title) {
     var list = records;
     final store = LibraryStore.instance;
-    if (_textSearch.isNotEmpty) {
+    final searchActive =
+        !isCompact(context) ||
+        (_section == 'recent' && _compactRecentSearchOpen);
+    if (searchActive && _textSearch.isNotEmpty) {
       final q = _textSearch.toLowerCase();
       list = list.where((r) => r.title.toLowerCase().contains(q)).toList();
     }
-    if (_tags.isNotEmpty) {
+    if (searchActive && _tags.isNotEmpty) {
       list = list.where((r) {
         final key = bookKeyOf(r.sourceType, r.sourceId, r.path);
         final m = store.metas[key] ?? store.metas['${r.sourceId}|${r.path}'];
@@ -833,6 +1271,9 @@ class _HomePageState extends State<HomePage> {
         return _tags.every(assigned.contains);
       }).toList();
     }
+    if (isCompact(context) && _section == 'recent') {
+      return _buildCompactRecentResults(list);
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -840,13 +1281,14 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
           child: Row(
             children: [
-              Text(
-                title,
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
+              if (!isCompact(context))
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
-              ),
               const Spacer(),
               TextButton.icon(
                 onPressed: _randomPicking ? null : _randomPickFrom,
@@ -874,6 +1316,11 @@ class _HomePageState extends State<HomePage> {
                   ),
                 )
               : GridView.builder(
+                  key: isCompact(context)
+                      ? PageStorageKey<String>(
+                          'compact-recent:$_compactRecentQuery',
+                        )
+                      : null,
                   padding: const EdgeInsets.all(16),
                   gridDelegate: comicPosterGridDelegate(
                     context,
@@ -991,6 +1438,26 @@ class _HomePageState extends State<HomePage> {
         rows = genres.take(10).map((e) => (e.key, e.value, null)).toList();
     }
 
+    final dimensions = const ['漫画', '系列', '标签', '作者', '类别'];
+    final compactDimSwitch = SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          for (final dimension in dimensions)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ChoiceChip(
+                key: ValueKey<String>('compact-stats-dimension-$dimension'),
+                label: Text(dimension),
+                selected: _statsDim == dimension,
+                onSelected: (selected) {
+                  if (selected) setState(() => _statsDim = dimension);
+                },
+              ),
+            ),
+        ],
+      ),
+    );
     final dimSwitch = SegmentedButton<String>(
       style: const ButtonStyle(visualDensity: VisualDensity.compact),
       showSelectedIcon: false,
@@ -1007,20 +1474,7 @@ class _HomePageState extends State<HomePage> {
     // 窄屏（手机）：标题独占一行，维度切换横滑，避免 5 段 SegmentedButton 溢出；
     // 宽屏（桌面/平板）：标题与切换条同行。
     final header = isCompact(context)
-        ? Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '阅读统计',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 8),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: dimSwitch,
-              ),
-            ],
-          )
+        ? compactDimSwitch
         : Row(
             children: [
               const Text(
@@ -1040,7 +1494,15 @@ class _HomePageState extends State<HomePage> {
           child: header,
         ),
         Expanded(
-          child: rows.isEmpty
+          child: rows.isEmpty && isCompact(context)
+              ? _buildCompactEmptyState(
+                  icon: Icons.analytics_outlined,
+                  title: '暂无统计',
+                  message: '开始阅读后，这里会显示现有阅读次数和标签统计。',
+                  actionLabel: '去书源',
+                  onAction: () => _onCompactNav(3),
+                )
+              : rows.isEmpty
               ? Center(
                   child: Text(
                     '暂无统计\n去书源里打开一些漫画吧',
@@ -1051,6 +1513,9 @@ class _HomePageState extends State<HomePage> {
                   ),
                 )
               : ListView.separated(
+                  key: isCompact(context)
+                      ? PageStorageKey<String>('compact-stats-$_statsDim')
+                      : null,
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                   itemCount: rows.length,
                   separatorBuilder: (_, _) => const Divider(height: 1),
@@ -1917,6 +2382,22 @@ class _HomePageState extends State<HomePage> {
   // ============================================================
   // 标签管理
   // ============================================================
+  int _compareCompactTagRows(
+    (String, int, int) left,
+    (String, int, int) right,
+  ) {
+    final leftName = left.$1.toLowerCase();
+    final rightName = right.$1.toLowerCase();
+    if (_compactTagSort == 'name') {
+      final byName = leftName.compareTo(rightName);
+      return byName != 0 ? byName : left.$1.compareTo(right.$1);
+    }
+    final byCount = right.$2.compareTo(left.$2);
+    if (byCount != 0) return byCount;
+    final byName = leftName.compareTo(rightName);
+    return byName != 0 ? byName : left.$1.compareTo(right.$1);
+  }
+
   Widget _buildTagManager() => ListenableBuilder(
     // Metadata/resource tags live in TagRepository, while BookMeta fields
     // live in LibraryStore. Listen to both so returning from a detail page
@@ -1943,10 +2424,13 @@ class _HomePageState extends State<HomePage> {
             ),
           )
           .toList(growable: false);
-      final q = _textSearch.toLowerCase();
-      final filtered = q.isEmpty
-          ? stats
-          : stats.where((s) => s.$1.toLowerCase().contains(q)).toList();
+      final q = (isCompact(c) ? _compactTagQuery : _textSearch).toLowerCase();
+      final filtered =
+          (q.isEmpty
+                  ? stats
+                  : stats.where((s) => s.$1.toLowerCase().contains(q)))
+              .toList();
+      if (isCompact(c)) filtered.sort(_compareCompactTagRows);
       final metaTags = filtered.where((s) => metaSet.contains(s.$1)).toList();
       final normalTags = filtered
           .where((s) => !metaSet.contains(s.$1))
@@ -2068,36 +2552,44 @@ class _HomePageState extends State<HomePage> {
           Expanded(
             flex: 3,
             child: filtered.isEmpty
-                ? Center(
-                    child: Text(
-                      '暂无标签',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                    ),
+                ? _buildTagManagerEmptyState(
+                    c,
+                    showNoResults:
+                        isCompact(c) && q.isNotEmpty && stats.isNotEmpty,
                   )
                 : ListView(
+                    key: isCompact(c)
+                        ? const PageStorageKey<String>('compact-tags-v2')
+                        : null,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isCompact(c) ? 16 : 0,
+                    ),
                     children: [
                       ...orderedGroups.map(
-                        (g) => ExpansionTile(
-                          key: ValueKey('meta-${g.$1}-$q'),
-                          initiallyExpanded: q.isNotEmpty
-                              ? true
-                              : (_metaExpandedGroups[g.$1] ?? false),
-                          onExpansionChanged: (v) =>
-                              setState(() => _metaExpandedGroups[g.$1] = v),
-                          leading: Icon(
-                            Icons.label,
-                            color: Theme.of(context).colorScheme.error,
-                          ),
-                          title: Text(
-                            '${g.$1} (${g.$2.length})',
-                            style: TextStyle(
+                        (g) => PageStorage(
+                          // Expansion state is owned by _metaExpandedGroups;
+                          // do not share its storage with the scroll offset.
+                          bucket: PageStorageBucket(),
+                          child: ExpansionTile(
+                            key: ValueKey('meta-${g.$1}-$q'),
+                            initiallyExpanded: q.isNotEmpty
+                                ? true
+                                : (_metaExpandedGroups[g.$1] ?? false),
+                            onExpansionChanged: (v) =>
+                                setState(() => _metaExpandedGroups[g.$1] = v),
+                            leading: Icon(
+                              Icons.label,
                               color: Theme.of(context).colorScheme.error,
-                              fontWeight: FontWeight.w600,
                             ),
+                            title: Text(
+                              '${g.$1} (${g.$2.length})',
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.error,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            children: g.$2.map((t) => tile(t, true)).toList(),
                           ),
-                          children: g.$2.map((t) => tile(t, true)).toList(),
                         ),
                       ),
                       ...normalTags.map((t) => tile(t, false)),
@@ -2112,6 +2604,43 @@ class _HomePageState extends State<HomePage> {
       );
     },
   );
+
+  Widget _buildTagManagerEmptyState(
+    BuildContext context, {
+    required bool showNoResults,
+  }) {
+    final theme = Theme.of(context);
+    if (!showNoResults) {
+      return Center(
+        child: Text(
+          '暂无标签',
+          style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+        ),
+      );
+    }
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '没有匹配的标签',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextButton.icon(
+            onPressed: () {
+              _compactTagSearchCtrl.clear();
+              setState(() => _compactTagQuery = '');
+            },
+            icon: const Icon(Icons.clear),
+            label: const Text('清除搜索'),
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _buildTagDetail(String tag) {
     final cacheKey =
@@ -2165,6 +2694,9 @@ class _HomePageState extends State<HomePage> {
                       ),
                     )
                   : GridView.builder(
+                      key: isCompact(context)
+                          ? PageStorageKey<String>('compact-tag-detail:$tag')
+                          : null,
                       padding: const EdgeInsets.all(16),
                       gridDelegate: comicPosterGridDelegate(
                         context,
@@ -2237,10 +2769,12 @@ class _HomePageState extends State<HomePage> {
     required IconData icon,
     required List<Widget> children,
     bool initiallyExpanded = false,
+    Widget? subtitle,
   }) => ExpansionTile(
     initiallyExpanded: initiallyExpanded,
     leading: Icon(icon, size: 20),
     title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+    subtitle: subtitle,
     tilePadding: const EdgeInsets.symmetric(horizontal: 4),
     childrenPadding: const EdgeInsets.only(left: 4, right: 4, bottom: 8),
     // ExpansionTile lays out children with loose constraints. Give each setting
@@ -2252,82 +2786,177 @@ class _HomePageState extends State<HomePage> {
     ],
   );
 
+  /// 设置页 EH 分类标题下那行读数。折叠时也看得见。
+  Widget _ehTorrentSubtitle() => ListenableBuilder(
+    listenable: EhSubscriptionStore.instance,
+    builder: (context, _) {
+      final store = EhSubscriptionStore.instance;
+      final summary = EhTorrentSummary.from(
+        disk: store.torrentDirectoryReport,
+        manifest: EhManifestReport.fromItems(store.manifest),
+      );
+      if (!summary.available) return const SizedBox.shrink();
+      return Text(
+        summary.headline,
+        key: const ValueKey('eh_torrent_subtitle'),
+        style: Theme.of(context).textTheme.bodySmall,
+      );
+    },
+  );
+
+  List<_SettingsCategorySpec> _settingsCategories() => [
+    _SettingsCategorySpec(
+      title: '阅读',
+      icon: Icons.menu_book_outlined,
+      buildChildren: (s) => [
+        _readingDefaults(s),
+        _keybinds(s),
+        _renderWidth(s),
+        _coverQuality(s),
+      ],
+    ),
+    _SettingsCategorySpec(
+      title: '书源与采集',
+      icon: Icons.cloud_outlined,
+      buildChildren: (s) => [
+        _remoteSources(s),
+        _localComics(s),
+        const ScrapePanel(),
+        const SizedBox(height: 28),
+        const EhAutoScrapePanel(),
+      ],
+    ),
+    _SettingsCategorySpec(
+      title: 'EH 订阅与自动化',
+      icon: Icons.rss_feed_outlined,
+      buildSubtitle: _ehTorrentSubtitle,
+      buildChildren: (_) => [
+        EhTorrentSummaryCard(
+          store: EhSubscriptionStore.instance,
+          onRefresh: () =>
+              EhSubscriptionStore.instance.refreshTorrentDirectory(),
+        ),
+        const SizedBox(height: 12),
+        EhSubscriptionPanel(onAdd115Source: _add115SourceFromEhWorkflow),
+      ],
+    ),
+    _SettingsCategorySpec(
+      title: '网络',
+      icon: Icons.wifi_tethering_outlined,
+      buildChildren: (_) => [const EhNetworkSettingsPanel()],
+    ),
+    _SettingsCategorySpec(
+      title: '缓存与存储',
+      icon: Icons.storage_outlined,
+      buildChildren: (_) => [
+        const CacheManagerPanel(),
+        const _StoragePermissionTile(),
+      ],
+    ),
+    _SettingsCategorySpec(
+      title: '同步与备份',
+      icon: Icons.sync_outlined,
+      buildChildren: (_) => [const SyncPanel(), const BackupPanel()],
+    ),
+    _SettingsCategorySpec(
+      title: '外观与布局',
+      icon: Icons.palette_outlined,
+      buildChildren: (s) => [
+        _theme(s),
+        _mobilePosterColumns(s),
+        _tabletLayout(s),
+      ],
+    ),
+    _SettingsCategorySpec(
+      title: '关于与更新',
+      icon: Icons.system_update_alt_outlined,
+      buildChildren: (_) => [const UpdatePanel()],
+    ),
+  ];
+
+  void _openSettingsCategory(_SettingsCategorySpec category) {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: Text(category.title)),
+          body: SafeArea(
+            child: ListenableBuilder(
+              listenable: LibraryStore.instance,
+              builder: (context, _) => ListView(
+                key: PageStorageKey<String>(
+                  'compact-settings-category-${category.title}',
+                ),
+                padding: const EdgeInsets.all(16),
+                children: [
+                  for (final child in category.buildChildren(
+                    LibraryStore.instance.settings,
+                  ))
+                    SizedBox(width: double.infinity, child: child),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildSettings() {
-    final s = LibraryStore.instance.settings;
     return ListenableBuilder(
       listenable: LibraryStore.instance,
-      builder: (c, _) => ListView(
-        padding: EdgeInsets.all(isCompact(c) ? 16 : 24),
-        children: [
-          const Text(
-            '设置',
-            style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 16),
-          // 第 72 轮：设置项已增多，按**类别折叠**，减少"找不到"的成本。
-          // 只包一层 ExpansionTile，**不改任何设置项自身的实现与顺序**。
-          _settingsCategory(
-            title: '阅读',
-            icon: Icons.menu_book_outlined,
-            initiallyExpanded: true,
-            children: [
-              _readingDefaults(s),
-              _keybinds(s),
-              _renderWidth(s),
-              _coverQuality(s),
+      builder: (c, _) {
+        final compact = isCompact(c);
+        final s = LibraryStore.instance.settings;
+        final categories = _settingsCategories();
+        return ListView(
+          key: compact
+              ? const PageStorageKey<String>('compact-settings')
+              : null,
+          padding: EdgeInsets.all(compact ? 16 : 24),
+          children: [
+            if (!compact) ...[
+              const Text(
+                '设置',
+                style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 16),
             ],
-          ),
-          _settingsCategory(
-            title: '书源与采集',
-            icon: Icons.cloud_outlined,
-            children: [
-              _remoteSources(s),
-              _localComics(s),
-              const ScrapePanel(),
-              const SizedBox(height: 28),
-              const EhAutoScrapePanel(),
-            ],
-          ),
-          _settingsCategory(
-            title: 'EH 订阅与自动化',
-            icon: Icons.rss_feed_outlined,
-            children: [
-              EhSubscriptionPanel(onAdd115Source: _add115SourceFromEhWorkflow),
-            ],
-          ),
-          _settingsCategory(
-            title: '网络',
-            icon: Icons.wifi_tethering_outlined,
-            children: [const EhNetworkSettingsPanel()],
-          ),
-          _settingsCategory(
-            title: '缓存与存储',
-            icon: Icons.storage_outlined,
-            children: [
-              const CacheManagerPanel(),
-              const _StoragePermissionTile(),
-            ],
-          ),
-          _settingsCategory(
-            title: '同步与备份',
-            icon: Icons.sync_outlined,
-            children: [const SyncPanel(), const BackupPanel()],
-          ),
-          _settingsCategory(
-            title: '外观与布局',
-            icon: Icons.palette_outlined,
-            children: [_theme(s), _mobilePosterColumns(s), _tabletLayout(s)],
-          ),
-          // 2026-09-22（用户要求）：「关于与更新」独立成一栏 —— 它属于"版本与更新"，
-          // 与"同步与备份"不是一类；放在最后符合"关于"类入口的习惯。
-          _settingsCategory(
-            title: '关于与更新',
-            icon: Icons.system_update_alt_outlined,
-            children: [const UpdatePanel()],
-          ),
-          const SizedBox(height: 24),
-        ],
-      ),
+            if (compact)
+              for (final category in categories)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Card(
+                    margin: EdgeInsets.zero,
+                    clipBehavior: Clip.antiAlias,
+                    child: ListTile(
+                      key: ValueKey(
+                        'mobile-settings-category-${category.title}',
+                      ),
+                      minTileHeight: 64,
+                      leading: Icon(category.icon),
+                      title: Text(
+                        category.title,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: category.buildSubtitle?.call(),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _openSettingsCategory(category),
+                    ),
+                  ),
+                )
+            else
+              // Desktop keeps the current expanded-in-place settings layout.
+              for (final category in categories)
+                _settingsCategory(
+                  title: category.title,
+                  icon: category.icon,
+                  subtitle: category.buildSubtitle?.call(),
+                  children: category.buildChildren(s),
+                ),
+            const SizedBox(height: 24),
+          ],
+        );
+      },
     );
   }
 
@@ -2974,6 +3603,22 @@ class _HomePageState extends State<HomePage> {
                 ),
               ],
             ),
+          ),
+        ]),
+        section('任务进度浮窗', [
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final option in const [('bar', '长条'), ('circle', '圆形')])
+                ChoiceChip(
+                  label: Text(option.$2),
+                  selected: s.taskIndicatorStyle == option.$1,
+                  onSelected: (_) {
+                    s.taskIndicatorStyle = option.$1;
+                    LibraryStore.instance.updateSettings(s);
+                  },
+                ),
+            ],
           ),
         ]),
         if (defaultTargetPlatform == TargetPlatform.windows)

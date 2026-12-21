@@ -451,6 +451,7 @@ class AppSettings {
   bool useSystemDynamicColors;
   String windowMaterial; // standard | mica
   String overlayMaterial; // standard | acrylic
+  String taskIndicatorStyle; // bar | circle
   String tabletOverlayMaterial; // standard | frosted (Android tablet)
   ReadMode readMode; // 阅读模式:日漫/美漫/条漫
   bool invertTap; // 日漫模式下点击区是否反向
@@ -489,6 +490,7 @@ class AppSettings {
     this.useSystemDynamicColors = false,
     this.windowMaterial = 'standard',
     this.overlayMaterial = 'standard',
+    this.taskIndicatorStyle = 'bar',
     this.tabletOverlayMaterial = 'standard',
     this.readMode = ReadMode.manga,
     this.invertTap = false,
@@ -513,7 +515,7 @@ class AppSettings {
     this.updateMirrorFetchedAt = 0,
     this.remoteBackgroundScanEnabled = true,
     this.remoteCoverFetchEnabled = true,
-    this.mobilePosterColumns = 2,
+    this.mobilePosterColumns = 3,
     this.tapComicFileWithoutDetails = false,
     List<String>? recentRandomBookKeys,
   }) : keys = keys ?? KeyBinds(),
@@ -528,6 +530,7 @@ class AppSettings {
     'useSystemDynamicColors': useSystemDynamicColors,
     'windowMaterial': windowMaterial,
     'overlayMaterial': overlayMaterial,
+    'taskIndicatorStyle': taskIndicatorStyle,
     'tabletOverlayMaterial': tabletOverlayMaterial,
     'readMode': readMode.name,
     'invertTap': invertTap,
@@ -585,6 +588,10 @@ class AppSettings {
     windowMaterial: const {'standard', 'mica'}.contains(j['windowMaterial'])
         ? j['windowMaterial'] as String
         : 'standard',
+    taskIndicatorStyle:
+        const {'bar', 'circle'}.contains(j['taskIndicatorStyle'])
+        ? j['taskIndicatorStyle'] as String
+        : 'bar',
     overlayMaterial:
         const {'standard', 'acrylic'}.contains(j['overlayMaterial'])
         ? j['overlayMaterial'] as String
@@ -632,7 +639,7 @@ class AppSettings {
     remoteBackgroundScanEnabled:
         (j['remoteBackgroundScanEnabled'] as bool?) ?? true,
     remoteCoverFetchEnabled: (j['remoteCoverFetchEnabled'] as bool?) ?? true,
-    mobilePosterColumns: ((j['mobilePosterColumns'] as num?)?.toInt() ?? 2)
+    mobilePosterColumns: ((j['mobilePosterColumns'] as num?)?.toInt() ?? 3)
         .clamp(2, 4)
         .toInt(),
     tapComicFileWithoutDetails:

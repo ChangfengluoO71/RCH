@@ -178,7 +178,7 @@ class LibraryIndexService {
   static Future<int> buildIndexFromSnapshots(
     BookSource source, {
     bool trackLongTask = true,
-  }) {
+  }) async {
     Future<int> build() async {
       final folders = FolderSnapshotStore.instance.foldersFor(source);
       var n = 0;
@@ -206,12 +206,13 @@ class LibraryIndexService {
     }
 
     if (!trackLongTask) return build();
-    return LongTaskRegistry.instance.run<int>(
-      kind: 'source_snapshot_index',
-      label: '${source.type} 书源快照索引',
-      phase: '整理已浏览目录快照',
-      action: (_) => build(),
-    );
+    return await LongTaskRegistry.instance.tryRun<int>(
+          kind: 'source_snapshot_index',
+          label: '${source.type} 书源快照索引',
+          phase: '整理已浏览目录快照',
+          action: (_) => build(),
+        ) ??
+        0;
   }
 
   /// Refresh local filesystem indexes and persisted remote snapshots. This is

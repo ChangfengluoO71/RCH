@@ -127,13 +127,14 @@ class AutomationCoordinator {
       if (trigger != 'timer') _pendingCycleTrigger = trigger;
       return lastRun;
     }
-    _running = true;
-    final startingGeneration = _dirtyGeneration;
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'automation_cycle',
       label: '同步与本地目录整理',
       phase: quickPoll ? '检查同步状态' : '刷新目录快照',
     );
+    if (taskLease == null) return lastRun;
+    _running = true;
+    final startingGeneration = _dirtyGeneration;
     try {
       final quickPollOutcome = quickPoll
           ? await SyncEngine.instance.probeQuickPoll(background: true)
@@ -248,13 +249,14 @@ class AutomationCoordinator {
       return (_pendingScrapeCompleter ??= Completer<scraperapi.ScrapeRunDto?>())
           .future;
     }
-    _running = true;
-    final startingGeneration = _dirtyGeneration;
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'manual_catalog_scrape',
       label: '手动刮削与本地整理',
       phase: '刷新目录快照',
     );
+    if (taskLease == null) return lastRun;
+    _running = true;
+    final startingGeneration = _dirtyGeneration;
     try {
       taskLease.update(phase: '刮削本地目录');
       return await ForegroundWorkCoordinator.instance.runForeground(

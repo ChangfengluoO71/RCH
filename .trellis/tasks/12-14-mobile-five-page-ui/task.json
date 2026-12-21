@@ -1,0 +1,28 @@
+{
+  "id": "mobile-five-page-ui",
+  "name": "mobile-five-page-ui",
+  "title": "RCH 手机端五页响应式 UI 重构",
+  "description": "对最近阅读、阅读统计、标签管理、书源管理、设置五个主页面做移动端信息架构和响应式布局重构。先在 MuMu 当前安装版逐页观察并与用户五截图建议对照，完成 PRD/design/implement 与验收拆分；经复审和用户明确授权后按阶段实现。保留现有深色主题、Material 3 与五栏导航；桌面端既有高密度布局保持不变。",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "cfl",
+  "assignee": "cfl",
+  "createdAt": "2026-12-14",
+  "completedAt": "2026-12-21",
+  "branch": null,
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-15-reader-controls"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

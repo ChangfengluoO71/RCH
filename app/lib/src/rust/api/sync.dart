@@ -38,6 +38,23 @@ Future<SyncStatusDto> syncStatus() =>
 Future<void> syncSetLastError({required String message}) =>
     RustLib.instance.api.crateApiSyncSyncSetLastError(message: message);
 
+/// 记录一次同步前阶段（建连等）的失败。
+///
+/// `stage` 白名单：`connect` / `probe`，其它值统一归一为 `unknown`（不报错）。
+/// 记录只在异常路径上调用，不能因为一个参数不合法就把整条记录丢掉。
+///
+/// `message` 必须是调用方**已经脱敏**的文本（见 Dart 侧 `sanitizeSyncError`）。
+/// 这里不再做二次脱敏：Rust 侧拿不到“什么是敏感”的完整上下文（比如 UI 文案策略）。
+///
+/// 不增列、不迁移：阶段写进 `summary` 的 `_stage` 键。
+Future<void> syncRecordSyncFailure({
+  required String stage,
+  required String message,
+}) => RustLib.instance.api.crateApiSyncSyncRecordSyncFailure(
+  stage: stage,
+  message: message,
+);
+
 /// 清除同步错误标记。
 Future<void> syncClearLastError() =>
     RustLib.instance.api.crateApiSyncSyncClearLastError();

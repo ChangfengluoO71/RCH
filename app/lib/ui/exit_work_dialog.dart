@@ -8,12 +8,16 @@ class ExitWorkDialog extends StatefulWidget {
     required this.tasks,
     required this.monitorSummary,
     this.monitorStatusUnknown = false,
+    this.monitorIsPolling = false,
+    this.hasActiveRemoteCoverWorkers = false,
     required this.prepareForExit,
   });
 
   final List<LongTaskSnapshot> tasks;
   final Cloud115MonitorSummary monitorSummary;
   final bool monitorStatusUnknown;
+  final bool monitorIsPolling;
+  final bool hasActiveRemoteCoverWorkers;
   final Future<ExitPreparationResult> Function() prepareForExit;
 
   @override
@@ -89,6 +93,16 @@ class _ExitWorkDialogState extends State<ExitWorkDialog> {
                   ),
                   subtitle: Text(task.phase),
                 ),
+              if (widget.hasActiveRemoteCoverWorkers)
+                const ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  leading: Icon(Icons.image_search),
+                  title: Text('远程封面处理'),
+                  subtitle: Text('正在后台处理封面队列'),
+                ),
+              if (widget.monitorIsPolling)
+                const Text('正在核对 115 云端任务；退出会中断本次本地核对，云端下载继续。'),
               if (monitorCount > 0) ...[
                 const Divider(),
                 Text(
@@ -98,7 +112,7 @@ class _ExitWorkDialogState extends State<ExitWorkDialog> {
               if (widget.monitorStatusUnknown) ...[
                 if (monitorCount == 0) const Divider(),
                 const Text(
-                  '无法读取本地 115 监控状态，因此不能确认是否有待核对任务。退出后本地轮询会暂停；已接受的 115 云端下载不受影响，下次打开 RCH 后可继续核对。',
+                  '未能确认本地 115 监控状态，因此不能确认是否有待核对任务。退出后本地轮询会暂停；已接受的 115 云端下载不受影响，下次打开 RCH 后可继续核对。',
                 ),
               ],
               if (resumable.isNotEmpty) ...[

@@ -19,7 +19,8 @@ use sha2::Digest;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct RemoteScanJobDto {
@@ -122,6 +123,44 @@ struct ScanJob {
     config: StartConfig,
     status: Mutex<RemoteScanStatusDto>,
     token: CancellationToken,
+    completion: Arc<ScanCompletion>,
+    control: Mutex<()>,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Default)]
+struct ScanCompletion {
+    // None: still running; Some(true): exited normally; Some(false): panicked.
+    state: Mutex<Option<bool>>,
+    changed: Condvar,
+}
+
+impl ScanCompletion {
+    fn wait(&self, timeout: Duration) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "scan completion unavailable")?;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |s| s.is_none())
+            .map_err(|_| "scan completion unavailable")?;
+        match *state {
+            Some(true) => Ok(()),
+            Some(false) => Err("scan worker failed before stop confirmation".into()),
+            None => Err("scan stop not confirmed before timeout".into()),
+        }
+    }
+}
+
+struct ScanCompletionGuard(Arc<ScanCompletion>);
+impl Drop for ScanCompletionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            *state = Some(!std::thread::panicking());
+            self.0.changed.notify_all();
+        }
+    }
 }
 
 fn jobs() -> &'static Mutex<HashMap<String, Arc<ScanJob>>> {
@@ -129,9 +168,140 @@ fn jobs() -> &'static Mutex<HashMap<String, Arc<ScanJob>>> {
     JOBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cover_workers() -> &'static Mutex<HashSet<String>> {
-    static WORKERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    WORKERS.get_or_init(|| Mutex::new(HashSet::new()))
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Default)]
+struct CoverWorkerState {
+    workers: HashMap<String, bool>,
+    exit_barrier: bool,
+    exit_barrier_tokens: HashSet<u64>,
+    ended_exit_barrier_through: u64,
+    deferred_wakes: HashSet<(String, u64)>,
+}
+
+impl CoverWorkerState {
+    fn admit_wake(&mut self, source_id: &str, session: u64) -> bool {
+        if self.exit_barrier {
+            self.deferred_wakes.insert((source_id.to_string(), session));
+            return false;
+        }
+        let worker_key = format!("{source_id}:{session}");
+        if self.workers.contains_key(&worker_key) {
+            return false;
+        }
+        self.workers.insert(worker_key, true);
+        true
+    }
+
+    fn begin_exit_barrier(&mut self, request_id: u64) -> bool {
+        if request_id == 0 || request_id <= self.ended_exit_barrier_through {
+            return false;
+        }
+        self.exit_barrier_tokens.insert(request_id);
+        self.exit_barrier = true;
+        cover_worker_set_is_active(&self.workers)
+    }
+
+    fn end_exit_barrier(&mut self, request_id: u64) -> HashSet<(String, u64)> {
+        self.ended_exit_barrier_through = self.ended_exit_barrier_through.max(request_id);
+        self.exit_barrier_tokens.remove(&request_id);
+        self.exit_barrier = !self.exit_barrier_tokens.is_empty();
+        if self.exit_barrier {
+            HashSet::new()
+        } else {
+            std::mem::take(&mut self.deferred_wakes)
+        }
+    }
+}
+
+fn cover_workers() -> &'static Mutex<CoverWorkerState> {
+    static WORKERS: OnceLock<Mutex<CoverWorkerState>> = OnceLock::new();
+    WORKERS.get_or_init(|| Mutex::new(CoverWorkerState::default()))
+}
+
+fn cover_workers_changed() -> &'static Condvar {
+    static CHANGED: OnceLock<Condvar> = OnceLock::new();
+    CHANGED.get_or_init(Condvar::new)
+}
+
+struct CoverWorkerGuard(String);
+
+impl Drop for CoverWorkerGuard {
+    fn drop(&mut self) {
+        remove_cover_worker(&self.0);
+    }
+}
+
+fn remove_cover_worker(worker_key: &str) {
+    cover_workers()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .workers
+        .remove(worker_key);
+    cover_workers_changed().notify_all();
+}
+
+fn set_cover_worker_active(worker_key: &str, active: bool) -> bool {
+    let mut state = cover_workers()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if active && state.exit_barrier {
+        return false;
+    }
+    if let Some(current) = state.workers.get_mut(worker_key) {
+        *current = active;
+    }
+    cover_workers_changed().notify_all();
+    true
+}
+
+fn cover_worker_set_is_active(workers: &HashMap<String, bool>) -> bool {
+    workers.values().any(|active| *active)
+}
+
+fn source_has_cover_worker(workers: &HashMap<String, bool>, source_id: &str) -> bool {
+    workers.keys().any(|key| {
+        key.rsplit_once(':')
+            .is_some_and(|(source, _)| source == source_id)
+    })
+}
+
+fn visible_scan_status(status: &str, scan_confirmed: bool, cover_active: bool) -> &str {
+    if scan_confirmed && !cover_active {
+        return status;
+    }
+    match status {
+        "paused" => "pausing",
+        "cancelled" => "cancelling",
+        "complete" | "completed" | "succeeded" | "degraded" | "failed" => "running",
+        _ => status,
+    }
+}
+
+fn existing_worker_blocks_start(status: &str, resume: bool, confirmed: bool) -> bool {
+    !confirmed && (resume || status != "running")
+}
+
+fn wait_for_source_workers(job: &ScanJob, timeout: Duration) -> Result<(), String> {
+    let started = Instant::now();
+    job.completion.wait(timeout)?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    wait_for_cover_workers(&job.config.source_id, remaining)
+}
+
+fn wait_for_cover_workers(source_id: &str, timeout: Duration) -> Result<(), String> {
+    let workers = cover_workers()
+        .lock()
+        .map_err(|_| "cover worker state unavailable")?;
+    let (workers, _) = cover_workers_changed()
+        .wait_timeout_while(workers, timeout, |set| {
+            source_has_cover_worker(&set.workers, source_id)
+        })
+        .map_err(|_| "cover worker state unavailable")?;
+    if source_has_cover_worker(&workers.workers, source_id) {
+        Err("cover worker stop not confirmed before timeout".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Wake the durable cover queue for a source.  A source has at most one
@@ -145,15 +315,26 @@ pub(crate) fn wake_remote_cover_worker(source_id: String, session: u64) {
     // Include the runtime session in the single-flight key.  A previous
     // session can be winding down after a token refresh; it must not prevent
     // the newly authenticated session from taking over the durable queue.
-    let worker_key = format!("{source_id}:{session}");
-    let should_spawn = cover_workers().lock().unwrap().insert(worker_key.clone());
+    let should_spawn = {
+        let mut state = cover_workers()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.admit_wake(&source_id, session)
+    };
     if !should_spawn {
         return;
     }
-    std::thread::spawn(move || {
-        run_remote_cover_worker(&source_id, session);
-        cover_workers().lock().unwrap().remove(&worker_key);
-    });
+    let worker_key = format!("{source_id}:{session}");
+    let cleanup_key = worker_key.clone();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _worker_guard = CoverWorkerGuard(worker_key.clone());
+            run_remote_cover_worker(&source_id, session, &worker_key);
+        })
+        .is_err()
+    {
+        remove_cover_worker(&cleanup_key);
+    }
 }
 
 /// Source-level 唤醒原语（P1-B）。
@@ -595,7 +776,29 @@ fn cover_route_for_job(
 const COVER_BACKGROUND_YIELD_IDLE_MS: i64 = 20_000;
 const COVER_BACKGROUND_YIELD_SLEEP_MS: u64 = 2_000;
 
-fn run_remote_cover_worker(source_id: &str, session: u64) {
+fn wait_for_provider_budget_decision(
+    worker_key: &str,
+    decision: crate::remote_scan::provider_budget::BudgetDecision,
+    now_ms: impl FnOnce() -> i64,
+    release_lease: impl FnOnce(),
+    sleep: impl FnOnce(Duration),
+) -> bool {
+    match decision {
+        crate::remote_scan::provider_budget::BudgetDecision::Granted => false,
+        crate::remote_scan::provider_budget::BudgetDecision::WaitUntil(deadline) => {
+            release_lease();
+            // The worker has released its durable claim and is throttled, not
+            // performing background work. Keep its registry entry so stop
+            // confirmation still waits for the sleeping thread to exit.
+            set_cover_worker_active(worker_key, false);
+            let wait_ms = deadline.saturating_sub(now_ms()).clamp(1, 30_000) as u64;
+            sleep(Duration::from_millis(wait_ms));
+            true
+        }
+    }
+}
+
+fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
     let source_type = db::get().lock().ok().and_then(|conn| {
         conn.query_row(
             "SELECT type FROM book_sources WHERE id=?1",
@@ -618,6 +821,17 @@ fn run_remote_cover_worker(source_id: &str, session: u64) {
         }
         let (job, next_retry_at) = {
             let Ok(conn) = db::get().lock() else { return };
+            let mut worker_state = cover_workers()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if worker_state.exit_barrier {
+                drop(conn);
+                let state = cover_workers_changed()
+                    .wait_while(worker_state, |state| state.exit_barrier)
+                    .unwrap_or_else(|error| error.into_inner());
+                drop(state);
+                continue;
+            }
             let _ = crate::remote_scan::cover_store::recover_expired_leases_on(&conn, db::now_ms());
             let job = match crate::remote_scan::cover_store::claim_next_job_for_source_session_on(
                 &conn,
@@ -642,6 +856,13 @@ fn run_remote_cover_worker(source_id: &str, session: u64) {
             } else {
                 None
             };
+            if job.is_some() {
+                if let Some(active) = worker_state.workers.get_mut(worker_key) {
+                    *active = true;
+                }
+                cover_workers_changed().notify_all();
+            }
+            drop(worker_state);
             (job, next_retry_at)
         };
         let Some(job) = job else {
@@ -651,6 +872,7 @@ fn run_remote_cover_worker(source_id: &str, session: u64) {
             if let Some(next_retry_at) = next_retry_at {
                 let now = db::now_ms();
                 if next_retry_at > now {
+                    set_cover_worker_active(worker_key, false);
                     std::thread::sleep(std::time::Duration::from_millis(
                         (next_retry_at - now).min(30_000) as u64,
                     ));
@@ -676,6 +898,7 @@ fn run_remote_cover_worker(source_id: &str, session: u64) {
                     db::now_ms(),
                 );
             }
+            set_cover_worker_active(worker_key, false);
             std::thread::sleep(std::time::Duration::from_millis(
                 COVER_BACKGROUND_YIELD_SLEEP_MS,
             ));
@@ -696,19 +919,24 @@ fn run_remote_cover_worker(source_id: &str, session: u64) {
             continue;
         };
         let budget_key = cover_budget_key(source_id, &provider_id);
-        if let crate::remote_scan::provider_budget::BudgetDecision::WaitUntil(deadline) =
-            crate::remote_scan::provider_budget::global().try_reserve(&budget_key, db::now_ms())
-        {
-            if let Ok(conn) = db::get().lock() {
-                let _ = crate::remote_scan::cover_store::release_job_lease_on(
-                    &conn,
-                    &job.key,
-                    &owner,
-                    db::now_ms(),
-                );
-            }
-            let wait_ms = deadline.saturating_sub(db::now_ms()).clamp(1, 30_000) as u64;
-            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        let budget_decision =
+            crate::remote_scan::provider_budget::global().try_reserve(&budget_key, db::now_ms());
+        if wait_for_provider_budget_decision(
+            worker_key,
+            budget_decision,
+            db::now_ms,
+            || {
+                if let Ok(conn) = db::get().lock() {
+                    let _ = crate::remote_scan::cover_store::release_job_lease_on(
+                        &conn,
+                        &job.key,
+                        &owner,
+                        db::now_ms(),
+                    );
+                }
+            },
+            std::thread::sleep,
+        ) {
             continue;
         }
         let adapter = crate::api::source::remote_provider_adapter(
@@ -2486,7 +2714,7 @@ fn write_remote_cover_cache(
 }
 
 fn job_dto(job: &ScanJob) -> RemoteScanJobDto {
-    let status = job.status.lock().unwrap();
+    let status = job.status.lock().unwrap_or_else(|error| error.into_inner());
     RemoteScanJobDto {
         job_id: job.job_id.clone(),
         source_id: status.source_id.clone(),
@@ -2512,11 +2740,46 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             return Err("source root changed".into());
         }
     }
-    if let Some(existing) = jobs().lock().unwrap().get(&config.source_id).cloned() {
-        let active = matches!(
-            existing.status.lock().unwrap().status.as_str(),
-            "running" | "paused"
-        );
+    let existing_job = jobs().lock().unwrap().get(&config.source_id).cloned();
+    let mut panicked_worker_exited = false;
+    if let Some(existing) = existing_job {
+        let completion = existing
+            .completion
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| *state);
+        panicked_worker_exited = completion == Some(false);
+        let confirmed = completion.is_some()
+            && cover_workers()
+                .lock()
+                .map(|state| !source_has_cover_worker(&state.workers, &config.source_id))
+                .unwrap_or(false);
+        let start_blocked = {
+            let status = existing
+                .status
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let effective_status = if panicked_worker_exited {
+                "failed"
+            } else {
+                &status.status
+            };
+            existing_worker_blocks_start(effective_status, resume, confirmed)
+        };
+        if start_blocked {
+            return Err("previous scan stop is not confirmed".into());
+        }
+        let active = !panicked_worker_exited
+            && matches!(
+                existing
+                    .status
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .status
+                    .as_str(),
+                "running" | "paused"
+            );
         if active {
             if !resume {
                 return Ok(job_dto(&existing));
@@ -2527,15 +2790,24 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
     // RG-B 健壮性修复（A）：若该源**没有存活 job**，则持久化的 `running` 代际必然是
     // 崩溃/强制退出留下的残留 ⇒ 先落为中断终态再继续。否则下面的 epoch/baseline 证明
     // 会永久拒绝本次启动（用户表现为"扫描启动失败"且无法恢复）。
-    if !jobs().lock().unwrap().contains_key(&config.source_id) {
-        if let Ok(conn) = db::get().lock() {
-            if persistence::recover_interrupted_scan(&conn, &config.source_id).unwrap_or(false) {
-                eprintln!(
-                    "[remote_scan] recovered residual running generation for {}",
-                    config.source_id
-                );
-            }
-        }
+    let recovered = if panicked_worker_exited {
+        let conn = db::get().lock().map_err(|_| "scan recovery unavailable")?;
+        persistence::recover_interrupted_scan(&conn, &config.source_id)
+            .map_err(|_| "scan recovery unavailable".to_string())?
+    } else if !jobs().lock().unwrap().contains_key(&config.source_id) {
+        db::get()
+            .lock()
+            .ok()
+            .and_then(|conn| persistence::recover_interrupted_scan(&conn, &config.source_id).ok())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if recovered {
+        eprintln!(
+            "[remote_scan] recovered residual running generation for {}",
+            config.source_id
+        );
     }
     let adapter = remote_provider_adapter(&config.source_type, config.session, &config.root_path)
         .map_err(|_| "remote session unavailable".to_string())?;
@@ -2647,6 +2919,8 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
         },
         status: Mutex::new(status),
         token: token.clone(),
+        completion: Arc::new(ScanCompletion::default()),
+        control: Mutex::new(()),
     });
     jobs()
         .lock()
@@ -2655,6 +2929,7 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
     let response = job_dto(&job);
     let root = initial_scan_path(&job.config.root_path);
     std::thread::spawn(move || {
+        let _completion = ScanCompletionGuard(Arc::clone(&job.completion));
         let sink: Arc<dyn ScanCommitSink> = Arc::new(SqliteScanSink {
             session: job.config.session,
         });
@@ -3007,9 +3282,63 @@ pub fn remote_scan_recover_interrupted_all() -> std::result::Result<u32, String>
     persistence::recover_all_interrupted_scans(&conn).map_err(|e| e.to_string())
 }
 
+/// Whether any native remote-cover queue worker is currently executing.
+/// Persisted pending/retry rows are deliberately not treated as active work.
+pub fn remote_cover_workers_active() -> std::result::Result<bool, String> {
+    let workers = cover_workers()
+        .lock()
+        .map_err(|_| "cover worker state unavailable".to_string())?;
+    Ok(cover_worker_set_is_active(&workers.workers))
+}
+
+/// Atomically prevent new cover work from being admitted and report whether a
+/// worker already owns active work. Wake requests received under the barrier
+/// remain deferred until the caller releases it after canceling exit.
+pub fn remote_cover_workers_begin_exit_barrier(request_id: u64) -> bool {
+    let mut state = cover_workers()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let active = state.begin_exit_barrier(request_id);
+    drop(state);
+    cover_workers_changed().notify_all();
+    active
+}
+
+/// Release the exit barrier and replay any durable worker wake requests.
+pub fn remote_cover_workers_end_exit_barrier(request_id: u64) {
+    let deferred_wakes = {
+        let mut state = cover_workers()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.end_exit_barrier(request_id)
+    };
+    cover_workers_changed().notify_all();
+    for (source_id, session) in deferred_wakes {
+        wake_remote_cover_worker(source_id, session);
+    }
+}
+
 pub fn remote_scan_status(source_id: String) -> Option<RemoteScanStatusDto> {
     if let Some(job) = jobs().lock().unwrap().get(&source_id) {
-        let mut status = job.status.lock().unwrap().clone();
+        let mut status = job
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let completion = job.completion.state.lock().ok().and_then(|s| *s);
+        if completion == Some(false) {
+            status.status = "failed".into();
+            status.error_code = Some("workerPanic".into());
+        }
+        let cover_active = cover_workers()
+            .lock()
+            .map(|state| source_has_cover_worker(&state.workers, &source_id))
+            .unwrap_or(true);
+        status.status =
+            visible_scan_status(&status.status, completion.is_some(), cover_active).into();
+        if matches!(status.status.as_str(), "pausing" | "cancelling") {
+            status.error_code = None;
+        }
         if let Ok(conn) = db::get().lock() {
             let generation = status.generation;
             refresh_status_counts(&mut status, &conn, generation);
@@ -3134,13 +3463,22 @@ pub fn remote_scan_pause(source_id: String) -> std::result::Result<(), String> {
         .get(&source_id)
         .cloned()
         .ok_or_else(|| "scan job not found".to_string())?;
+    let _control = job
+        .control
+        .try_lock()
+        .map_err(|_| "scan control unavailable or busy")?;
+    if job.completion.state.lock().ok().and_then(|state| *state) == Some(false) {
+        return Err("scan worker failed before stop confirmation".into());
+    }
     job.token.cancel();
-    let mut status = job.status.lock().unwrap();
-    status.status = "paused".into();
-    status.error_code = Some("paused".into());
-    persist_terminal(&status);
-    persist_config_status(&status);
-    Ok(())
+    {
+        let mut status = job.status.lock().unwrap_or_else(|error| error.into_inner());
+        status.status = "paused".into();
+        status.error_code = Some("paused".into());
+        persist_terminal(&status);
+        persist_config_status(&status);
+    }
+    wait_for_source_workers(&job, Duration::from_secs(10))
 }
 
 pub fn remote_scan_resume(source_id: String) -> std::result::Result<(), String> {
@@ -3150,6 +3488,10 @@ pub fn remote_scan_resume(source_id: String) -> std::result::Result<(), String> 
         .get(&source_id)
         .cloned()
         .ok_or_else(|| "scan job not found".to_string())?;
+    let _control = job
+        .control
+        .try_lock()
+        .map_err(|_| "scan control unavailable or busy")?;
     let config = job.config.clone();
     start_job(config, true).map(|_| ())
 }
@@ -3161,13 +3503,22 @@ pub fn remote_scan_cancel(source_id: String) -> std::result::Result<(), String> 
         .get(&source_id)
         .cloned()
         .ok_or_else(|| "scan job not found".to_string())?;
+    let _control = job
+        .control
+        .try_lock()
+        .map_err(|_| "scan control unavailable or busy")?;
+    if job.completion.state.lock().ok().and_then(|state| *state) == Some(false) {
+        return Err("scan worker failed before stop confirmation".into());
+    }
     job.token.cancel();
-    let mut status = job.status.lock().unwrap();
-    status.status = "cancelled".into();
-    status.error_code = Some("cancelled".into());
-    persist_terminal(&status);
-    persist_config_status(&status);
-    Ok(())
+    {
+        let mut status = job.status.lock().unwrap_or_else(|error| error.into_inner());
+        status.status = "cancelled".into();
+        status.error_code = Some("cancelled".into());
+        persist_terminal(&status);
+        persist_config_status(&status);
+    }
+    wait_for_source_workers(&job, Duration::from_secs(10))
 }
 
 #[cfg(test)]
@@ -3178,6 +3529,414 @@ mod tests {
     use std::io;
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
+
+    #[test]
+    fn stop_confirmation_requires_worker_exit_and_reports_timeout_or_panic() {
+        let completion = Arc::new(ScanCompletion::default());
+        assert!(completion.wait(Duration::from_millis(1)).is_err());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_completion = Arc::clone(&completion);
+        let worker = std::thread::spawn(move || {
+            let _guard = ScanCompletionGuard(worker_completion);
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(completion.wait(Duration::from_millis(1)).is_err());
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(completion.wait(Duration::from_millis(1)).is_ok());
+
+        let failed = Arc::new(ScanCompletion::default());
+        let failed_worker = Arc::clone(&failed);
+        let _ = std::thread::spawn(move || {
+            let _guard = ScanCompletionGuard(failed_worker);
+            panic!("test worker failure");
+        })
+        .join();
+        assert!(failed.wait(Duration::from_millis(1)).is_err());
+    }
+
+    #[test]
+    fn stop_confirmation_includes_only_matching_source_cover_workers() {
+        let source = "test-stop-cover:with-colon";
+        let key = format!("{source}:123");
+        cover_workers()
+            .lock()
+            .unwrap()
+            .workers
+            .insert(key.clone(), true);
+        assert!(wait_for_cover_workers(source, Duration::from_millis(1)).is_err());
+        assert!(wait_for_cover_workers("test-stop-cover", Duration::from_millis(1)).is_ok());
+        cover_workers().lock().unwrap().workers.remove(&key);
+        cover_workers_changed().notify_all();
+        assert!(wait_for_cover_workers(source, Duration::from_millis(1)).is_ok());
+    }
+
+    #[test]
+    fn cover_worker_activity_reflects_only_live_worker_set() {
+        assert!(!cover_worker_set_is_active(&HashMap::new()));
+        let workers = HashMap::from([("source-a:1".to_string(), true)]);
+        assert!(cover_worker_set_is_active(&workers));
+        let waiting_workers = HashMap::from([("source-a:1".to_string(), false)]);
+        assert!(!cover_worker_set_is_active(&waiting_workers));
+    }
+
+    #[test]
+    fn cover_exit_barrier_defers_wakes_until_exit_is_cancelled() {
+        let mut state = CoverWorkerState::default();
+        assert!(!state.begin_exit_barrier(1));
+
+        assert!(!state.admit_wake("exit-barrier-source", 77));
+        assert!(state.workers.is_empty());
+        assert_eq!(
+            state.deferred_wakes,
+            HashSet::from([("exit-barrier-source".to_string(), 77)])
+        );
+
+        let deferred = state.end_exit_barrier(1);
+        assert_eq!(deferred.len(), 1);
+        assert!(state.admit_wake("exit-barrier-source", 77));
+        assert_eq!(state.workers.get("exit-barrier-source:77"), Some(&true));
+
+        let mut active = CoverWorkerState::default();
+        active.workers.insert("existing:1".into(), true);
+        assert!(active.begin_exit_barrier(2));
+        assert!(!active.admit_wake("new", 2));
+        assert_eq!(active.workers.len(), 1);
+    }
+
+    #[test]
+    fn late_exit_barrier_begin_after_cancel_is_ignored() {
+        let mut state = CoverWorkerState::default();
+
+        // The Dart timeout path may issue end before a queued native begin is
+        // dispatched. A completed request id makes that late begin inert.
+        assert!(state.end_exit_barrier(7).is_empty());
+        assert!(!state.begin_exit_barrier(7));
+        assert!(!state.exit_barrier);
+        assert!(state.admit_wake("late-begin-source", 77));
+        assert!(state.workers.contains_key("late-begin-source:77"));
+    }
+
+    #[test]
+    fn provider_budget_wait_is_inactive_during_sleep_and_keeps_stop_barrier() {
+        let source = format!("test-cover-budget-wait:{:?}", std::thread::current().id());
+        let key = format!("{source}:1");
+        cover_workers()
+            .lock()
+            .unwrap()
+            .workers
+            .insert(key.clone(), true);
+
+        let lease_released = std::cell::Cell::new(false);
+        let waited = wait_for_provider_budget_decision(
+            &key,
+            crate::remote_scan::provider_budget::BudgetDecision::WaitUntil(120),
+            || 100,
+            || lease_released.set(true),
+            |duration| {
+                assert_eq!(duration, Duration::from_millis(20));
+                assert!(
+                    lease_released.get(),
+                    "durable lease must be released before sleep"
+                );
+                let workers = cover_workers().lock().unwrap();
+                assert_eq!(workers.workers.get(&key), Some(&false));
+                assert!(!cover_worker_set_is_active(&workers.workers));
+                assert!(source_has_cover_worker(&workers.workers, &source));
+                drop(workers);
+                assert!(wait_for_cover_workers(&source, Duration::ZERO).is_err());
+            },
+        );
+
+        assert!(waited);
+        assert!(lease_released.get());
+        assert!(wait_for_cover_workers(&source, Duration::ZERO).is_err());
+        set_cover_worker_active(&key, true);
+        let workers = cover_workers().lock().unwrap();
+        assert_eq!(workers.workers.get(&key), Some(&true));
+        drop(workers);
+        remove_cover_worker(&key);
+    }
+
+    #[test]
+    fn cover_worker_guard_clears_activity_when_worker_unwinds() {
+        let key = format!(
+            "test-cover-guard-unwind:{:?}:1",
+            std::thread::current().id()
+        );
+        cover_workers()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .workers
+            .insert(key.clone(), true);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = CoverWorkerGuard(key.clone());
+            panic!("test cover worker panic");
+        }));
+
+        assert!(result.is_err());
+        assert!(!cover_workers()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .workers
+            .contains_key(&key));
+    }
+
+    #[test]
+    fn stop_confirmation_waiter_wakes_when_cover_worker_exits() {
+        let source = "test-stop-cover-wake";
+        let key = format!("{source}:123");
+        cover_workers()
+            .lock()
+            .unwrap()
+            .workers
+            .insert(key.clone(), true);
+        let (result_tx, result_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            result_tx
+                .send(wait_for_cover_workers(source, Duration::from_secs(2)))
+                .unwrap();
+        });
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        cover_workers().lock().unwrap().workers.remove(&key);
+        cover_workers_changed().notify_all();
+        assert!(result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_ok());
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn stop_confirmation_hides_terminal_states_until_all_workers_finish() {
+        for (terminal, pending) in [
+            ("paused", "pausing"),
+            ("cancelled", "cancelling"),
+            ("complete", "running"),
+            ("failed", "running"),
+        ] {
+            assert_eq!(visible_scan_status(terminal, false, false), pending);
+            assert_eq!(visible_scan_status(terminal, true, true), pending);
+            assert_eq!(visible_scan_status(terminal, true, false), terminal);
+        }
+    }
+
+    #[test]
+    fn stop_confirmation_blocks_new_generation_until_old_worker_is_done() {
+        assert!(existing_worker_blocks_start("paused", false, false));
+        assert!(existing_worker_blocks_start("cancelled", false, false));
+        assert!(existing_worker_blocks_start("complete", false, false));
+        assert!(existing_worker_blocks_start("running", true, false));
+        assert!(!existing_worker_blocks_start("running", false, false));
+        assert!(!existing_worker_blocks_start("paused", true, true));
+    }
+
+    #[test]
+    fn stop_confirmation_panicked_worker_is_terminal_only_after_cover_exits() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("stop-panicked-worker");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-panicked");
+        db::get().lock().unwrap().execute(
+            "INSERT INTO book_sources(id,type,name,path,fingerprint) VALUES(?1,'sftp','fixture','/','fixture-fingerprint')",
+            [&source],
+        ).unwrap();
+        db::get().lock().unwrap().execute(
+            "INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'Running','Snapshot',1)",
+            [&source],
+        ).unwrap();
+        let job = Arc::new(ScanJob {
+            job_id: "test-job".into(),
+            config: StartConfig {
+                source_type: "sftp".into(),
+                source_id: source.clone(),
+                session: 1,
+                root_path: "/".into(),
+                mode: "full".into(),
+                initial_listing_json: None,
+                force_recheck: false,
+            },
+            status: Mutex::new(RemoteScanStatusDto {
+                source_id: source.clone(),
+                status: "running".into(),
+                mode: "full".into(),
+                generation: 1,
+                checkpoint: None,
+                last_success_at: None,
+                error_code: None,
+                processed: 0,
+                total: 0,
+                listing_phase: "pending".into(),
+                directories_checked: 0,
+                discovered_books: 0,
+                discovery_complete: false,
+                ready_books: 0,
+                active_books: 0,
+                pending_books: 0,
+                retry_books: 0,
+                blocked_books: 0,
+                unsupported_books: 0,
+                failed_books: 0,
+                available_books: 0,
+                waiting_books: 0,
+                other_books: 0,
+                view_revision: 0,
+            }),
+            token: CancellationToken::new(),
+            completion: Arc::new(ScanCompletion::default()),
+            control: Mutex::new(()),
+        });
+        jobs()
+            .lock()
+            .unwrap()
+            .insert(source.clone(), Arc::clone(&job));
+        let completion = Arc::clone(&job.completion);
+        let panic_job = Arc::clone(&job);
+        let worker = std::thread::spawn(move || {
+            let _guard = ScanCompletionGuard(completion);
+            let _status = panic_job.status.lock().unwrap();
+            panic!("simulated worker failure");
+        });
+        assert!(worker.join().is_err());
+        assert!(job.completion.wait(Duration::from_millis(1)).is_err());
+        let key = format!("{source}:123");
+        cover_workers()
+            .lock()
+            .unwrap()
+            .workers
+            .insert(key.clone(), true);
+        assert_eq!(
+            remote_scan_status(source.clone()).unwrap().status,
+            "running"
+        );
+        assert_eq!(
+            start_job(job.config.clone(), true).unwrap_err(),
+            "previous scan stop is not confirmed"
+        );
+        cover_workers().lock().unwrap().workers.remove(&key);
+        cover_workers_changed().notify_all();
+        let status = remote_scan_status(source.clone()).unwrap();
+        assert_eq!(status.status, "failed");
+        assert_eq!(status.error_code.as_deref(), Some("workerPanic"));
+        assert!(remote_scan_cancel(source.clone()).is_err());
+        assert!(remote_scan_pause(source.clone()).is_err());
+        assert_eq!(remote_scan_status(source.clone()).unwrap().status, "failed");
+        // No live session is registered in this fixture. Reaching the adapter
+        // error proves the panic no longer blocks the retry at the stop gate.
+        assert_eq!(
+            start_job(job.config.clone(), true).unwrap_err(),
+            "remote session unavailable"
+        );
+        let persisted: String = db::get()
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM remote_scan_state WHERE source_id=?1",
+                [&source],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted, "interrupted");
+        jobs().lock().unwrap().remove(&source);
+    }
+
+    #[test]
+    fn stop_confirmation_pause_waits_for_blocked_worker_and_rejects_racing_control() {
+        let source = "test-stop-confirmation-blocked-worker".to_string();
+        let job = Arc::new(ScanJob {
+            job_id: "test-job".into(),
+            config: StartConfig {
+                source_type: "sftp".into(),
+                source_id: source.clone(),
+                session: 1,
+                root_path: "/".into(),
+                mode: "full".into(),
+                initial_listing_json: None,
+                force_recheck: false,
+            },
+            status: Mutex::new(RemoteScanStatusDto {
+                source_id: source.clone(),
+                status: "running".into(),
+                mode: "full".into(),
+                generation: 1,
+                checkpoint: None,
+                last_success_at: None,
+                error_code: None,
+                processed: 0,
+                total: 0,
+                listing_phase: "pending".into(),
+                directories_checked: 0,
+                discovered_books: 0,
+                discovery_complete: false,
+                ready_books: 0,
+                active_books: 0,
+                pending_books: 0,
+                retry_books: 0,
+                blocked_books: 0,
+                unsupported_books: 0,
+                failed_books: 0,
+                available_books: 0,
+                waiting_books: 0,
+                other_books: 0,
+                view_revision: 0,
+            }),
+            token: CancellationToken::new(),
+            completion: Arc::new(ScanCompletion::default()),
+            control: Mutex::new(()),
+        });
+        jobs()
+            .lock()
+            .unwrap()
+            .insert(source.clone(), Arc::clone(&job));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let completion = Arc::clone(&job.completion);
+        let worker = std::thread::spawn(move || {
+            let _guard = ScanCompletionGuard(completion);
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        started_rx.recv().unwrap();
+        let (pause_tx, pause_rx) = mpsc::channel();
+        let pause_source = source.clone();
+        let pause_thread = std::thread::spawn(move || {
+            pause_tx.send(remote_scan_pause(pause_source)).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !job.token.is_cancelled() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(job.token.is_cancelled());
+        while job.status.lock().unwrap().status != "paused" && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(job.status.lock().unwrap().status, "paused");
+        // A concurrent resume is rejected; the stop call cannot complete while
+        // the actual worker is still held at its deterministic barrier.
+        assert!(remote_scan_resume(source.clone()).is_err());
+        assert!(matches!(
+            pause_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        let status = remote_scan_status(source.clone()).unwrap();
+        assert_eq!(status.status, "pausing");
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(pause_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok());
+        pause_thread.join().unwrap();
+        assert_eq!(remote_scan_status(source.clone()).unwrap().status, "paused");
+        jobs().lock().unwrap().remove(&source);
+    }
 
     struct CoverAdapter {
         started: mpsc::Sender<()>,
@@ -3770,45 +4529,30 @@ mod tests {
     /// 卡片要的 170 档只有 42 本 ⇒ 抓回来的图卡片用不上。
     #[test]
     fn scan_cover_profile_follows_cover_quality_setting() {
+        let _guard = crate::test_globals::db_test_lock();
         let conn = db::get().lock().unwrap();
         let setting = "coverQuality";
-        let restore: Option<String> = conn
-            .query_row(
-                "SELECT value FROM app_settings WHERE key=?1",
-                [setting],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap();
-        let set = |value: Option<&str>| {
-            conn.execute("DELETE FROM app_settings WHERE key=?1", [setting])
-                .unwrap();
-            if let Some(value) = value {
-                conn.execute(
-                    "INSERT INTO app_settings(key,value,updated_at) VALUES(?1,?2,0)",
-                    rusqlite::params![setting, value],
-                )
-                .unwrap();
-            }
-        };
+        // 用 RAII 保证断言失败时也能恢复：旧写法靠函数末尾的 `set(restore)`，
+        // 中途任一条断言失败就漏改设置（会把改过的值留给下一条用例）。
+        // 声明顺序很重要：setting 必须在 conn **之后** ⇒ 它先 drop，不会重入。
+        let scoped = crate::test_globals::ScopedSetting::capture(&conn, setting);
 
-        set(Some("low"));
+        scoped.set(Some("low"));
         assert_eq!(cover_quality_profile_on(&conn), "170x240@1");
-        set(Some("high"));
+        scoped.set(Some("high"));
         assert_eq!(cover_quality_profile_on(&conn), "510x720@1");
-        set(Some("medium"));
+        scoped.set(Some("medium"));
         assert_eq!(
             cover_quality_profile_on(&conn),
             crate::remote_scan::cover_store::DEFAULT_COVER_PROFILE
         );
-        set(None);
+        scoped.set(None);
         assert_eq!(
             cover_quality_profile_on(&conn),
             crate::remote_scan::cover_store::DEFAULT_COVER_PROFILE,
             "设置缺失时必须回落到历史默认档"
         );
-
-        set(restore.as_deref());
+        // 恢复由 scoped 的 Drop 完成，不需要手工 set(restore)
     }
 
     /// ② 策略：**可修复的失败**必须拿到 6h 长期补偿资格，否则永久结案、永不自愈
@@ -4289,6 +5033,8 @@ mod wake_tests {
     /// 每个用例使用独立 source id：全局 DB 与 worker registry 都是进程级的。
     /// 需要 `--test-threads=1`（项目全量门禁即如此运行）。
     fn prepare(source_id: &str, session_token: i64) {
+        // T8：观测**实际传进来的字符串**，失败点精确到这一行，而不是「下一次进入」。
+        crate::test_globals::assert_namespaced_id("source_id", source_id);
         let conn = db::get().lock().unwrap();
         let _ = crate::remote_scan::persistence::migrate(&conn);
         let _ = cover_store::migrate(&conn);
@@ -4321,6 +5067,7 @@ mod wake_tests {
     }
 
     fn set_session_token(source_id: &str, token: i64) {
+        crate::test_globals::assert_namespaced_id("source_id", source_id);
         let conn = db::get().lock().unwrap();
         conn.execute(
             "UPDATE remote_scan_epoch SET session_token=?1 WHERE source_id=?2",
@@ -4340,6 +5087,7 @@ mod wake_tests {
     }
 
     fn seed_pending(source_id: &str, asset_id: &str) {
+        crate::test_globals::assert_namespaced_id("source_id", source_id);
         let conn = db::get().lock().unwrap();
         cover_store::upsert_job_on(
             &conn,
@@ -4358,6 +5106,7 @@ mod wake_tests {
     /// 造一个**未来的** retry_wait 期限：worker 会为它保持存活（睡眠切片 <= 30s），
     /// 这给出一个确定的"worker 正在运行"窗口，而无需长 sleep。
     fn seed_future_retry_wait(source_id: &str, asset_id: &str, in_ms: i64) {
+        crate::test_globals::assert_namespaced_id("source_id", source_id);
         let conn = db::get().lock().unwrap();
         let job = key(source_id, asset_id);
         cover_store::upsert_job_on(
@@ -4398,7 +5147,8 @@ mod wake_tests {
         cover_workers()
             .lock()
             .unwrap()
-            .iter()
+            .workers
+            .keys()
             .filter(|existing| existing.starts_with(&prefix))
             .count()
     }
@@ -4420,60 +5170,76 @@ mod wake_tests {
     /// -> 唤醒正常、不出现第二个 worker、每个 job 恰好被 claim 一次。
     #[test]
     fn source_wake_drains_pending_without_duplicating_the_worker() {
-        let source = "wake-a-source";
-        prepare(source, 42);
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("wake-a");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-a");
+        prepare(&source, 42);
         // 未来 retry 期限必须先就位：它让 worker 消费完 pending 后仍保持存活，
         // 从而给出一个确定的"worker 正在运行"窗口（否则 worker 会立刻退出）。
-        seed_future_retry_wait(source, "asset-hold", 1_200);
-        seed_pending(source, "asset-1");
-        wake_cover_worker_for_source(source);
+        seed_future_retry_wait(&source, "asset-hold", 1_200);
+        seed_pending(&source, "asset-1");
+        wake_cover_worker_for_source(&source);
 
         assert!(
-            wait_until(|| !is_pending(source, "asset-1"), 3_000),
+            wait_until(|| !is_pending(&source, "asset-1"), 3_000),
             "the source wake must start a consumer that drains the pending job"
         );
         assert!(
-            wait_until(|| keys_for(source) == 1, 1_000),
+            wait_until(|| keys_for(&source) == 1, 1_000),
             "worker must stay alive for the future retry deadline"
         );
 
-        seed_pending(source, "asset-2");
-        let observed = keys_for(source);
-        wake_cover_worker_for_source(source);
+        seed_pending(&source, "asset-2");
+        let observed = keys_for(&source);
+        wake_cover_worker_for_source(&source);
         assert!(
-            observed <= 1 && keys_for(source) <= 1,
+            observed <= 1 && keys_for(&source) <= 1,
             "no duplicate worker may be spawned by a second wake"
         );
 
         assert!(
-            wait_until(|| !is_pending(source, "asset-2"), 3_000),
+            wait_until(|| !is_pending(&source, "asset-2"), 3_000),
             "the already-running worker must pick up the new pending job"
         );
         assert_eq!(
-            job_row(source, "asset-2").unwrap().1,
+            job_row(&source, "asset-2").unwrap().1,
             1,
             "a job must be claimed exactly once"
+        );
+
+        // 收尾（全部断言之后）：等本用例的 worker 退出，免得它的写入跨到下一用例。
+        assert!(
+            wait_until(|| keys_for(&source) == 0, worker_exit_budget_ms()),
+            "本用例的 worker 未在预算内退出"
         );
     }
 
     /// B：worker 已退出之后，新的 pending + 可用 session -> 通过 source-level wake 重新启动。
     #[test]
     fn exited_worker_is_restarted_by_a_source_wake() {
-        let source = "wake-b-source";
-        prepare(source, 42);
-        seed_pending(source, "asset-1");
-        wake_cover_worker_for_source(source);
-        assert!(wait_until(|| !is_pending(source, "asset-1"), 3_000));
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("wake-b");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-b");
+        prepare(&source, 42);
+        seed_pending(&source, "asset-1");
+        wake_cover_worker_for_source(&source);
+        assert!(wait_until(|| !is_pending(&source, "asset-1"), 3_000));
         assert!(
-            wait_until(|| keys_for(source) == 0, 2_000),
+            wait_until(|| keys_for(&source) == 0, 2_000),
             "a drained worker must exit and release its single-flight key"
         );
 
-        seed_pending(source, "asset-2");
-        wake_cover_worker_for_source(source);
+        seed_pending(&source, "asset-2");
+        wake_cover_worker_for_source(&source);
         assert!(
-            wait_until(|| !is_pending(source, "asset-2"), 3_000),
+            wait_until(|| !is_pending(&source, "asset-2"), 3_000),
             "a restarted worker must consume the new pending job"
+        );
+        assert!(
+            wait_until(|| keys_for(&source) == 0, worker_exit_budget_ms()),
+            "本用例的 worker 未在预算内退出"
         );
     }
 
@@ -4481,55 +5247,74 @@ mod wake_tests {
     /// （因此没有任何网络 I/O）；session attach 后再唤醒即可被处理。
     #[test]
     fn pending_without_a_session_survives_until_a_session_is_attached() {
-        let source = "wake-c-source";
-        prepare(source, 0);
-        seed_pending(source, "asset-1");
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("wake-c");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-c");
+        prepare(&source, 0);
+        seed_pending(&source, "asset-1");
 
-        wake_cover_worker_for_source(source);
+        wake_cover_worker_for_source(&source);
         std::thread::sleep(std::time::Duration::from_millis(150));
 
         assert_eq!(
-            keys_for(source),
+            keys_for(&source),
             0,
             "without a session the coordinator must not spawn a worker"
         );
         assert!(
-            is_pending(source, "asset-1"),
+            is_pending(&source, "asset-1"),
             "pending work must stay durable when no session is available"
         );
         assert_eq!(
-            job_row(source, "asset-1").unwrap().1,
+            job_row(&source, "asset-1").unwrap().1,
             0,
             "must not be claimed"
         );
 
-        set_session_token(source, 42);
-        wake_cover_worker_for_source(source);
+        set_session_token(&source, 42);
+        wake_cover_worker_for_source(&source);
         assert!(
-            wait_until(|| !is_pending(source, "asset-1"), 3_000),
+            wait_until(|| !is_pending(&source, "asset-1"), 3_000),
             "after the session is attached the durable pending job must be consumed"
+        );
+        assert!(
+            wait_until(|| keys_for(&source) == 0, worker_exit_budget_ms()),
+            "本用例的 worker 未在预算内退出"
         );
     }
 
     /// D：连续多次 source wake -- single-flight 仍成立，只被消费一次。
     #[test]
     fn repeated_source_wakes_do_not_duplicate_consumption() {
-        let source = "wake-d-source";
-        prepare(source, 42);
-        seed_pending(source, "asset-1");
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("wake-d");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-d");
+        prepare(&source, 42);
+        seed_pending(&source, "asset-1");
         for _ in 0..5 {
-            wake_cover_worker_for_source(source);
+            wake_cover_worker_for_source(&source);
             assert!(
-                keys_for(source) <= 1,
+                keys_for(&source) <= 1,
                 "single-flight must never hold 2 keys"
             );
         }
-        assert!(wait_until(|| !is_pending(source, "asset-1"), 3_000));
+        assert!(wait_until(|| !is_pending(&source, "asset-1"), 3_000));
         assert_eq!(
-            job_row(source, "asset-1").unwrap().1,
+            job_row(&source, "asset-1").unwrap().1,
             1,
             "five wakes must still produce exactly one claim"
         );
+        assert!(
+            wait_until(|| keys_for(&source) == 0, worker_exit_budget_ms()),
+            "本用例的 worker 未在预算内退出"
+        );
+    }
+
+    /// worker 退出预算（毫秒）。引自常量，不写字面量。
+    fn worker_exit_budget_ms() -> u64 {
+        crate::test_globals::WORKER_EXIT_BUDGET.as_millis() as u64
     }
 }
 
@@ -4555,6 +5340,7 @@ mod session_ready_tests {
 
     /// 建 source + 一个已绑定的 epoch，并放一条 overdue、未消耗的 retryable 终态失败。
     fn prepare_overdue_failure(source_id: &str, generation: i64, session_epoch: &str) {
+        crate::test_globals::assert_namespaced_id("source_id", source_id);
         let conn = db::get().lock().unwrap();
         let _ = crate::remote_scan::persistence::migrate(&conn);
         let _ = cover_store::migrate(&conn);
@@ -4651,6 +5437,7 @@ mod session_ready_tests {
 
     /// 给该 source 补一个 library 缺口（用于验证补齐器经 lifecycle 事件生效）。
     fn seed_gap(source_id: &str, path: &str) {
+        crate::test_globals::assert_namespaced_id("source_id", source_id);
         let conn = db::get().lock().unwrap();
         let asset_id = crate::db::library_index_id("fp", path);
         conn.execute(
@@ -4666,10 +5453,13 @@ mod session_ready_tests {
     /// L1：新有效 session 建立 → overdue retryable failed 被推进 → worker 可消费。
     #[test]
     fn l1_session_creation_promotes_overdue_compensation_and_wakes_a_consumer() {
-        let source = "ready-l1-source";
-        prepare_overdue_failure(source, 3, "epoch-l1");
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("ready-l1");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-l1");
+        prepare_overdue_failure(&source, 3, "epoch-l1");
 
-        let report = notify(source);
+        let report = notify(&source);
         assert!(
             report.binding_available,
             "the session binding must be recognized"
@@ -4680,12 +5470,12 @@ mod session_ready_tests {
         // worker 必须真的把它领走（该源没有 route，因此是零网络的 route-missing 分支）。
         assert!(
             wait_until(
-                || job_row(source, "asset").map(|r| r.0 != "pending") == Some(true),
+                || job_row(&source, "asset").map(|r| r.0 != "pending") == Some(true),
                 3_000
             ),
             "the lifecycle event must leave a live consumer behind"
         );
-        let (_, attempt, consumed, pending, _) = job_row(source, "asset").unwrap();
+        let (_, attempt, consumed, pending, _) = job_row(&source, "asset").unwrap();
         assert_eq!(attempt, 1, "claimed exactly once");
         assert_eq!(
             consumed, 1,
@@ -4695,26 +5485,33 @@ mod session_ready_tests {
             pending, 0,
             "the compensation-pending marker must be cleared"
         );
+        assert!(
+            wait_until(|| worker_keys_for(&source) == 0, worker_exit_budget_ms()),
+            "本用例的 worker 未在预算内退出"
+        );
     }
 
     /// L2：只是重复读取同一个已有 session（或重复通知）→ 不重复 job / 不重复 claim / 不多 consumer。
     #[test]
     fn l2_repeated_identical_notifications_do_not_duplicate_anything() {
-        let source = "ready-l2-source";
-        prepare_overdue_failure(source, 3, "epoch-l2");
-        seed_gap(source, "/l2-book.cbz");
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("ready-l2");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-l2");
+        prepare_overdue_failure(&source, 3, "epoch-l2");
+        seed_gap(&source, "/l2-book.cbz");
 
-        let first = notify(source);
+        let first = notify(&source);
         assert_eq!(first.compensation_promoted, 1);
         assert_eq!(first.jobs_created, 1);
         assert!(wait_until(
-            || job_row(source, "asset").map(|r| r.0 != "pending") == Some(true),
+            || job_row(&source, "asset").map(|r| r.0 != "pending") == Some(true),
             3_000
         ));
 
         // 连续重复通知：不得重复生成 job、不得重复消耗、不得多起 consumer。
         for _ in 0..4 {
-            let again = notify(source);
+            let again = notify(&source);
             assert_eq!(
                 again.compensation_promoted, 0,
                 "an open episode must not re-promote"
@@ -4726,7 +5523,7 @@ mod session_ready_tests {
             .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM remote_cover_job WHERE source_id=?1",
-                [source],
+                [&source],
                 |row| row.get(0),
             )
             .unwrap();
@@ -4735,53 +5532,66 @@ mod session_ready_tests {
             "one promoted job + one replenished gap, never more"
         );
         assert_eq!(
-            job_row(source, "asset").map(|r| r.1),
+            job_row(&source, "asset").map(|r| r.1),
             Some(1),
             "no extra claim may happen"
+        );
+        assert!(
+            wait_until(|| worker_keys_for(&source) == 0, worker_exit_budget_ms()),
+            "本用例的 worker 未在预算内退出"
         );
     }
 
     /// L3：session renewal —— 已完成的 generation 能绑定到当前有效 session，且补偿可恢复。
     #[test]
     fn l3_a_renewed_session_rebinds_a_completed_generation_and_recovers_compensation() {
-        let source = "ready-l3-source";
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("ready-l3");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-l3");
         // 关键差异：epoch 里**没有**当前 session 的绑定（session_token=0，代表旧会话已失效）。
         {
             let conn = db::get().lock().unwrap();
             let _ = crate::remote_scan::persistence::migrate(&conn);
             let _ = cover_store::migrate(&conn);
-            conn.execute("DELETE FROM remote_cover_job WHERE source_id=?1", [source])
+            conn.execute("DELETE FROM remote_cover_job WHERE source_id=?1", [&source])
                 .unwrap();
-            conn.execute("DELETE FROM remote_scan_epoch WHERE source_id=?1", [source])
-                .unwrap();
-            conn.execute("DELETE FROM remote_scan_state WHERE source_id=?1", [source])
-                .unwrap();
+            conn.execute(
+                "DELETE FROM remote_scan_epoch WHERE source_id=?1",
+                [&source],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM remote_scan_state WHERE source_id=?1",
+                [&source],
+            )
+            .unwrap();
             // 重绑的前置条件：book_sources 的身份必须与 epoch 的身份一致。
             conn.execute(
                 "INSERT OR REPLACE INTO book_sources(id,type,name,fingerprint,path)
                  VALUES(?1,'115','ready-test','fp','/')",
-                [source],
+                [&source],
             )
             .unwrap();
             conn.execute(
                 "INSERT INTO remote_scan_epoch(
                      source_id,generation,source_fingerprint,root_path,session_epoch,session_token)
                  VALUES(?1,4,'fp','/','epoch-old',0)",
-                [source],
+                [&source],
             )
             .unwrap();
             // 该 generation 已经成功完成 —— 只有 Succeeded 代际允许被新 session 重绑。
             conn.execute(
                 "INSERT OR REPLACE INTO remote_scan_state(source_id,status,mode,generation)
                  VALUES(?1,'Succeeded','Snapshot',4)",
-                [source],
+                [&source],
             )
             .unwrap();
         }
         // 载入一条 overdue 的 failed（挂在旧 epoch 上）。
         {
             let conn = db::get().lock().unwrap();
-            let job = key(source, "asset");
+            let job = key(&source, "asset");
             cover_store::upsert_job_on(
                 &conn,
                 &job,
@@ -4804,58 +5614,79 @@ mod session_ready_tests {
         }
 
         // 续期/新会话就绪：必须重绑并恢复补偿。
-        let report = notify(source);
+        let report = notify(&source);
         assert!(
             report.binding_available,
             "a completed generation must be rebindable to the renewed session"
         );
         assert_eq!(report.compensation_promoted, 1);
         assert!(wait_until(
-            || job_row(source, "asset").map(|r| r.0 != "pending") == Some(true),
+            || job_row(&source, "asset").map(|r| r.0 != "pending") == Some(true),
             3_000
         ));
-        assert_eq!(job_row(source, "asset").map(|r| r.2), Some(1));
+        assert_eq!(job_row(&source, "asset").map(|r| r.2), Some(1));
+        assert!(
+            wait_until(|| worker_keys_for(&source) == 0, worker_exit_budget_ms()),
+            "本用例的 worker 未在预算内退出"
+        );
     }
 
     /// L4：相邻/重复事件下长期补偿最多消费一次，且不会把已消耗的 failed 重新变 pending、
     ///     也不会多 spawn worker。
     #[test]
     fn l4_adjacent_events_consume_the_long_retry_budget_at_most_once() {
-        let source = "ready-l4-source";
-        prepare_overdue_failure(source, 3, "epoch-l4");
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("ready-l4");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-l4");
+        prepare_overdue_failure(&source, 3, "epoch-l4");
 
         // 第一次通知：推进 + 消费。
-        let first = notify(source);
+        let first = notify(&source);
         assert_eq!(first.compensation_promoted, 1);
         assert!(wait_until(
-            || job_row(source, "asset").map(|r| r.0 != "pending") == Some(true),
+            || job_row(&source, "asset").map(|r| r.0 != "pending") == Some(true),
             3_000
         ));
-        let (_, attempt, consumed, _, not_before) = job_row(source, "asset").unwrap();
+        let (_, attempt, consumed, _, not_before) = job_row(&source, "asset").unwrap();
         assert_eq!(attempt, 1);
         assert_eq!(consumed, 1);
         assert!(not_before.is_some(), "the exhausted episode stays recorded");
 
         // 之后无论来多少次事件：都不得再自动补偿这一条。
         for _ in 0..3 {
-            let again = notify(source);
+            let again = notify(&source);
             assert_eq!(again.compensation_promoted, 0);
         }
         assert_eq!(
-            job_row(source, "asset").map(|r| r.1),
+            job_row(&source, "asset").map(|r| r.1),
             Some(1),
             "still exactly one claim"
         );
 
         // 且不得出现第二个 worker 键。
-        let prefix = format!("{source}:");
-        let workers = cover_workers()
+        assert!(worker_keys_for(&source) <= 1, "single-flight must hold");
+        assert!(
+            wait_until(|| worker_keys_for(&source) == 0, worker_exit_budget_ms()),
+            "本用例的 worker 未在预算内退出"
+        );
+    }
+
+    /// 本用例 source 对应的 worker 键数（按 source_id 前缀过滤）。
+    fn worker_keys_for(source_id: &str) -> usize {
+        let prefix = format!("{source_id}:");
+        cover_workers()
             .lock()
-            .unwrap()
-            .iter()
+            .unwrap_or_else(|e| e.into_inner())
+            .workers
+            .keys()
             .filter(|existing| existing.starts_with(&prefix))
-            .count();
-        assert!(workers <= 1, "single-flight must hold");
+            .count()
+    }
+
+    /// worker 退出预算（毫秒）。引自常量，不写字面量。
+    fn worker_exit_budget_ms() -> u64 {
+        crate::test_globals::WORKER_EXIT_BUDGET.as_millis() as u64
     }
 }
 

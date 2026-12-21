@@ -13,11 +13,21 @@ import 'package:app/ui/common.dart';
 import 'package:app/ui/opener.dart';
 import 'package:flutter/material.dart';
 
+typedef GlobalBookSearch =
+    Future<List<frb.BookSearchDto>> Function({
+      required String query,
+      required List<String> tags,
+      required bool includeRemote,
+      required int limit,
+      required int offset,
+    });
+
 class GlobalSearchResults extends StatefulWidget {
   final String query;
   final Set<String> tags;
   final bool includeRemote;
   final ValueNotifier<int>? countNotifier;
+  final GlobalBookSearch? search;
 
   const GlobalSearchResults({
     super.key,
@@ -25,6 +35,7 @@ class GlobalSearchResults extends StatefulWidget {
     required this.tags,
     required this.includeRemote,
     this.countNotifier,
+    this.search,
   });
 
   @override
@@ -36,7 +47,14 @@ class _GlobalSearchResultsState extends State<GlobalSearchResults> {
   bool _loading = false;
   bool _hasMore = true;
   int _offset = 0;
+  int _requestGeneration = 0;
   static const _page = 100;
+
+  String get _pageStorageKey {
+    final tags = widget.tags.toList()..sort();
+    return 'compact-global-search:${widget.query}:${tags.join(',')}:'
+        '${widget.includeRemote}';
+  }
 
   @override
   void initState() {
@@ -48,14 +66,19 @@ class _GlobalSearchResultsState extends State<GlobalSearchResults> {
   void didUpdateWidget(covariant GlobalSearchResults old) {
     super.didUpdateWidget(old);
     if (old.query != widget.query ||
-        old.tags.join(',') != widget.tags.join(',') ||
+        old.tags.length != widget.tags.length ||
+        !old.tags.containsAll(widget.tags) ||
         old.includeRemote != widget.includeRemote) {
       _load(clear: true);
     }
   }
 
   Future<void> _load({required bool clear}) async {
-    if (_loading) return;
+    if (_loading && !clear) return;
+    final generation = ++_requestGeneration;
+    final query = widget.query;
+    final tags = widget.tags.toList()..sort();
+    final includeRemote = widget.includeRemote;
     setState(() {
       _loading = true;
       if (clear) {
@@ -65,14 +88,23 @@ class _GlobalSearchResultsState extends State<GlobalSearchResults> {
       }
     });
     try {
-      final page = await LibraryCatalogStore.instance.searchBooks(
-        query: widget.query,
-        tags: widget.tags.toList(),
-        includeRemote: widget.includeRemote,
-        limit: _page,
-        offset: clear ? 0 : _offset,
-      );
-      if (!mounted) return;
+      final search = widget.search;
+      final page = search == null
+          ? await LibraryCatalogStore.instance.searchBooks(
+              query: query,
+              tags: tags,
+              includeRemote: includeRemote,
+              limit: _page,
+              offset: clear ? 0 : _offset,
+            )
+          : await search(
+              query: query,
+              tags: tags,
+              includeRemote: includeRemote,
+              limit: _page,
+              offset: clear ? 0 : _offset,
+            );
+      if (!mounted || generation != _requestGeneration) return;
       setState(() {
         _results.addAll(page);
         _offset += page.length;
@@ -80,9 +112,13 @@ class _GlobalSearchResultsState extends State<GlobalSearchResults> {
       });
       widget.countNotifier?.value = _results.length;
     } catch (_) {
-      if (mounted) setState(() => _hasMore = false);
+      if (mounted && generation == _requestGeneration) {
+        setState(() => _hasMore = false);
+      }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && generation == _requestGeneration) {
+        setState(() => _loading = false);
+      }
     }
   }
 
@@ -149,6 +185,7 @@ class _GlobalSearchResultsState extends State<GlobalSearchResults> {
             );
     }
     return ListView.builder(
+      key: isCompact(context) ? PageStorageKey<String>(_pageStorageKey) : null,
       padding: const EdgeInsets.all(12),
       itemCount: _results.length + (_hasMore ? 1 : 0),
       itemBuilder: (c, i) {

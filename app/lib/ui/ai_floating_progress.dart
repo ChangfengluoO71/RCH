@@ -8,7 +8,13 @@ import 'package:flutter/material.dart';
 /// 用 250ms 周期刷新保证进行中的进度始终可见
 /// （不依赖 notify → 重绘的时序，缓存全命中等快速场景也不会跳变）。
 class AiFloatingProgress extends StatefulWidget {
-  const AiFloatingProgress({super.key});
+  const AiFloatingProgress({super.key, this.initiallyExpanded = false});
+
+  /// 初始是否直接展示任务列表（可拖拽排序）。
+  ///
+  /// 挂在长任务浮层的面板里时传 true —— 那时用户已经主动点开了一次，
+  /// 再让他点一下才能看到队列是多余的。
+  final bool initiallyExpanded;
 
   @override
   State<AiFloatingProgress> createState() => _AiFloatingProgressState();
@@ -16,7 +22,7 @@ class AiFloatingProgress extends StatefulWidget {
 
 class _AiFloatingProgressState extends State<AiFloatingProgress> {
   Timer? _timer;
-  bool _expanded = false; // true=展开任务列表（可拖拽排序）
+  late bool _expanded = widget.initiallyExpanded; // true=展开任务列表（可拖拽排序）
 
   @override
   void initState() {

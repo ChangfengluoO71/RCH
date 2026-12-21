@@ -62,11 +62,12 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
       ),
     );
     if (ok != true) return;
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'cache_clear',
       label: label,
       phase: '清理本地缓存',
     );
+    if (taskLease == null) return;
     try {
       final freed = await fn();
       if (clearCoverMemory) ComicCover.clear();
@@ -126,11 +127,12 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
       ),
     );
     if (ok != true) return;
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'cache_clear_all',
       label: '清空全部缓存',
       phase: '清理所选阅读数据与缓存',
     );
+    if (taskLease == null) return;
     try {
       final msg = StringBuffer('已清空全部缓存');
       if (clearRecent) {
@@ -208,11 +210,12 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
     );
     if (confirmed != true || !mounted) return;
 
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'cache_root_migration',
       label: '迁移缓存根目录',
       phase: '保存资料库并准备迁移',
     );
+    if (taskLease == null) return;
     try {
       // 迁移前先把排队中的保存落盘，降低复制热库的不一致风险。
       await LibraryStore.instance.flushPendingSave();
@@ -289,11 +292,12 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
     );
     if (confirmed != true || !mounted) return;
 
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'cache_root_migration',
       label: '恢复默认缓存目录',
       phase: '保存资料库并准备迁移',
     );
+    if (taskLease == null) return;
     try {
       await LibraryStore.instance.flushPendingSave();
       final ok = await _runMigration(

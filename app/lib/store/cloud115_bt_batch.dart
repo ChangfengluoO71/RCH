@@ -118,6 +118,21 @@ class Cloud115BtBatchLedger {
     );
   });
 
+  /// Updates only the delivery mode while keeping the saved source and target.
+  Future<Cloud115BtBatchSelectionPreferences> setDeliveryModeOnly(
+    Cloud115BtDeliveryMode mode,
+  ) => withExclusiveLock((transaction) async {
+    final current = transaction.selectionPreferences;
+    if (current.mode != mode) {
+      await transaction.setSelectionPreferences(
+        sourceId: current.sourceId,
+        target: current.target,
+        mode: mode,
+      );
+    }
+    return transaction.selectionPreferences;
+  });
+
   Future<void> setCleanupAfterSubmit(bool enabled) =>
       withExclusiveLock((transaction) async {
         await transaction.setCleanupAfterSubmit(enabled);

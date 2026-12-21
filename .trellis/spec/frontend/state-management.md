@@ -174,7 +174,7 @@ every intermediate child and filling the Rust blocking-request queue.
 ### 11. Compact Comic Display and Entry Settings
 
 - Persist compact-layout poster density and comic-tap behavior in `AppSettings`
-  through the existing settings JSON path. Missing values must default to two
+  through the existing settings JSON path. Missing values must default to three
   columns and detail-page taps; clamp the column count to `2..4` when loading.
 - Use `comicPosterGridDelegate` for comic poster walls. It applies the saved
   fixed column count only when `isCompact(context)` is true and preserves each
@@ -189,3 +189,11 @@ every intermediate child and filling the Rust blocking-request queue.
 - `EhSubscriptionStore` canonicalizes the rule `host` to `e-hentai.org` after
   load and before save, probe, live import, or collection. Persist a legacy-host
   correction and keep the editable host field out of the settings UI.
+
+## Task Progress and Exit Boundaries
+
+- The global indicator is always available, including idle. The default `bar` and optional `circle` are stored as `AppSettings.taskIndicatorStyle`; unknown values fall back to `bar`. The collapsed indicator has no visible text and opens the existing details on tap.
+- Aggregate independently tracked active leases by equal-weight arithmetic mean only when every progress value is finite and known. Otherwise show an indeterminate animation. An idle indicator is not evidence of work. Hiding a detail is not cancellation.
+- A remote scan pause/cancel first requests cancellation, then confirms termination of the scan worker and currently tracked source cover workers. Until termination is confirmed, including a timeout or unavailable state, keep the lease active and expose `pausing`/`cancelling`; do not infer a stop from a timer or permit an overlapping generation. A panicked worker has exited but did not stop successfully: stop returns an error, and status becomes `failed` only after its tracked cover workers also exit. A confirmed pause may remain visible but is excluded from `activeSnapshot`, and resume restores activity. Persisted-checkpoint write errors and independently started work require separate scrutiny; a worker signal alone does not prove durable persistence.
+- Exit prompts use active work, not indicator visibility, saved 115 monitor row count or an unknown monitor query. Cloud activity and local polling must not be conflated. A native remote-cover worker counts as active only while it owns work; its durable retry/backoff sleep is not active work, though stop confirmation still waits for the worker thread to exit. A failed native activity query is not proof of work, and the fast-exit path rechecks native activity plus the Dart snapshot. Worker panic or thread-spawn failure must not leave a stale active registration. Android root back must not intercept earlier nested navigation; system process termination cannot be guaranteed to prompt.
+- Windows application startup explicitly loads the Rust bridge beside the running executable. Do not silently prefer a working-directory `rust/target/release` build: it can be stale and mask current task lifecycle behavior. A missing packaged bridge is a startup error rather than a fallback to an unrelated binary.

@@ -26,6 +26,7 @@ Future<Completer<bool?>> _openDialog(
   List<LongTaskSnapshot> tasks = const [],
   Cloud115MonitorSummary monitorSummary = const Cloud115MonitorSummary(),
   bool monitorStatusUnknown = false,
+  bool hasActiveRemoteCoverWorkers = false,
   required Future<ExitPreparationResult> Function() prepareForExit,
 }) async {
   final closed = Completer<bool?>();
@@ -43,6 +44,7 @@ Future<Completer<bool?>> _openDialog(
                       tasks: tasks,
                       monitorSummary: monitorSummary,
                       monitorStatusUnknown: monitorStatusUnknown,
+                      hasActiveRemoteCoverWorkers: hasActiveRemoteCoverWorkers,
                       prepareForExit: prepareForExit,
                     ),
                   ).then((value) {
@@ -63,6 +65,27 @@ Future<Completer<bool?>> _openDialog(
 }
 
 void main() {
+  testWidgets('active native cover worker is shown in exit confirmation', (
+    tester,
+  ) async {
+    final closed = await _openDialog(
+      tester,
+      hasActiveRemoteCoverWorkers: true,
+      prepareForExit: () async => const ExitPreparationResult(
+        completed: true,
+        failedLabels: [],
+        unpreparedLabels: [],
+        timedOut: false,
+      ),
+    );
+
+    expect(find.text('远程封面处理'), findsOneWidget);
+    expect(find.text('正在后台处理封面队列'), findsOneWidget);
+    await tester.tap(find.text('继续使用 RCH'));
+    await tester.pumpAndSettle();
+    expect(await closed.future, isFalse);
+  });
+
   testWidgets('continue leaves work running and does not prepare it', (
     tester,
   ) async {
@@ -155,7 +178,7 @@ void main() {
       ),
     );
 
-    expect(find.textContaining('无法读取本地 115 监控状态'), findsOneWidget);
+    expect(find.textContaining('未能确认本地 115 监控状态'), findsOneWidget);
     await tester.tap(find.text('继续使用 RCH'));
     await tester.pumpAndSettle();
     expect(await closed.future, isFalse);

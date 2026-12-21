@@ -227,11 +227,12 @@ class SyncManager extends ChangeNotifier {
   /// 从任意 `.rchpkg` 文件恢复（保留本地书源凭据）。
   Future<String> restoreFrom(String path) async {
     if (busy) return '正在处理，请稍候';
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'backup_restore',
       label: '恢复 RCH 备份',
       phase: '读取备份并写入本地资料库',
     );
+    if (taskLease == null) return '应用正在退出，操作未启动';
     busy = true;
     notifyListeners();
     try {
@@ -258,11 +259,12 @@ class SyncManager extends ChangeNotifier {
     String passphrase,
   ) async {
     if (busy) return '正在处理，请稍候';
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'backup_restore',
       label: '恢复 RCH 备份',
       phase: '恢复备份并应用加密凭据',
     );
+    if (taskLease == null) return '应用正在退出，操作未启动';
     busy = true;
     notifyListeners();
     try {
@@ -288,11 +290,12 @@ class SyncManager extends ChangeNotifier {
   /// 导出标准 `.rchpkg` 备份包（全量快照；`passphrase` 非空时附带加密书源凭据）。
   Future<String> exportToFile(String path, {String passphrase = ''}) async {
     if (busy) return '正在处理，请稍候';
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'backup_export',
       label: '导出 RCH 备份',
       phase: '生成本地备份文件',
     );
+    if (taskLease == null) return '应用正在退出，操作未启动';
     busy = true;
     notifyListeners();
     try {

@@ -20,6 +20,7 @@ import 'package:app/store/cloud115_session.dart';
 import 'package:app/store/cloud115_bt_monitor.dart';
 import 'package:app/store/folder_snapshot_store.dart';
 import 'package:app/store/library_store.dart';
+import 'package:app/store/native_library_path.dart';
 import 'package:app/store/models.dart';
 import 'package:app/store/remote_scan_coordinator.dart';
 import 'package:app/store/scan_diag_log.dart';
@@ -32,8 +33,8 @@ import 'package:app/store/sync_manager.dart';
 import 'package:app/theme/system_dynamic_color_scope.dart';
 import 'package:app/theme/window_material_scope.dart';
 import 'package:app/theme/overlay_material_scope.dart';
-import 'package:app/ui/ai_floating_progress.dart';
 import 'package:app/ui/home_page.dart';
+import 'package:app/ui/long_task_surface.dart';
 import 'package:app/store/long_task_registry.dart';
 import 'package:app/ui/exit_work_dialog.dart';
 import 'package:dynamic_color/dynamic_color.dart';
@@ -42,12 +43,22 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
+    show ExternalLibrary;
 import 'package:path_provider/path_provider.dart';
+
+int _nextNativeExitBarrierRequestId = 0;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   _installErrorLog();
-  await RustLib.init();
+  await RustLib.init(
+    externalLibrary: Platform.isWindows
+        ? ExternalLibrary.open(
+            packagedWindowsRustLibraryPath(Platform.resolvedExecutable),
+          )
+        : null,
+  );
 
   // Android：把 jniLibs 的原生库目录传给 Rust，供 pdfium 加载 libpdfium.so。
   if (defaultTargetPlatform == TargetPlatform.android) {
@@ -152,6 +163,10 @@ Future<void> _initializeAfterFirstFrame() async {
   // Android also registers persistent WorkManager wakeups when opted in.
   if (Platform.isWindows || Platform.isAndroid) {
     await EhSubscriptionStore.instance.init();
+    // 种子目录的统计要在启动时就有一份，否则"我这台机器上有多少种子"
+    // 只有进 EH 面板才看得到。非阻塞：它扫的是目录，不该拖住启动。
+    unawaited(EhSubscriptionStore.instance.refreshManifest());
+    unawaited(EhSubscriptionStore.instance.refreshTorrentDirectory());
     await EhDailyCoordinator.instance.start();
   }
 }
@@ -399,64 +414,194 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
   );
 
   Future<AppExitResponse> _handleAppExitRequest() async {
-    if (!_isWindows) return AppExitResponse.exit;
     final registry = LongTaskRegistry.instance;
-    final tasks = registry.snapshot();
+    final taskAdmissionBarrier = registry.beginExitBarrier();
+    final nativeBarrierRequestId = BigInt.from(
+      ++_nextNativeExitBarrierRequestId,
+    );
     final monitor = Cloud115BtMonitor.instance;
-    var monitorStatusKnown = true;
-    try {
-      await monitor.refreshSummary();
-    } catch (_) {
-      // Retain the last in-memory summary; the exit prompt must remain usable
-      // if the operational status query itself is unavailable.
-      monitorStatusKnown = false;
-    }
-    if (!mounted) return AppExitResponse.exit;
-    final monitorSummary = monitor.summaryValue;
-    if (!shouldPromptBeforeExit(
-      hasActiveTasks: tasks.isNotEmpty,
-      hasResumableWork: monitorSummary.hasResumableWork,
-      monitorStatusKnown: monitorStatusKnown,
-    )) {
-      return AppExitResponse.exit;
-    }
-    final dialogContext = AiUpscaleManager.navigatorKey.currentContext;
-    if (dialogContext == null || !dialogContext.mounted) {
-      return AppExitResponse.cancel;
+    var nativeBarrierMayBeHeld = false;
+    var keepBarriersForExit = false;
+    void restoreMonitorAfterFailedExit(bool wasStarted) {
+      if (!wasStarted) return;
+      unawaited(monitor.start());
     }
 
-    final shouldExit = await showRchDialog<bool>(
-      context: dialogContext,
-      barrierDismissible: false,
-      builder: (_) => ExitWorkDialog(
-        tasks: tasks,
-        monitorSummary: monitorSummary,
-        monitorStatusUnknown: !monitorStatusKnown,
-        prepareForExit: () async {
-          final prepared = await registry.prepareForExit(
-            tasks,
-            timeout: const Duration(seconds: 15),
-          );
-          if (!prepared.completed) return prepared;
-          final monitorWasStarted = monitor.isStarted;
+    try {
+      // Set the native gate before reading activity. A worker admitted just
+      // before the gate is visible in this atomic snapshot; later wakes defer.
+      nativeBarrierMayBeHeld = true;
+      bool? hasActiveRemoteCoverWorkers;
+      try {
+        hasActiveRemoteCoverWorkers = await remoteCoverWorkersBeginExitBarrier(
+          requestId: nativeBarrierRequestId,
+        ).timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // Unknown remains distinct from confirmed activity. If no other known
+        // work exists, preserve the user's fast-exit policy.
+        hasActiveRemoteCoverWorkers = null;
+      }
+
+      var monitorStatusKnown = false;
+      if (registry.activeSnapshot().isNotEmpty || monitor.isPolling) {
+        try {
+          await monitor.refreshSummary().timeout(const Duration(seconds: 2));
+          monitorStatusKnown = true;
+        } catch (_) {
+          // Retain the last in-memory summary; the exit prompt must remain usable
+          // if the operational status query itself is unavailable.
+          monitorStatusKnown = false;
+        }
+      }
+      if (!mounted) {
+        keepBarriersForExit = true;
+        return AppExitResponse.exit;
+      }
+      var tasks = registry.activeSnapshot();
+      var monitorIsPolling = monitor.isPolling;
+      var monitorSummary = monitor.summaryValue;
+      if (!shouldPromptBeforeExit(
+        hasActiveTasks: tasks.isNotEmpty,
+        // Tracked cloud records alone do not establish active local work.
+        hasActiveMonitorPolling: monitorIsPolling,
+        monitorStatusKnown: monitorStatusKnown,
+        hasActiveNativeWork: hasActiveRemoteCoverWorkers,
+      )) {
+        // Recheck immediately before the no-prompt exit path. Both task
+        // admission barriers remain held across this await.
+        final finalNativeActivity = await _readNativeCoverActivityForExit();
+        final finalTasks = registry.activeSnapshot();
+        final newActivity = exitRequestFoundNewActivity(
+          initiallyKnownTaskIds: tasks.map((task) => task.id).toSet(),
+          currentTasks: finalTasks,
+          initiallyKnownNativeActivity: hasActiveRemoteCoverWorkers,
+          currentNativeActivity: finalNativeActivity,
+        );
+        final monitorBecameActive = monitor.isPolling;
+        if (!newActivity && !monitorBecameActive) {
+          keepBarriersForExit = true;
+          return AppExitResponse.exit;
+        }
+
+        tasks = finalTasks;
+        hasActiveRemoteCoverWorkers = finalNativeActivity;
+        monitorIsPolling = monitor.isPolling;
+        monitorSummary = monitor.summaryValue;
+        if (monitorIsPolling && !monitorStatusKnown) {
           try {
-            await monitor.stopForExit();
-            await LibraryStore.instance.flushPendingSave();
-            await FolderSnapshotStore.instance.flush();
+            await monitor.refreshSummary().timeout(const Duration(seconds: 2));
+            monitorStatusKnown = true;
+            monitorSummary = monitor.summaryValue;
           } catch (_) {
-            if (monitorWasStarted) await monitor.start();
-            return const ExitPreparationResult(
-              completed: false,
-              failedLabels: ['本地数据保存'],
-              unpreparedLabels: [],
-              timedOut: false,
+            monitorStatusKnown = false;
+          }
+        }
+      }
+      final initiallyKnownTaskIds = tasks.map((task) => task.id).toSet();
+      final dialogContext = AiUpscaleManager.navigatorKey.currentContext;
+      if (dialogContext == null || !dialogContext.mounted) {
+        return AppExitResponse.cancel;
+      }
+
+      final shouldExit = await showRchDialog<bool>(
+        context: dialogContext,
+        barrierDismissible: false,
+        builder: (_) => ExitWorkDialog(
+          tasks: tasks,
+          monitorSummary: monitorSummary,
+          monitorIsPolling: monitorIsPolling,
+          monitorStatusUnknown: !monitorStatusKnown,
+          hasActiveRemoteCoverWorkers: hasActiveRemoteCoverWorkers == true,
+          prepareForExit: () async {
+            final prepared = await registry.prepareForExit(
+              registry.activeSnapshot(),
+              timeout: const Duration(seconds: 15),
+            );
+            if (!prepared.completed) return prepared;
+            final monitorWasStarted = monitor.isStarted;
+            try {
+              await monitor.stopForExit();
+            } catch (_) {
+              restoreMonitorAfterFailedExit(monitorWasStarted);
+              return const ExitPreparationResult(
+                completed: false,
+                failedLabels: ['115 本地核对暂停失败'],
+                unpreparedLabels: [],
+                timedOut: false,
+              );
+            }
+            try {
+              await LibraryStore.instance.flushPendingSave();
+              await FolderSnapshotStore.instance.flush();
+            } catch (_) {
+              restoreMonitorAfterFailedExit(monitorWasStarted);
+              return const ExitPreparationResult(
+                completed: false,
+                failedLabels: ['本地数据保存'],
+                unpreparedLabels: [],
+                timedOut: false,
+              );
+            }
+            // The gate prevents new admissions; this snapshot verifies it
+            // immediately before committing an exit that required a dialog.
+            final finalNativeActivity = await _readNativeCoverActivityForExit();
+            final finalTasks = registry.activeSnapshot();
+            final newActivity = exitRequestFoundNewActivity(
+              initiallyKnownTaskIds: initiallyKnownTaskIds,
+              currentTasks: finalTasks,
+              initiallyKnownNativeActivity: hasActiveRemoteCoverWorkers,
+              currentNativeActivity: finalNativeActivity,
+            );
+            if (newActivity) {
+              initiallyKnownTaskIds.addAll(finalTasks.map((task) => task.id));
+              if (finalNativeActivity == true) {
+                hasActiveRemoteCoverWorkers = true;
+              }
+              restoreMonitorAfterFailedExit(monitorWasStarted);
+              return const ExitPreparationResult(
+                completed: false,
+                failedLabels: ['退出确认期间发现新的后台活动，请再次确认'],
+                unpreparedLabels: [],
+                timedOut: false,
+              );
+            }
+            return prepared;
+          },
+        ),
+      );
+      if (shouldExit == true) {
+        keepBarriersForExit = true;
+        return AppExitResponse.exit;
+      }
+      return AppExitResponse.cancel;
+    } finally {
+      if (!keepBarriersForExit) {
+        if (nativeBarrierMayBeHeld) {
+          try {
+            await remoteCoverWorkersEndExitBarrier(
+              requestId: nativeBarrierRequestId,
+            );
+          } catch (error) {
+            debugPrint(
+              '[exit] failed to release native worker barrier: $error',
             );
           }
-          return prepared;
-        },
-      ),
-    );
-    return shouldExit == true ? AppExitResponse.exit : AppExitResponse.cancel;
+        }
+        taskAdmissionBarrier.release();
+      }
+    }
+  }
+
+  Future<bool?> _readNativeCoverActivityForExit() async {
+    try {
+      return await remoteCoverWorkersActive().timeout(
+        const Duration(seconds: 2),
+      );
+    } catch (_) {
+      // Per the chosen policy, an unavailable status is not positive evidence
+      // of work and must not create an idle-exit prompt.
+      return null;
+    }
   }
 
   Future<void> _loadWindowMaterialCapability() async {
@@ -573,9 +718,15 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
                       child: Stack(
                         children: [
                           ?child,
-                          const Align(
+                          // 全局长任务浮层：所有后台任务统一在一条长条里显示进度，
+                          // 点击才展开明细。AI 超分也走这里（不再单独常驻）。
+                          Align(
                             alignment: Alignment.topRight,
-                            child: AiFloatingProgress(),
+                            child: SafeArea(
+                              child: LongTaskSurface(
+                                style: settings.taskIndicatorStyle,
+                              ),
+                            ),
                           ),
                         ],
                       ),
@@ -595,9 +746,21 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
                       transparentWindowBackdrop: _micaApplied,
                     ),
                     themeMode: themeMode,
-                    home: _LifecycleFlush(
-                      startupPending: widget.startupPending,
-                      child: const HomePage(),
+                    home: PopScope(
+                      canPop: defaultTargetPlatform != TargetPlatform.android,
+                      onPopInvokedWithResult: (didPop, result) async {
+                        if (didPop ||
+                            defaultTargetPlatform != TargetPlatform.android) {
+                          return;
+                        }
+                        if (await didRequestAppExit() == AppExitResponse.exit) {
+                          await SystemNavigator.pop();
+                        }
+                      },
+                      child: _LifecycleFlush(
+                        startupPending: widget.startupPending,
+                        child: const HomePage(),
+                      ),
                     ),
                   ),
                 ),
@@ -672,11 +835,12 @@ class _LifecycleFlushState extends State<_LifecycleFlush> {
       ),
     );
     if (resume != true) return;
-    final taskLease = LongTaskRegistry.instance.register(
+    final taskLease = LongTaskRegistry.instance.tryRegister(
       kind: 'cache_root_migration_recovery',
       label: '恢复缓存根目录迁移',
       phase: '继续复制数据库与缓存',
     );
+    if (taskLease == null) return;
     try {
       final supportDir = (await getApplicationSupportDirectory()).path;
       await migrateCacheRoot(from: from, to: to, supportDir: supportDir);

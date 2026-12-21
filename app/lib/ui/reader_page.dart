@@ -3,31 +3,29 @@ import 'dart:io' show Platform;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:app/src/rust/api/book.dart';
-import 'package:app/src/rust/api/ai.dart';
-import 'package:app/src/rust/api/source.dart' as frbsource;
+import 'package:app/src/rust/api/book.dart' show BookInfo;
 import 'package:app/store/book_open_coordinator.dart';
-import 'package:app/store/foreground_work_coordinator.dart';
-import 'package:app/store/ai_upscale_manager.dart';
-import 'package:app/src/rust/api/cache.dart';
-import 'package:app/store/library_store.dart';
-import 'package:app/store/library_catalog.dart';
-import 'package:app/store/random_read_selector.dart';
-import 'package:app/store/quark_session.dart';
 import 'package:app/store/sftp_session.dart';
-import 'package:app/store/remote_scan_coordinator.dart';
+import 'package:app/store/quark_session.dart' show isQuarkCookieExpiredError;
 import 'package:app/store/remote_scan_models.dart';
 import 'package:app/ui/opener.dart';
 import 'package:app/store/models.dart';
 import 'package:app/store/reader_display.dart';
 import 'package:app/store/remote_cache_cleanup.dart';
+import 'package:app/ui/reader_page_services.dart';
 import 'package:app/ui/common.dart';
 import 'package:app/ui/quark_qr_scan.dart';
 import 'package:app/ui/webtoon_navigation.dart';
 import 'package:app/ui/rch_overlay.dart';
 import 'package:app/ui/sftp_host_key_dialog.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart' show PointerDeviceKind;
+import 'package:flutter/gestures.dart'
+    show
+        GestureBinding,
+        PointerCancelEvent,
+        PointerDeviceKind,
+        PointerEvent,
+        PointerUpEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:photo_view/photo_view.dart';
@@ -42,6 +40,7 @@ class ReaderPage extends StatefulWidget {
   final BookSource? source;
   final int initialPage;
   final bool skipAiCache;
+  final ReaderPageServices? services;
   ReaderPage({
     super.key,
     required String path,
@@ -50,6 +49,7 @@ class ReaderPage extends StatefulWidget {
     this.source,
     this.initialPage = 0,
     this.skipAiCache = false,
+    this.services,
   }) : path = normalizeLocalFilesystemPath(
          path,
          isLocalFs: source?.isLocalFs ?? (webdavSession == null),
@@ -95,10 +95,24 @@ class _QueuedPageLoad {
 
 enum _EndPromptAction { backToFirstPage, exitToDetails, pickRandomBook }
 
-class _ReaderPageState extends State<ReaderPage> {
+class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
+  late final ReaderPageServices _services;
+  late final ReaderPageClock _readerClock;
+
   /// 到达最后一屏后**延迟 3 秒**再提示（不打断最后一页的显示）；
   /// 离开末屏会取消计时并允许下次再提示。
-  Timer? _endTimer;
+  static const Duration _readerChromeIdleDelay = Duration(seconds: 3);
+  ReaderPageTimer? _readerDeadlineTimer;
+  Duration? _chromeIdleDeadline;
+  Duration? _endPromptDeadline;
+  bool _chromeVisible = true;
+  final Set<int> _activeReaderPointers = <int>{};
+  final Set<int> _invalidatedReaderPointers = <int>{};
+  int _readerGestureEpoch = 0;
+  int _readerModalDepth = 0;
+  int _readerDeadlinePauseDepth = 0;
+  bool _readerHasFocus = true;
+  bool _readerAppResumed = true;
   bool _endPrompted = false;
   BookInfo? _book;
   int _page = 0;
@@ -147,11 +161,529 @@ class _ReaderPageState extends State<ReaderPage> {
   final Map<int, PhotoViewScaleStateController> _scaleStateCtrls = {};
   final TransformationController _dualZoomCtrl = TransformationController();
   final TransformationController _webtoonZoomCtrl = TransformationController();
+  final GlobalKey _webtoonViewerKey = GlobalKey();
+  final Map<int, Offset> _webtoonTouchPoints = <int, Offset>{};
+  final List<int> _webtoonPinchPointerIds = <int>[];
+  double? _webtoonPinchStartDistance;
+  double _webtoonPinchStartScale = 1;
+  Offset? _webtoonPinchLastCentroid;
+  bool _webtoonMultiTouchLocked = false;
+  bool _webtoonPointerRouteAttached = false;
+  ScrollHoldController? _webtoonScrollHold;
   bool _webtoonRightToLeft = true;
   PageController? _pageCtrl;
   bool _dualZoomed = false; // 双页模式已放大(>1)时接管拖拽,否则让给 PageView 翻页
   final FocusNode _focus = FocusNode();
   final ScrollController _webtoonCtrl = ScrollController();
+
+  Duration get _readerNow => _readerClock.now;
+
+  bool get _hasReadableReaderPage =>
+      _openStage == BookOpenStage.ready && _currentReadingViewHasBytes();
+
+  bool get _canRunReaderDeadlines =>
+      mounted &&
+      _readerDeadlinePauseDepth == 0 &&
+      _readerModalDepth == 0 &&
+      _activeReaderPointers.isEmpty &&
+      _readerHasFocus &&
+      _readerAppResumed &&
+      _hasReadableReaderPage;
+
+  bool get _showReaderChrome =>
+      _chromeVisible || _openStage != BookOpenStage.ready;
+
+  void _cancelReaderDeadlineTimer() {
+    _readerDeadlineTimer?.cancel();
+    _readerDeadlineTimer = null;
+  }
+
+  void _pauseReaderDeadlines() {
+    _readerDeadlinePauseDepth++;
+    _cancelReaderDeadlineTimer();
+  }
+
+  void _resumeReaderDeadlines({bool schedule = true}) {
+    if (_readerDeadlinePauseDepth == 0) return;
+    _readerDeadlinePauseDepth--;
+    if (_readerDeadlinePauseDepth != 0 || !schedule || !mounted) return;
+    _scheduleReaderDeadlines();
+  }
+
+  void _scheduleReaderDeadlines() {
+    _cancelReaderDeadlineTimer();
+    if (!_canRunReaderDeadlines) return;
+
+    Duration? nextDeadline;
+    final endDeadline = _endPromptDeadline;
+    if (endDeadline != null && !_endPrompted && _isAtEndWithReadablePage) {
+      nextDeadline = endDeadline;
+    }
+    final chromeDeadline = _chromeIdleDeadline;
+    if (_chromeVisible && chromeDeadline != null) {
+      if (nextDeadline == null || chromeDeadline.compareTo(nextDeadline) < 0) {
+        nextDeadline = chromeDeadline;
+      }
+    }
+    if (nextDeadline == null) return;
+
+    final scheduledDeadline = nextDeadline;
+    final remaining = scheduledDeadline - _readerNow;
+    _readerDeadlineTimer = _readerClock.createTimer(
+      remaining.isNegative ? Duration.zero : remaining,
+      () => _processReaderDeadlines(scheduledDeadline),
+    );
+  }
+
+  bool get _isAtEndWithReadablePage {
+    final book = _book;
+    if (book == null || !_currentReadingViewHasBytes()) return false;
+    final total = _mode == ReadMode.webtoon ? book.pageCount : _viewCount();
+    final current = _mode == ReadMode.webtoon ? _page : _viewIndex;
+    return total > 0 && current >= total - 1;
+  }
+
+  void _processReaderDeadlines(Duration scheduledDeadline) {
+    _readerDeadlineTimer = null;
+    if (!_canRunReaderDeadlines) return;
+
+    final endDeadline = _endPromptDeadline;
+    final chromeDeadline = _chromeIdleDeadline;
+    final endIsDue =
+        endDeadline != null &&
+        !_endPrompted &&
+        _isAtEndWithReadablePage &&
+        endDeadline.compareTo(scheduledDeadline) <= 0;
+    final chromeIsDue =
+        _chromeVisible &&
+        chromeDeadline != null &&
+        chromeDeadline.compareTo(scheduledDeadline) <= 0;
+
+    // At an equal deadline, the end-of-book prompt wins regardless of which
+    // callback happened to be registered first.
+    if (endIsDue &&
+        (!chromeIsDue || endDeadline.compareTo(chromeDeadline) <= 0)) {
+      _endPromptDeadline = null;
+      _endPrompted = true;
+      _chromeIdleDeadline = null;
+      if (!_chromeVisible) _setChromeVisibility(true);
+      unawaited(_showEndPrompt());
+      return;
+    }
+
+    if (chromeIsDue) {
+      _chromeIdleDeadline = null;
+      _setChromeVisibility(false);
+    }
+    _scheduleReaderDeadlines();
+  }
+
+  void _scheduleChromeIdle({bool reset = false}) {
+    if (!_chromeVisible || !_hasReadableReaderPage) {
+      _chromeIdleDeadline = null;
+      _scheduleReaderDeadlines();
+      return;
+    }
+    if (reset || _chromeIdleDeadline == null) {
+      _chromeIdleDeadline = _readerNow + _readerChromeIdleDelay;
+    }
+    _scheduleReaderDeadlines();
+  }
+
+  void _noteReaderActivity() => _scheduleChromeIdle(reset: true);
+
+  void _runReaderChromeAction(VoidCallback action) {
+    _noteReaderActivity();
+    action();
+  }
+
+  void _setChromeVisibility(bool visible) {
+    if (_chromeVisible == visible) return;
+
+    final listContext = _mode == ReadMode.webtoon && _webtoonCtrl.hasClients
+        ? _webtoonListKey.currentContext
+        : null;
+    final renderObject = listContext?.findRenderObject();
+    final viewport = renderObject is RenderBox ? renderObject : null;
+    final oldListTop = viewport?.localToGlobal(Offset.zero).dy;
+    final oldPosition = _webtoonCtrl.hasClients ? _webtoonCtrl.position : null;
+    final oldOffset = oldPosition?.pixels;
+    final wasAtStart =
+        oldPosition != null &&
+        oldPosition.pixels <= oldPosition.minScrollExtent + 0.5;
+    final wasAtEnd =
+        oldPosition != null &&
+        oldPosition.maxScrollExtent - oldPosition.pixels <= 0.5;
+
+    setState(() => _chromeVisible = visible);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _chromeVisible != visible ||
+          oldListTop == null ||
+          oldOffset == null ||
+          !_webtoonCtrl.hasClients) {
+        return;
+      }
+      final newRenderObject = _webtoonListKey.currentContext
+          ?.findRenderObject();
+      if (newRenderObject is! RenderBox) return;
+      final position = _webtoonCtrl.position;
+      final newListTop = newRenderObject.localToGlobal(Offset.zero).dy;
+      final target = wasAtStart
+          ? position.minScrollExtent
+          : wasAtEnd
+          ? position.maxScrollExtent
+          : (oldOffset + newListTop - oldListTop)
+                .clamp(position.minScrollExtent, position.maxScrollExtent)
+                .toDouble();
+      if ((position.pixels - target).abs() > 0.5) {
+        _webtoonCtrl.jumpTo(target);
+      }
+    });
+  }
+
+  void _onReaderDoubleTap() {
+    if (_mode == ReadMode.webtoon) {
+      _toggleZoomByDoubleTap(_webtoonZoomCtrl);
+      return;
+    }
+    if (_isDual()) {
+      _toggleZoomByDoubleTap(_dualZoomCtrl);
+      return;
+    }
+    final scaleState = _scaleStateCtrlOf(_page);
+    scaleState.scaleState = defaultScaleStateCycle(scaleState.scaleState);
+  }
+
+  void _toggleReaderChrome(int gestureEpoch) {
+    if (gestureEpoch != _readerGestureEpoch ||
+        _book == null ||
+        _openStage != BookOpenStage.ready ||
+        _readerModalDepth != 0) {
+      return;
+    }
+    _setChromeVisibility(!_chromeVisible);
+    if (_chromeVisible) {
+      _chromeIdleDeadline = _readerNow + _readerChromeIdleDelay;
+    } else {
+      _chromeIdleDeadline = null;
+    }
+    _scheduleReaderDeadlines();
+  }
+
+  void _onReaderPointerDown(PointerDownEvent event, int gestureEpoch) {
+    if (gestureEpoch != _readerGestureEpoch || _readerModalDepth != 0) return;
+    _invalidatedReaderPointers.remove(event.pointer);
+    _activeReaderPointers.add(event.pointer);
+    if (event.kind == PointerDeviceKind.touch && _mode == ReadMode.webtoon) {
+      final previousTouchCount = _webtoonTouchPoints.length;
+      _webtoonTouchPoints[event.pointer] = event.position;
+      if (previousTouchCount == 1 && _webtoonTouchPoints.length == 2) {
+        _beginWebtoonMultiTouch();
+      } else if (_webtoonMultiTouchLocked &&
+          _webtoonPinchPointerIds.length < 2 &&
+          _webtoonTouchPoints.length >= 2) {
+        _resetWebtoonPinchBaseline();
+      }
+    }
+    _cancelReaderDeadlineTimer();
+  }
+
+  void _beginWebtoonMultiTouch() {
+    if (!_webtoonMultiTouchLocked) {
+      _webtoonMultiTouchLocked = true;
+      _attachWebtoonPointerRoute();
+      _webtoonNavigation.cancelPendingForUserGesture();
+      _webtoonScrollGeneration++;
+      _webtoonProgrammaticScroll = false;
+      _webtoonLoadTarget = null;
+      _webtoonPendingAttachPage = null;
+      _holdWebtoonScrollPosition();
+      if (mounted) setState(() {});
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _webtoonMultiTouchLocked) {
+          _holdWebtoonScrollPosition();
+        }
+      });
+    }
+    _resetWebtoonPinchBaseline();
+  }
+
+  void _attachWebtoonPointerRoute() {
+    if (_webtoonPointerRouteAttached) return;
+    GestureBinding.instance.pointerRouter.addGlobalRoute(
+      _onWebtoonGlobalPointerRoute,
+    );
+    _webtoonPointerRouteAttached = true;
+  }
+
+  void _detachWebtoonPointerRoute() {
+    if (!_webtoonPointerRouteAttached) return;
+    _webtoonPointerRouteAttached = false;
+    GestureBinding.instance.pointerRouter.removeGlobalRoute(
+      _onWebtoonGlobalPointerRoute,
+    );
+  }
+
+  /// Route-level terminal-event fallback. The reader Listener is the primary
+  /// owner of the touch session, but pointer up/cancel is also observed here
+  /// so a listener path that misses its terminal event (detached hit-test
+  /// route, rebuilt subtree) cannot leave the Webtoon list pinned to
+  /// NeverScrollableScrollPhysics.
+  void _onWebtoonGlobalPointerRoute(PointerEvent event) {
+    if (event.kind != PointerDeviceKind.touch) return;
+    if (event is! PointerUpEvent && event is! PointerCancelEvent) return;
+    if (!_activeReaderPointers.contains(event.pointer) &&
+        !_webtoonTouchPoints.containsKey(event.pointer)) {
+      return;
+    }
+    _onReaderPointerEnd(event.pointer, _readerGestureEpoch);
+  }
+
+  void _holdWebtoonScrollPosition() {
+    if (!_webtoonMultiTouchLocked ||
+        _webtoonScrollHold != null ||
+        !_webtoonCtrl.hasClients) {
+      return;
+    }
+    _webtoonScrollHold = _webtoonCtrl.position.hold(() {
+      _webtoonScrollHold = null;
+    });
+  }
+
+  void _releaseWebtoonMultiTouchLock({bool rebuild = true}) {
+    _detachWebtoonPointerRoute();
+    if (!_webtoonMultiTouchLocked && _webtoonScrollHold == null) return;
+    _webtoonMultiTouchLocked = false;
+    final hold = _webtoonScrollHold;
+    _webtoonScrollHold = null;
+    hold?.cancel();
+    if (rebuild && mounted) setState(() {});
+  }
+
+  void _resetWebtoonPinchBaseline() {
+    if (_webtoonTouchPoints.length < 2) {
+      _webtoonPinchPointerIds.clear();
+      _webtoonPinchStartDistance = null;
+      _webtoonPinchLastCentroid = null;
+      return;
+    }
+    _webtoonPinchPointerIds
+      ..clear()
+      ..addAll(_webtoonTouchPoints.keys.take(2));
+    final points = _webtoonPinchPointerIds
+        .map((pointer) => _webtoonTouchPoints[pointer]!)
+        .toList(growable: false);
+    _webtoonPinchStartDistance = (points[0] - points[1]).distance;
+    _webtoonPinchStartScale = _webtoonZoomCtrl.value.getMaxScaleOnAxis();
+    final viewerObject = _webtoonViewerKey.currentContext?.findRenderObject();
+    if (viewerObject is! RenderBox || !viewerObject.hasSize) {
+      _webtoonPinchLastCentroid = null;
+      return;
+    }
+    _webtoonPinchLastCentroid = viewerObject.globalToLocal(
+      (points[0] + points[1]) / 2,
+    );
+  }
+
+  void _onWebtoonPointerMove(PointerMoveEvent event, int gestureEpoch) {
+    if (gestureEpoch != _readerGestureEpoch ||
+        _mode != ReadMode.webtoon ||
+        event.kind != PointerDeviceKind.touch ||
+        !_webtoonTouchPoints.containsKey(event.pointer)) {
+      return;
+    }
+    _webtoonTouchPoints[event.pointer] = event.position;
+    if (!_webtoonMultiTouchLocked ||
+        !_webtoonPinchPointerIds.contains(event.pointer)) {
+      return;
+    }
+    _holdWebtoonScrollPosition();
+    final startDistance = _webtoonPinchStartDistance;
+    if (_webtoonPinchPointerIds.length < 2 || startDistance == null) return;
+
+    final points = _webtoonPinchPointerIds
+        .map((pointer) => _webtoonTouchPoints[pointer])
+        .whereType<Offset>()
+        .toList(growable: false);
+    if (points.length != 2) return;
+    final distance = (points[0] - points[1]).distance;
+    if (startDistance <= 0) {
+      // Degenerate start: both touches landed on the same point. Wait for a
+      // real separation, then use it as the new scale baseline.
+      if (distance > 0) _resetWebtoonPinchBaseline();
+      return;
+    }
+    final viewerObject = _webtoonViewerKey.currentContext?.findRenderObject();
+    if (viewerObject is! RenderBox || !viewerObject.hasSize) return;
+    final localCentroid = viewerObject.globalToLocal(
+      (points[0] + points[1]) / 2,
+    );
+    final previousCentroid = _webtoonPinchLastCentroid;
+    if (previousCentroid == null) {
+      _webtoonPinchLastCentroid = localCentroid;
+      return;
+    }
+    final nextScale = (_webtoonPinchStartScale * distance / startDistance)
+        .clamp(1.0, 4.0)
+        .toDouble();
+    _webtoonPinchLastCentroid = localCentroid;
+    if (nextScale <= 1.0) {
+      // A 1x Webtoon page already covers the viewport, so pan is meaningless
+      // and the matrix must be exactly identity (including pinch-in after a
+      // double-tap 2x zoom).
+      _webtoonZoomCtrl.value = Matrix4.identity();
+      return;
+    }
+
+    final size = viewerObject.size;
+    // Follow-the-finger invariant: anchor the scene point under the previous
+    // local centroid using the previous (already clamped) matrix, then solve
+    // translation for the current centroid and new scale. A fixed pinch-start
+    // anchor drifts outside the scene viewport at a clamped edge, which causes
+    // sticky frames and lagging catch-up; this reference always stays inside
+    // the visible scene.
+    final sceneAnchor = _webtoonZoomCtrl.toScene(previousCentroid);
+    final translationX = (localCentroid.dx - nextScale * sceneAnchor.dx).clamp(
+      size.width * (1 - nextScale),
+      0.0,
+    );
+    final translationY = (localCentroid.dy - nextScale * sceneAnchor.dy).clamp(
+      size.height * (1 - nextScale),
+      0.0,
+    );
+    _webtoonZoomCtrl.value = Matrix4.identity()
+      ..setEntry(0, 0, nextScale)
+      ..setEntry(1, 1, nextScale)
+      ..setEntry(2, 2, nextScale)
+      ..setEntry(0, 3, translationX)
+      ..setEntry(1, 3, translationY);
+  }
+
+  void _finishWebtoonTouchPointer(int pointer) {
+    if (_webtoonTouchPoints.remove(pointer) == null) return;
+    if (_webtoonPinchPointerIds.contains(pointer) ||
+        _webtoonTouchPoints.length < 2) {
+      _resetWebtoonPinchBaseline();
+    }
+  }
+
+  void _onReaderPointerEnd(int pointer, int gestureEpoch) {
+    _finishWebtoonTouchPointer(pointer);
+    if (_invalidatedReaderPointers.remove(pointer)) return;
+    if (gestureEpoch != _readerGestureEpoch) return;
+    if (!_activeReaderPointers.remove(pointer)) return;
+    if (_activeReaderPointers.isNotEmpty) {
+      return;
+    }
+    final settleTransformedWebtoon = _webtoonMultiTouchLocked;
+    if (settleTransformedWebtoon) {
+      _releaseWebtoonMultiTouchLock();
+      _onWebtoonScroll(useTransformedViewportCenter: true);
+      _webtoonNavigation.settle();
+    }
+    if (_chromeVisible && _hasReadableReaderPage) {
+      _chromeIdleDeadline = _readerNow + _readerChromeIdleDelay;
+    }
+    _scheduleReaderDeadlines();
+  }
+
+  void _invalidateReaderPointers() {
+    final settleTransformedWebtoon = _webtoonMultiTouchLocked;
+    _releaseWebtoonMultiTouchLock();
+    _webtoonTouchPoints.clear();
+    _webtoonPinchPointerIds.clear();
+    _webtoonPinchStartDistance = null;
+    _webtoonPinchLastCentroid = null;
+    _invalidatedReaderPointers.addAll(_activeReaderPointers);
+    _activeReaderPointers.clear();
+    _advanceReaderGestureEpoch();
+    _chromeIdleDeadline = null;
+    _cancelReaderDeadlineTimer();
+    if (settleTransformedWebtoon && _mode == ReadMode.webtoon) {
+      _onWebtoonScroll(useTransformedViewportCenter: true);
+    }
+  }
+
+  void _advanceReaderGestureEpoch() {
+    _readerGestureEpoch++;
+    if (mounted) setState(() {});
+  }
+
+  void _onReaderFocusChanged(bool focused) {
+    if (_readerModalDepth > 0 || _readerHasFocus == focused) return;
+    _readerHasFocus = focused;
+    if (!focused) {
+      _invalidateReaderPointers();
+      return;
+    }
+    _advanceReaderGestureEpoch();
+    _resumeReaderDeadlinesAfterFrame();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (_readerAppResumed == resumed) return;
+    _readerAppResumed = resumed;
+    if (!resumed) {
+      _invalidateReaderPointers();
+      return;
+    }
+    _advanceReaderGestureEpoch();
+    _resumeReaderDeadlinesAfterFrame();
+  }
+
+  void _resumeReaderDeadlinesAfterFrame() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_readerHasFocus ||
+          !_readerAppResumed ||
+          _readerDeadlinePauseDepth != 0 ||
+          _readerModalDepth != 0 ||
+          _activeReaderPointers.isNotEmpty) {
+        return;
+      }
+      if (_chromeVisible && _hasReadableReaderPage) {
+        _chromeIdleDeadline = _readerNow + _readerChromeIdleDelay;
+      }
+      _scheduleReaderDeadlines();
+    });
+  }
+
+  Future<T?> _runReaderModal<T>(
+    Future<T?> Function() showModal, {
+    bool resumeDeadlines = true,
+  }) async {
+    final generation = _openGeneration;
+    _readerModalDepth++;
+    _pauseReaderDeadlines();
+    if (_readerModalDepth == 1 &&
+        !_chromeVisible &&
+        _book != null &&
+        _openStage == BookOpenStage.ready) {
+      _setChromeVisibility(true);
+      _chromeIdleDeadline = _readerNow + _readerChromeIdleDelay;
+    }
+    try {
+      return await showModal();
+    } finally {
+      if (_readerModalDepth > 0) _readerModalDepth--;
+      final shouldResume =
+          resumeDeadlines &&
+          mounted &&
+          _readerModalDepth == 0 &&
+          generation == _openGeneration;
+      if (shouldResume) {
+        if (_chromeVisible &&
+            _hasReadableReaderPage &&
+            _chromeIdleDeadline == null) {
+          _chromeIdleDeadline = _readerNow + _readerChromeIdleDelay;
+        }
+      }
+      _resumeReaderDeadlines(schedule: shouldResume);
+    }
+  }
 
   /// 条漫模式各页实际渲染高度缓存(图片高度不一,滚动时据此定位视口页码)。
   final List<double> _webtoonHeights = [];
@@ -174,7 +706,6 @@ class _ReaderPageState extends State<ReaderPage> {
   int? _webtoonPendingAttachPage;
   bool _webtoonAttachCallbackScheduled = false;
   late ReadMode _mode;
-  late bool _invert;
   late DualPageMode _dual;
   late WidePageMode _widePageMode;
   late int _gap;
@@ -185,7 +716,7 @@ class _ReaderPageState extends State<ReaderPage> {
   final ReadingCompletionState _completion = ReadingCompletionState(
     pageCount: 0,
   );
-  RemoteBookUseLease? _cleanupLease;
+  ReaderPageLease? _cleanupLease;
   int _controllerCleanupGeneration = 0;
   bool? _widePortraitViewport;
   bool _wideViewportRecheckScheduled = false;
@@ -323,13 +854,18 @@ class _ReaderPageState extends State<ReaderPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _readerAppResumed =
+        WidgetsBinding.instance.lifecycleState == null ||
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    _services = widget.services ?? ReaderPageServices.production();
+    _readerClock = _services.createClock();
     _dualZoomCtrl.addListener(_onDualZoomChanged);
     _webtoonCtrl.addListener(_onWebtoonScroll);
-    appOrientationCoordinator.enterReader(_readerOrientationOwner);
-    final g = LibraryStore.instance.settings;
+    _services.enterReaderOrientation(_readerOrientationOwner);
+    final g = _services.settings;
     _mode = g.readMode;
     _webtoonRightToLeft = g.readMode != ReadMode.comic;
-    _invert = g.invertTap;
     _dual = g.dualPageMode;
     _widePageMode = g.widePageMode;
     _gap = g.dualPageGap;
@@ -341,9 +877,9 @@ class _ReaderPageState extends State<ReaderPage> {
         : BookOpenStage.openingBook;
     if (s0 != null) {
       _rotations.addAll(
-        LibraryStore.instance.metaOf(s0, widget.path).rotations,
+        _services.readBookMeta(source: s0, path: widget.path).rotations,
       );
-      _cleanupLease = RemoteBookUseRegistry.instance.acquire(
+      _cleanupLease = _services.acquireBookUseLease(
         source: s0,
         path: widget.path,
         enabled: true,
@@ -352,7 +888,7 @@ class _ReaderPageState extends State<ReaderPage> {
       );
     }
     _open();
-    AiUpscaleManager.instance.addListener(_onAiManager);
+    _services.addAiListener(_onAiManager);
     final s = widget.source;
     // 延迟到本帧构建结束后再通知 AI 管理器：setReadingBook 会 notifyListeners，
     // 若在 initState（Navigator push 构建期间）同步触发，详情页监听器 setState 会
@@ -360,7 +896,7 @@ class _ReaderPageState extends State<ReaderPage> {
     final bk = s == null ? null : bookKeyOf(s.type, s.id, widget.path);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
-        AiUpscaleManager.instance.setReadingBook(bk, owner: _aiReadingOwner);
+        _services.setReadingBook(bk, owner: _aiReadingOwner);
       }
     });
   }
@@ -369,10 +905,8 @@ class _ReaderPageState extends State<ReaderPage> {
     final s = widget.source;
     if (s == null) return;
     final bookKey = bookKeyOf(s.type, s.id, widget.path);
-    final m = AiUpscaleManager.instance;
-    if (m.forceAiVersionBookKey == bookKey) {
-      m.consumeForceAiVersion();
-      if (!_useAiVersion) _toggleAiVersion();
+    if (_services.consumeForcedAiVersion(bookKey) && !_useAiVersion) {
+      _toggleAiVersion();
     }
   }
 
@@ -451,29 +985,39 @@ class _ReaderPageState extends State<ReaderPage> {
     }
     final s = widget.source;
     if (s == null) return;
-    final m = LibraryStore.instance.metaOf(s, widget.path);
+    final m = _services.readBookMeta(source: s, path: widget.path);
     m.rotations
       ..clear()
       ..addAll(_rotations);
-    LibraryStore.instance.updateMeta(m);
+    _services.updateBookMeta(m);
   }
 
   Future<void> _open() async {
     final generation = ++_openGeneration;
-    _endTimer?.cancel();
-    _endTimer = null;
+    _cancelReaderDeadlineTimer();
+    _chromeIdleDeadline = null;
+    _endPromptDeadline = null;
+    _releaseWebtoonMultiTouchLock(rebuild: false);
+    _activeReaderPointers.clear();
+    _invalidatedReaderPointers.clear();
+    _webtoonTouchPoints.clear();
+    _webtoonPinchPointerIds.clear();
+    _webtoonPinchStartDistance = null;
+    _webtoonPinchLastCentroid = null;
+    _readerGestureEpoch++;
+    _chromeVisible = true;
     _endPrompted = false;
     _webtoonScrollGeneration++;
     _webtoonProgrammaticScroll = false;
     _webtoonLoadTarget = null;
     _webtoonPendingAttachPage = null;
     final source = widget.source;
-    final strategy = LibraryStore.instance.settings.bookOpenStrategy;
+    final strategy = _services.settings.bookOpenStrategy;
     final oldBook = _book;
     _book = null;
     if (oldBook != null) {
       try {
-        await closeBook(handle: oldBook.handle);
+        await _services.closeBook(handle: oldBook.handle);
       } catch (_) {}
     }
     if (!mounted || generation != _openGeneration) return;
@@ -512,45 +1056,43 @@ class _ReaderPageState extends State<ReaderPage> {
     bool isCurrent() => mounted && generation == _openGeneration;
 
     try {
-      final result = await ForegroundWorkCoordinator.instance.runForeground(
-        () => BookOpenCoordinator.instance.open(
-          source: source,
-          path: widget.path,
-          title: widget.title,
-          strategy: strategy,
-          existingSession: widget.webdavSession,
-          isActive: isCurrent,
-          onStage: (stage) {
-            if (!isCurrent()) return;
-            failureStage = stage;
-            setState(() {
-              _openStage = stage;
-              if (stage == BookOpenStage.openingBook) {
-                _downloadProgress = null;
-              }
-            });
-          },
-          onProgress: (progress) {
-            if (isCurrent()) setState(() => _downloadProgress = progress);
-          },
-          onRemoteImageFolder: (isImageFolder) {
-            if (!isCurrent()) return;
-            _updateRemoteImageFolderLease(source, isImageFolder);
-          },
-          onProviderPathResolved: (providerPath) {
-            if (isCurrent()) _providerPath = providerPath;
-          },
-        ),
+      final result = await _services.openSession(
+        source: source,
+        path: widget.path,
+        title: widget.title,
+        strategy: strategy,
+        existingSession: widget.webdavSession,
+        isActive: isCurrent,
+        onStage: (stage) {
+          if (!isCurrent()) return;
+          failureStage = stage;
+          setState(() {
+            _openStage = stage;
+            if (stage == BookOpenStage.openingBook) {
+              _downloadProgress = null;
+            }
+          });
+        },
+        onProgress: (progress) {
+          if (isCurrent()) setState(() => _downloadProgress = progress);
+        },
+        onRemoteImageFolder: (isImageFolder) {
+          if (!isCurrent()) return;
+          _updateRemoteImageFolderLease(source, isImageFolder);
+        },
+        onProviderPathResolved: (providerPath) {
+          if (isCurrent()) _providerPath = providerPath;
+        },
       );
       if (!isCurrent()) {
         try {
-          await closeBook(handle: result.book.handle);
+          await _services.closeBook(handle: result.book.handle);
         } catch (_) {}
         return;
       }
       if (result.book.pageCount <= 0) {
         try {
-          await closeBook(handle: result.book.handle);
+          await _services.closeBook(handle: result.book.handle);
         } catch (_) {}
         throw StateError('这本漫画没有可读取的页面');
       }
@@ -559,7 +1101,7 @@ class _ReaderPageState extends State<ReaderPage> {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!isCurrent()) return;
           unawaited(
-            LibraryStore.instance.recordRead(
+            _services.recordRead(
               source: source,
               path: widget.path,
               title: widget.title,
@@ -618,7 +1160,7 @@ class _ReaderPageState extends State<ReaderPage> {
         );
         if (!mounted || !isCurrent()) return;
         if (trusted) {
-          await LibraryStore.instance.updateSource(
+          await _services.updateSource(
             source.id,
             hostKeyFingerprint: error.actualFingerprint,
             hostKeyEndpoint: error.actualEndpoint,
@@ -631,7 +1173,9 @@ class _ReaderPageState extends State<ReaderPage> {
       final partialBook = _book;
       _book = null;
       if (partialBook != null) {
-        unawaited(closeBook(handle: partialBook.handle).catchError((_) {}));
+        unawaited(
+          _services.closeBook(handle: partialBook.handle).catchError((_) {}),
+        );
       }
       setState(() {
         _error = '$error';
@@ -667,8 +1211,8 @@ class _ReaderPageState extends State<ReaderPage> {
 
     try {
       source.cookie = cookie;
-      await LibraryStore.instance.updateSource(source.id, cookie: cookie);
-      clearQuarkSession(source.id);
+      await _services.updateSource(source.id, cookie: cookie);
+      _services.clearQuarkSession(source.id);
     } catch (saveError) {
       if (isCurrent()) {
         messenger.showSnackBar(
@@ -703,11 +1247,8 @@ class _ReaderPageState extends State<ReaderPage> {
     setState(() => _refreshingQuarkIndex = true);
 
     try {
-      final session = await quarkSessionFor(source);
-      final scan = await RemoteScanCoordinator.instance.rescanFull(
-        source,
-        session,
-      );
+      final session = await _services.quarkSessionFor(source);
+      final scan = await _services.rescanQuarkFull(source, session);
       if (!isCurrent()) return;
       final scanStatus = scan.status.trim().toLowerCase();
       if (scanStatus != 'complete' &&
@@ -716,7 +1257,7 @@ class _ReaderPageState extends State<ReaderPage> {
         throw StateError(scan.errorCode ?? '扫描状态：${scan.status}');
       }
 
-      await LibraryCatalogStore.instance.loadTree();
+      await _services.loadCatalogTree();
       if (!isCurrent()) return;
       setState(() => _refreshingQuarkIndex = false);
       _quarkCookieRecoveryAttempted = false;
@@ -745,11 +1286,11 @@ class _ReaderPageState extends State<ReaderPage> {
     if (!isImageFolder || wasImageFolder) return;
 
     final oldLease = _cleanupLease;
-    _cleanupLease = RemoteBookUseRegistry.instance.acquire(
+    _cleanupLease = _services.acquireBookUseLease(
       source: source,
       path: widget.path,
       enabled: true,
-      strategy: LibraryStore.instance.settings.bookOpenStrategy,
+      strategy: _services.settings.bookOpenStrategy,
       isImageFolder: true,
     );
     if (oldLease != null && oldLease.enabled) {
@@ -766,7 +1307,7 @@ class _ReaderPageState extends State<ReaderPage> {
         widget.source?.type ??
         (widget.webdavSession == null ? 'local' : 'webdav');
     unawaited(
-      frbsource
+      _services
           .logReaderTiming(
             stage: 'first_page',
             sourceType: sourceType,
@@ -782,7 +1323,7 @@ class _ReaderPageState extends State<ReaderPage> {
         widget.source?.type ??
         (widget.webdavSession == null ? 'local' : 'webdav');
     unawaited(
-      frbsource
+      _services
           .logReaderTiming(
             stage: 'page_load',
             sourceType: sourceType,
@@ -799,13 +1340,19 @@ class _ReaderPageState extends State<ReaderPage> {
     if (_openStage != BookOpenStage.ready && mounted) {
       setState(() => _openStage = BookOpenStage.ready);
     }
+    _scheduleChromeIdle(reset: true);
   }
 
   void _markFirstPageFailed(int page) {
     if (page != _initialPageIndex) return;
     _logReaderTiming('error');
+    _chromeIdleDeadline = null;
+    _cancelReaderDeadlineTimer();
     if (_openStage != BookOpenStage.failed && mounted) {
-      setState(() => _openStage = BookOpenStage.failed);
+      setState(() {
+        _openStage = BookOpenStage.failed;
+        _chromeVisible = true;
+      });
     }
   }
 
@@ -816,7 +1363,7 @@ class _ReaderPageState extends State<ReaderPage> {
   int? _renderWidthPixelsForDisplay({bool split = false}) {
     final media = MediaQuery.of(context);
     return readerSourceTargetWidth(
-      LibraryStore.instance.settings.renderWidth,
+      _services.settings.renderWidth,
       screenWidth: media.size.width,
       devicePixelRatio: media.devicePixelRatio,
       split: split,
@@ -964,7 +1511,7 @@ class _ReaderPageState extends State<ReaderPage> {
       if (!isCurrent()) return;
       if (!_loadedSplitOverrides.contains(page)) {
         try {
-          override = await LibraryStore.instance.readerPageSplitOverride(
+          override = await _services.readerPageSplitOverride(
             _splitOverrideBookKey,
             page,
           );
@@ -989,10 +1536,9 @@ class _ReaderPageState extends State<ReaderPage> {
         return;
       }
 
-      final dimensions = await bookPageDimensions(
-        handle: book.handle,
-        index: page,
-      ).catchError((Object _) => null);
+      final dimensions = await _services
+          .bookPageDimensions(handle: book.handle, index: page)
+          .catchError((Object _) => null);
       if (!isCurrent()) return;
 
       var width = dimensions?.width ?? 0;
@@ -1016,7 +1562,7 @@ class _ReaderPageState extends State<ReaderPage> {
         }
       }
 
-      previewBytes = await bookPage(
+      previewBytes = await _services.bookPage(
         handle: book.handle,
         index: page,
         targetWidth: 512,
@@ -1411,12 +1957,12 @@ class _ReaderPageState extends State<ReaderPage> {
       final split = _isSplitSourcePage(page);
       final targetWidth = _renderWidthPixelsForDisplay(split: split);
       final original = prefetch
-          ? await bookPagePrefetch(
+          ? await _services.bookPagePrefetch(
               handle: handle,
               index: page,
               targetWidth: targetWidth,
             )
-          : await bookPage(
+          : await _services.bookPage(
               handle: handle,
               index: page,
               targetWidth: targetWidth,
@@ -1449,7 +1995,10 @@ class _ReaderPageState extends State<ReaderPage> {
         }
       });
       _markFirstPageReady(page);
-      if (_currentReadingViewHasBytes()) _scheduleEndPrompt();
+      if (_currentReadingViewHasBytes()) {
+        _scheduleEndPrompt();
+        _scheduleChromeIdle();
+      }
       if (!widget.skipAiCache && _useAiVersion) {
         unawaited(
           _applyCachedAiPage(
@@ -1536,7 +2085,10 @@ class _ReaderPageState extends State<ReaderPage> {
     required Uint8List original,
   }) async {
     try {
-      final ai = await lookupCache(pageBytes: original.toList(), scale: 2);
+      final ai = await _services.lookupAiCache(
+        pageBytes: original.toList(),
+        scale: 2,
+      );
       if (ai == null ||
           !mounted ||
           _openGeneration != openGeneration ||
@@ -1764,6 +2316,7 @@ class _ReaderPageState extends State<ReaderPage> {
   }
 
   Future<void> _go(int d) async {
+    _noteReaderActivity();
     final b = _book;
     if (b == null) return;
     if (_mode == ReadMode.webtoon) {
@@ -1801,7 +2354,7 @@ class _ReaderPageState extends State<ReaderPage> {
       _ensureWebtoonWindow(n);
       final src = widget.source;
       if (src != null) {
-        await LibraryStore.instance.recordRead(
+        await _services.recordRead(
           source: src,
           path: widget.path,
           title: widget.title,
@@ -1838,7 +2391,7 @@ class _ReaderPageState extends State<ReaderPage> {
     _ensureVisiblePagedPages(n);
     final s = widget.source;
     if (s != null) {
-      await LibraryStore.instance.recordRead(
+      await _services.recordRead(
         source: s,
         path: widget.path,
         title: widget.title,
@@ -1883,30 +2436,34 @@ class _ReaderPageState extends State<ReaderPage> {
     final book = _book;
     if (book == null) return;
     final ctrl = TextEditingController();
-    showRchDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('跳转到页码'),
-        content: TextField(
-          controller: ctrl,
-          keyboardType: TextInputType.number,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: '输入页码',
-            border: OutlineInputBorder(),
+    unawaited(
+      _runReaderModal<void>(
+        () => showRchDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('跳转到页码'),
+            content: TextField(
+              controller: ctrl,
+              keyboardType: TextInputType.number,
+              autofocus: true,
+              decoration: const InputDecoration(
+                hintText: '输入页码',
+                border: OutlineInputBorder(),
+              ),
+              onSubmitted: (value) => _doJump(value, ctx),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => _doJump(ctrl.text, ctx),
+                child: const Text('跳转'),
+              ),
+            ],
           ),
-          onSubmitted: (value) => _doJump(value, ctx),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => _doJump(ctrl.text, ctx),
-            child: const Text('跳转'),
-          ),
-        ],
       ),
     );
   }
@@ -1922,6 +2479,7 @@ class _ReaderPageState extends State<ReaderPage> {
   }
 
   void _navigateToPage(int requestedPage) {
+    _noteReaderActivity();
     final book = _book;
     if (book == null || book.pageCount <= 0) return;
     final page = requestedPage.clamp(0, book.pageCount - 1);
@@ -1954,7 +2512,7 @@ class _ReaderPageState extends State<ReaderPage> {
     final source = widget.source;
     if (source != null) {
       unawaited(
-        LibraryStore.instance.recordRead(
+        _services.recordRead(
           source: source,
           path: widget.path,
           title: widget.title,
@@ -1968,6 +2526,7 @@ class _ReaderPageState extends State<ReaderPage> {
   // ---- 键盘(可自定义的 5 个动作) ----
   KeyEventResult _onKey(FocusNode n, KeyEvent e) {
     if (e is! KeyDownEvent) return KeyEventResult.ignored;
+    _noteReaderActivity();
     final k = e.logicalKey;
     if (k == _keys.zoomInKey || k == LogicalKeyboardKey.add) {
       _zoomIn();
@@ -2035,56 +2594,70 @@ class _ReaderPageState extends State<ReaderPage> {
   void _scheduleEndPrompt() {
     final b = _book;
     final total = _mode == ReadMode.webtoon ? b?.pageCount ?? 0 : _viewCount();
-    if (b == null || total <= 0) return;
+    if (b == null || total <= 0) {
+      _endPromptDeadline = null;
+      _scheduleReaderDeadlines();
+      return;
+    }
     final current = _mode == ReadMode.webtoon ? _page : _viewIndex;
     final atEnd = current >= total - 1;
     if (!atEnd) {
       // 离开末屏：取消计时并重置，下次再到末屏仍会提示
-      _endTimer?.cancel();
-      _endTimer = null;
+      _endPromptDeadline = null;
       _endPrompted = false;
+      _scheduleReaderDeadlines();
       return;
     }
     // A history record can open directly on the final view. Start the prompt
     // timer only after the visible page or spread has finished loading.
     if (!_currentReadingViewHasBytes()) {
-      _endTimer?.cancel();
-      _endTimer = null;
+      _endPromptDeadline = null;
+      _scheduleReaderDeadlines();
       return;
     }
-    if (_endPrompted || _endTimer != null) return;
-    _endTimer = Timer(const Duration(seconds: 3), () {
-      _endTimer = null;
-      if (!mounted) return;
-      _endPrompted = true;
-      _showEndPrompt();
-    });
+    if (_endPrompted) {
+      _scheduleReaderDeadlines();
+      return;
+    }
+    _endPromptDeadline ??= _readerNow + _readerChromeIdleDelay;
+    _scheduleReaderDeadlines();
   }
 
   Future<void> _showEndPrompt() async {
-    final action = await showRchDialog<_EndPromptAction>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('已经读到最后一页'),
-        content: const Text('要不要再随机挑一本接着看？'),
-        actions: [
-          TextButton(
-            onPressed: () =>
-                Navigator.of(c).pop(_EndPromptAction.exitToDetails),
-            child: const Text('退出到漫画详情页'),
-          ),
-          TextButton(
-            onPressed: () =>
-                Navigator.of(c).pop(_EndPromptAction.backToFirstPage),
-            child: const Text('回到漫画第一页'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.of(c).pop(_EndPromptAction.pickRandomBook),
-            child: const Text('再随机一本'),
-          ),
-        ],
+    final action = await _runReaderModal<_EndPromptAction>(
+      () => showRchDialog<_EndPromptAction>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('已经读到最后一页'),
+          content: const Text('要不要再随机挑一本接着看？'),
+          actions: [
+            TextButton(
+              onPressed: () =>
+                  Navigator.of(c).pop(_EndPromptAction.exitToDetails),
+              child: const Text('退出到漫画详情页'),
+            ),
+            TextButton(
+              onPressed: () =>
+                  Navigator.of(c).pop(_EndPromptAction.backToFirstPage),
+              child: const Text('回到漫画第一页'),
+            ),
+            FilledButton(
+              onPressed: () {
+                // Transfer a pause to the asynchronous picker before the
+                // prompt route closes, so pointer/focus events cannot re-arm
+                // idle between the modal and the selector.
+                _pauseReaderDeadlines();
+                Navigator.of(c).pop(_EndPromptAction.pickRandomBook);
+              },
+              child: const Text('再随机一本'),
+            ),
+          ],
+        ),
       ),
+      // Keep idle suspended until the selected end-prompt action is complete.
+      // In particular, random selection can wait on storage/network and may
+      // replace or pop this route.
+      resumeDeadlines: false,
     );
     if (!mounted) return;
     if (action == _EndPromptAction.backToFirstPage) {
@@ -2092,7 +2665,7 @@ class _ReaderPageState extends State<ReaderPage> {
       return;
     }
     if (action == _EndPromptAction.pickRandomBook) {
-      await _openRandomBook();
+      await _openRandomBook(deadlinePauseHeld: true);
       return;
     }
     if (action == _EndPromptAction.exitToDetails || action == null) {
@@ -2101,18 +2674,18 @@ class _ReaderPageState extends State<ReaderPage> {
     }
   }
 
-  Future<void> _openRandomBook() async {
-    if (_randomBookPicking) return;
+  Future<void> _openRandomBook({bool deadlinePauseHeld = false}) async {
+    if (_randomBookPicking) {
+      if (deadlinePauseHeld) _resumeReaderDeadlines(schedule: false);
+      return;
+    }
+    if (!deadlinePauseHeld) _pauseReaderDeadlines();
+    final generation = _openGeneration;
     setState(() => _randomBookPicking = true);
     final messenger = ScaffoldMessenger.of(context);
     messenger.showSnackBar(const SnackBar(content: Text('正在挑选下一本漫画…')));
     try {
-      final store = LibraryStore.instance;
-      final next = await RandomReadSelector.instance.pick(
-        loadCandidates: LibraryCatalogStore.instance.randomCandidates,
-        sourceById: store.sourceById,
-        recentBookKeys: store.settings.recentRandomBookKeys,
-        recordSelection: store.recordRandomSelection,
+      final next = await _services.pickRandomBook(
         excludeSource: widget.source,
         excludePath: widget.path,
       );
@@ -2129,51 +2702,71 @@ class _ReaderPageState extends State<ReaderPage> {
       }
       final nav = Navigator.of(context);
       nav.pop();
-      await openBook(nav.context, next.source, next.path, next.title);
+      await _services.openRandomCandidate(
+        candidate: next,
+        open: () => openBook(nav.context, next.source, next.path, next.title),
+      );
     } catch (_) {
       messenger.hideCurrentSnackBar();
       if (!mounted) return;
       messenger.showSnackBar(const SnackBar(content: Text('随机挑选失败，请稍后重试')));
     } finally {
-      if (mounted) setState(() => _randomBookPicking = false);
+      final shouldResume = mounted && generation == _openGeneration;
+      if (mounted) {
+        setState(() => _randomBookPicking = false);
+        if (shouldResume && _chromeVisible && _hasReadableReaderPage) {
+          _chromeIdleDeadline = _readerNow + _readerChromeIdleDelay;
+        }
+      }
+      _resumeReaderDeadlines(schedule: shouldResume);
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _openGeneration++;
     _webtoonScrollGeneration++;
     _controllerCleanupGeneration++;
-    _endTimer?.cancel();
-    AiUpscaleManager.instance.removeListener(_onAiManager);
+    _cancelReaderDeadlineTimer();
+    _releaseWebtoonMultiTouchLock(rebuild: false);
+    _activeReaderPointers.clear();
+    _invalidatedReaderPointers.clear();
+    _webtoonTouchPoints.clear();
+    _webtoonPinchPointerIds.clear();
+    _webtoonPinchStartDistance = null;
+    _webtoonPinchLastCentroid = null;
+    _services.removeAiListener(_onAiManager);
     final aiReadingOwner = _aiReadingOwner;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      AiUpscaleManager.instance.clearReadingBook(owner: aiReadingOwner);
+      _services.clearReadingBook(owner: aiReadingOwner);
     });
-    appOrientationCoordinator.leaveReader(_readerOrientationOwner);
+    _services.leaveReaderOrientation(_readerOrientationOwner);
     final b = _book;
-    if (b != null) closeBook(handle: b.handle);
+    if (b != null) _services.closeBook(handle: b.handle);
     // 第 71 轮：整包下载模式下，若设置在"阅读完成后自动删除整包"，关闭书本即删 raw 包。
     // 只删 raw（封面缓存与页面缓存保留）；流式模式不动任何缓存。
     final delSrc = widget.source;
-    final delSettings = LibraryStore.instance.settings;
+    final delSettings = _services.settings;
     if (delSrc != null &&
         delSettings.deletePackageAfterReading &&
         delSettings.bookOpenStrategy != BookOpenStrategy.stream) {
       unawaited(
-        deleteRawPackage(
-          sourceType: delSrc.type,
-          path: _providerPath ?? widget.path,
-          url: delSrc.url,
-          port: delSrc.port,
-          rootPath: delSrc.effectiveRootPath,
-          clientId: delSrc.clientId,
-          rootId: delSrc.rootId,
-          cookieMode: (delSrc.cookie ?? '').isNotEmpty,
-        ).catchError((Object e) {
-          debugPrint('[reader] delete raw package failed: $e');
-          return BigInt.zero;
-        }),
+        _services
+            .deleteRawPackage(
+              sourceType: delSrc.type,
+              path: _providerPath ?? widget.path,
+              url: delSrc.url,
+              port: delSrc.port,
+              rootPath: delSrc.effectiveRootPath,
+              clientId: delSrc.clientId,
+              rootId: delSrc.rootId,
+              cookieMode: (delSrc.cookie ?? '').isNotEmpty,
+            )
+            .catchError((Object e) {
+              debugPrint('[reader] delete raw package failed: $e');
+              return BigInt.zero;
+            }),
       );
     }
     final lease = _cleanupLease;
@@ -2496,6 +3089,7 @@ class _ReaderPageState extends State<ReaderPage> {
       onPageChanged: (v) {
         final p = _pageOfView(v);
         if (v == _viewIndex) return;
+        _noteReaderActivity();
         setState(() {
           _page = p;
           _viewIndex = v;
@@ -2508,7 +3102,7 @@ class _ReaderPageState extends State<ReaderPage> {
         _ensureVisiblePagedPages(p);
         final s = widget.source;
         if (s != null) {
-          LibraryStore.instance.recordRead(
+          _services.recordRead(
             source: s,
             path: widget.path,
             title: widget.title,
@@ -2525,13 +3119,6 @@ class _ReaderPageState extends State<ReaderPage> {
   Widget _buildMangaOrComicPage(DisplayPage displayPage) {
     final page = displayPage.sourcePageIndex;
     final bytes = _bytes[page];
-    final isManga = _mode == ReadMode.manga;
-    final leftAction = isManga
-        ? (_invert ? _back : _forward)
-        : (_invert ? _forward : _back);
-    final rightAction = isManga
-        ? (_invert ? _forward : _back)
-        : (_invert ? _back : _forward);
     final (leftPage, rightPage) = pairOf(page);
     final isCurrentView = _paging.viewOfDisplayPage(displayPage) == _viewIndex;
     late final Widget pageView;
@@ -2566,26 +3153,6 @@ class _ReaderPageState extends State<ReaderPage> {
     return Stack(
       children: [
         Positioned.fill(child: pageView),
-        Positioned(
-          left: 0,
-          top: 0,
-          bottom: 0,
-          width: 80,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: leftAction,
-          ),
-        ),
-        Positioned(
-          right: 0,
-          top: 0,
-          bottom: 0,
-          width: 80,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: rightAction,
-          ),
-        ),
         if (loading)
           const Positioned(
             top: 8,
@@ -2624,56 +3191,53 @@ class _ReaderPageState extends State<ReaderPage> {
     required int rightIdx,
   }) {
     final isManga = _mode == ReadMode.manga;
-    return GestureDetector(
-      onDoubleTap: () => _toggleZoomByDoubleTap(_dualZoomCtrl),
-      child: Center(
-        child: InteractiveViewer(
-          transformationController: _dualZoomCtrl,
-          minScale: 1.0,
-          maxScale: 4.0,
-          scaleEnabled: false,
-          panEnabled: _dualZoomed,
-          child: LayoutBuilder(
-            builder: (context, c) {
-              final div = _gap.clamp(0, 20);
-              // 向下取整保证 2*halfW+div <= maxWidth，避免双页拼接 Row 亚像素溢出
-              // （round() 向上取整会偶发 RIGHT OVERFLOWED BY 0.x PIXELS 遮挡画面）。
-              final halfW = ((c.maxWidth - div) / 2).floor().clamp(1, 4096);
-              Widget tile(Uint8List b, int idx) => ClipRect(
-                child: FittedBox(
-                  fit: BoxFit.contain,
-                  child: RotatedBox(
-                    quarterTurns: _rotationOf(idx) ~/ 90,
-                    child: SizedBox(
-                      width: halfW.toDouble(),
-                      child: Image(
-                        image: ResizeImage(MemoryImage(b), width: halfW),
-                        fit: BoxFit.contain,
-                      ),
+    return Center(
+      child: InteractiveViewer(
+        transformationController: _dualZoomCtrl,
+        minScale: 1.0,
+        maxScale: 4.0,
+        scaleEnabled: false,
+        panEnabled: _dualZoomed,
+        child: LayoutBuilder(
+          builder: (context, c) {
+            final div = _gap.clamp(0, 20);
+            // 向下取整保证 2*halfW+div <= maxWidth，避免双页拼接 Row 亚像素溢出
+            // （round() 向上取整会偶发 RIGHT OVERFLOWED BY 0.x PIXELS 遮挡画面）。
+            final halfW = ((c.maxWidth - div) / 2).floor().clamp(1, 4096);
+            Widget tile(Uint8List b, int idx) => ClipRect(
+              child: FittedBox(
+                fit: BoxFit.contain,
+                child: RotatedBox(
+                  quarterTurns: _rotationOf(idx) ~/ 90,
+                  child: SizedBox(
+                    width: halfW.toDouble(),
+                    child: Image(
+                      image: ResizeImage(MemoryImage(b), width: halfW),
+                      fit: BoxFit.contain,
                     ),
                   ),
                 ),
-              );
-              Widget leftWidget = tile(leftBytes, leftIdx);
-              Widget rightWidget = rightBytes != null
-                  ? tile(rightBytes, rightIdx)
-                  : SizedBox(
-                      width: halfW.toDouble(),
-                      height: c.maxHeight,
-                      child: _pagePlaceholder(rightIdx),
-                    );
-              return Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (isManga) rightWidget,
-                  if (isManga && div > 0) SizedBox(width: div.toDouble()),
-                  leftWidget,
-                  if (!isManga && div > 0) SizedBox(width: div.toDouble()),
-                  if (!isManga) rightWidget,
-                ],
-              );
-            },
-          ),
+              ),
+            );
+            Widget leftWidget = tile(leftBytes, leftIdx);
+            Widget rightWidget = rightBytes != null
+                ? tile(rightBytes, rightIdx)
+                : SizedBox(
+                    width: halfW.toDouble(),
+                    height: c.maxHeight,
+                    child: _pagePlaceholder(rightIdx),
+                  );
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isManga) rightWidget,
+                if (isManga && div > 0) SizedBox(width: div.toDouble()),
+                leftWidget,
+                if (!isManga && div > 0) SizedBox(width: div.toDouble()),
+                if (!isManga) rightWidget,
+              ],
+            );
+          },
         ),
       ),
     );
@@ -2682,26 +3246,48 @@ class _ReaderPageState extends State<ReaderPage> {
   // ---- 条漫 ----
   /// 滚动时按各页累计高度定位「视口中心」对应的页，页码(AppBar 标题)实时跟随。
   /// 仅页码变化时 setState，避免滚动期间高频重建。
-  void _onWebtoonScroll({bool forceRebuild = false}) {
+  void _onWebtoonScroll({
+    bool forceRebuild = false,
+    bool useTransformedViewportCenter = false,
+  }) {
     if (_mode != ReadMode.webtoon) return;
+    if (_webtoonMultiTouchLocked && !useTransformedViewportCenter) return;
     final b = _book;
     if (b == null || !_webtoonCtrl.hasClients) return;
     final position = _webtoonCtrl.position;
+    var offset = position.pixels;
+    if (useTransformedViewportCenter) {
+      final viewerObject = _webtoonViewerKey.currentContext?.findRenderObject();
+      if (viewerObject is RenderBox && viewerObject.hasSize) {
+        final viewportCenter = viewerObject.size.center(Offset.zero);
+        final sceneCenter = _webtoonZoomCtrl.toScene(viewportCenter);
+        offset += sceneCenter.dy - position.viewportDimension / 2;
+      }
+    }
     _webtoonNavigation.observe(
-      offset: position.pixels,
+      offset: offset,
       viewportExtent: position.viewportDimension,
-      isScrolling: position.isScrollingNotifier.value,
+      isScrolling: useTransformedViewportCenter
+          ? false
+          : position.isScrollingNotifier.value,
     );
+    if (useTransformedViewportCenter) _webtoonNavigation.settle();
     final p =
         _webtoonNavigation.pendingTarget ?? _webtoonNavigation.viewportPage;
     if (p == null || b.pageCount == 0) return;
+    var pageChanged = false;
     if (p != _page && mounted) {
+      pageChanged = true;
       setState(() => _page = p);
       _disposeDistantPhotoCtrls();
       _completion.observeStablePage(p);
-      _scheduleEndPrompt(); // 条漫：滚到最后一屏同样计时提示
     } else if (forceRebuild && mounted) {
       setState(() {});
+    }
+    if (mounted && (pageChanged || useTransformedViewportCenter)) {
+      // 条漫：滚到最后一屏同样计时提示；变换视口 settle 后即使页码不变，
+      // 也要按当前页/图片就绪状态重新评估末页提示。
+      _scheduleEndPrompt();
     }
     _pumpPageLoadQueue();
   }
@@ -2718,145 +3304,123 @@ class _ReaderPageState extends State<ReaderPage> {
             (constraints.maxWidth * MediaQuery.devicePixelRatioOf(context))
                 .ceil()
                 .clamp(1, 4096);
-        return GestureDetector(
-          onDoubleTap: () => _toggleZoomByDoubleTap(_webtoonZoomCtrl),
-          child: InteractiveViewer(
-            transformationController: _webtoonZoomCtrl,
-            minScale: 1.0,
-            maxScale: 4.0,
-            scaleEnabled: true,
-            panEnabled: false,
-            child: NotificationListener<ScrollNotification>(
-              onNotification: (notification) {
-                if (notification is ScrollStartNotification) {
-                  if (!_webtoonProgrammaticScroll) {
-                    _webtoonNavigation.freezeUnknownHeight();
-                  }
-                  if (notification.dragDetails != null) {
-                    _webtoonNavigation.cancelPendingForUserGesture();
-                    _webtoonScrollGeneration++;
-                    _webtoonProgrammaticScroll = false;
-                    _webtoonLoadTarget = null;
-                    _webtoonPendingAttachPage = null;
-                    _pumpPageLoadQueue();
-                  }
-                } else if (notification is ScrollEndNotification &&
-                    !_webtoonProgrammaticScroll) {
-                  _webtoonNavigation.settle();
+        return InteractiveViewer(
+          key: _webtoonViewerKey,
+          transformationController: _webtoonZoomCtrl,
+          minScale: 1.0,
+          maxScale: 4.0,
+          // ListView wins the scale gesture arena, so touch moves are scaled by the reader Listener.
+          scaleEnabled: false,
+          panEnabled: false,
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification is ScrollStartNotification) {
+                if (!_webtoonProgrammaticScroll) {
+                  _webtoonNavigation.freezeUnknownHeight();
                 }
-                return false;
-              },
-              child: ListView.builder(
-                key: _webtoonListKey,
-                controller: _webtoonCtrl,
-                itemCount: book.pageCount,
-                itemBuilder: (context, page) {
-                  final bytes = _bytes[page];
-                  late final Widget item;
-                  if (bytes == null) {
-                    // SliverList may build every item before a distant pixel
-                    // offset. Only the active window may start page I/O.
-                    if (_shouldLoadWebtoonPage(page)) _ensure(page);
-                    item = SizedBox(
-                      height: _webtoonNavigation.heightFor(page),
-                      child: _pagePlaceholder(page),
-                    );
-                  } else {
-                    item = GestureDetector(
-                      onTap: () async {
-                        if (_page == page) return;
-                        setState(() {
-                          _page = page;
-                          _webtoonLoadTarget = null;
-                          _webtoonPendingAttachPage = null;
-                        });
-                        _disposeDistantPhotoCtrls();
-                        _webtoonNavigation.freezeUnknownHeight();
-                        _webtoonNavigation.selectExplicit(page);
-                        _pumpPageLoadQueue();
-                        _completion.observeStablePage(page);
-                        final source = widget.source;
-                        if (source != null) {
-                          await LibraryStore.instance.recordRead(
-                            source: source,
-                            path: widget.path,
-                            title: widget.title,
-                            page: page,
-                          );
-                        }
-                      },
-                      child: _buildWebtoonPageImage(
-                        bytes,
-                        page,
-                        displayWidth: constraints.maxWidth,
-                        fallbackDecodeWidth: decodeWidth,
-                      ),
-                    );
-                  }
+                if (notification.dragDetails != null) {
+                  _webtoonNavigation.cancelPendingForUserGesture();
+                  _webtoonScrollGeneration++;
+                  _webtoonProgrammaticScroll = false;
+                  _webtoonLoadTarget = null;
+                  _webtoonPendingAttachPage = null;
+                  _pumpPageLoadQueue();
+                }
+              } else if (notification is ScrollEndNotification &&
+                  !_webtoonProgrammaticScroll) {
+                _webtoonNavigation.settle();
+              }
+              return false;
+            },
+            child: ListView.builder(
+              key: _webtoonListKey,
+              controller: _webtoonCtrl,
+              physics: _webtoonMultiTouchLocked
+                  ? const NeverScrollableScrollPhysics()
+                  : null,
+              itemCount: book.pageCount,
+              itemBuilder: (context, page) {
+                final bytes = _bytes[page];
+                late final Widget item;
+                if (bytes == null) {
+                  // SliverList may build every item before a distant pixel
+                  // offset. Only the active window may start page I/O.
+                  if (_shouldLoadWebtoonPage(page)) _ensure(page);
+                  item = SizedBox(
+                    height: _webtoonNavigation.heightFor(page),
+                    child: _pagePlaceholder(page),
+                  );
+                } else {
+                  item = _buildWebtoonPageImage(
+                    bytes,
+                    page,
+                    displayWidth: constraints.maxWidth,
+                    fallbackDecodeWidth: decodeWidth,
+                  );
+                }
 
-                  return Builder(
-                    builder: (itemContext) {
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (!mounted || !itemContext.mounted) return;
-                        final renderObject = itemContext.findRenderObject();
-                        if (renderObject is! RenderBox) return;
-                        final height = renderObject.size.height;
-                        if (height <= 0) return;
-                        if (page >= _webtoonHeights.length) {
-                          _webtoonHeights.addAll(
-                            List<double>.filled(
-                              page + 1 - _webtoonHeights.length,
-                              0,
-                            ),
-                          );
-                        }
-                        _webtoonHeights[page] = height;
+                return Builder(
+                  builder: (itemContext) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted || !itemContext.mounted) return;
+                      final renderObject = itemContext.findRenderObject();
+                      if (renderObject is! RenderBox) return;
+                      final height = renderObject.size.height;
+                      if (height <= 0) return;
+                      if (page >= _webtoonHeights.length) {
+                        _webtoonHeights.addAll(
+                          List<double>.filled(
+                            page + 1 - _webtoonHeights.length,
+                            0,
+                          ),
+                        );
+                      }
+                      _webtoonHeights[page] = height;
 
-                        // A placeholder is only a layout estimate. It must
-                        // not be fed back into the measured image heights.
-                        final imageHeightChanged =
-                            bytes != null &&
-                            _webtoonNavigation.measure(page, height);
+                      // A placeholder is only a layout estimate. It must
+                      // not be fed back into the measured image heights.
+                      final imageHeightChanged =
+                          bytes != null &&
+                          _webtoonNavigation.measure(page, height);
 
-                        var correctionApplied = false;
-                        if (!_webtoonProgrammaticScroll) {
-                          final listContext = _webtoonListKey.currentContext;
-                          if (listContext != null && listContext.mounted) {
-                            final listObject = listContext.findRenderObject();
-                            if (listObject is RenderBox) {
-                              final top = listObject
-                                  .globalToLocal(
-                                    renderObject.localToGlobal(Offset.zero),
-                                  )
-                                  .dy;
-                              final correction = _webtoonAnchor.record(
-                                index: page,
-                                newHeight: height,
-                                itemTopInViewport: top,
-                              );
-                              if (correction != 0 && _webtoonCtrl.hasClients) {
-                                final position = _webtoonCtrl.position;
-                                final target = (position.pixels + correction)
-                                    .clamp(
-                                      position.minScrollExtent,
-                                      position.maxScrollExtent,
-                                    );
-                                position.correctBy(target - position.pixels);
-                                correctionApplied = true;
-                              }
+                      var correctionApplied = false;
+                      if (!_webtoonProgrammaticScroll) {
+                        final listContext = _webtoonListKey.currentContext;
+                        if (listContext != null && listContext.mounted) {
+                          final listObject = listContext.findRenderObject();
+                          if (listObject is RenderBox) {
+                            final top = listObject
+                                .globalToLocal(
+                                  renderObject.localToGlobal(Offset.zero),
+                                )
+                                .dy;
+                            final correction = _webtoonAnchor.record(
+                              index: page,
+                              newHeight: height,
+                              itemTopInViewport: top,
+                            );
+                            if (correction != 0 && _webtoonCtrl.hasClients) {
+                              final position = _webtoonCtrl.position;
+                              final target = (position.pixels + correction)
+                                  .clamp(
+                                    position.minScrollExtent,
+                                    position.maxScrollExtent,
+                                  );
+                              position.correctBy(target - position.pixels);
+                              correctionApplied = true;
                             }
                           }
                         }
-                        if ((imageHeightChanged || correctionApplied) &&
-                            mounted) {
-                          _onWebtoonScroll(forceRebuild: true);
-                        }
-                      });
-                      return item;
-                    },
-                  );
-                },
-              ),
+                      }
+                      if ((imageHeightChanged || correctionApplied) &&
+                          mounted) {
+                        _onWebtoonScroll(forceRebuild: true);
+                      }
+                    });
+                    return item;
+                  },
+                );
+              },
             ),
           ),
         );
@@ -2868,7 +3432,7 @@ class _ReaderPageState extends State<ReaderPage> {
   Future<void> _setPageSplitOverride(bool? split) async {
     final page = _page;
     try {
-      await LibraryStore.instance.setReaderPageSplitOverride(
+      await _services.setReaderPageSplitOverride(
         _splitOverrideBookKey,
         page,
         split,
@@ -2906,89 +3470,95 @@ class _ReaderPageState extends State<ReaderPage> {
   }
 
   void _onRightClick(TapUpDetails details) {
-    showMenu<String>(
-      position: RelativeRect.fromLTRB(
-        details.globalPosition.dx,
-        details.globalPosition.dy,
-        details.globalPosition.dx + 1,
-        details.globalPosition.dy + 1,
-      ),
-      context: context,
-      items: [
-        if (_canResolveWidePages) ...[
-          const PopupMenuItem(
-            value: 'split_page',
-            child: ListTile(
-              leading: Icon(Icons.call_split),
-              title: Text('拆分本页为两页'),
-              dense: true,
-            ),
+    unawaited(
+      _runReaderModal<String>(() async {
+        final value = await showMenu<String>(
+          position: RelativeRect.fromLTRB(
+            details.globalPosition.dx,
+            details.globalPosition.dy,
+            details.globalPosition.dx + 1,
+            details.globalPosition.dy + 1,
           ),
-          const PopupMenuItem(
-            value: 'whole_page',
-            child: ListTile(
-              leading: Icon(Icons.crop_free),
-              title: Text('本页保持整页'),
-              dense: true,
-            ),
-          ),
-          const PopupMenuItem(
-            value: 'auto_page',
-            child: ListTile(
-              leading: Icon(Icons.auto_awesome),
-              title: Text('恢复本页自动判断'),
-              dense: true,
-            ),
-          ),
-        ],
-        if (!isAndroidPlatform)
-          PopupMenuItem(
-            value: 'ai_version',
-            child: ListTile(
-              leading: Icon(
-                _useAiVersion ? Icons.image_not_supported : Icons.auto_fix_high,
+          context: context,
+          items: [
+            if (_canResolveWidePages) ...[
+              const PopupMenuItem(
+                value: 'split_page',
+                child: ListTile(
+                  leading: Icon(Icons.call_split),
+                  title: Text('拆分本页为两页'),
+                  dense: true,
+                ),
               ),
-              title: Text(_useAiVersion ? '使用原版' : '使用超分版本'),
-              dense: true,
+              const PopupMenuItem(
+                value: 'whole_page',
+                child: ListTile(
+                  leading: Icon(Icons.crop_free),
+                  title: Text('本页保持整页'),
+                  dense: true,
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'auto_page',
+                child: ListTile(
+                  leading: Icon(Icons.auto_awesome),
+                  title: Text('恢复本页自动判断'),
+                  dense: true,
+                ),
+              ),
+            ],
+            if (!isAndroidPlatform)
+              PopupMenuItem(
+                value: 'ai_version',
+                child: ListTile(
+                  leading: Icon(
+                    _useAiVersion
+                        ? Icons.image_not_supported
+                        : Icons.auto_fix_high,
+                  ),
+                  title: Text(_useAiVersion ? '使用原版' : '使用超分版本'),
+                  dense: true,
+                ),
+              ),
+            PopupMenuItem(
+              value: 'settings',
+              child: ListTile(
+                leading: Icon(Icons.tune),
+                title: Text('阅读设置'),
+                dense: true,
+              ),
             ),
-          ),
-        PopupMenuItem(
-          value: 'settings',
-          child: ListTile(
-            leading: Icon(Icons.tune),
-            title: Text('阅读设置'),
-            dense: true,
-          ),
-        ),
-        if (!isAndroidPlatform)
-          PopupMenuItem(
-            value: 'ai',
-            child: ListTile(
-              leading: Icon(Icons.auto_fix_high),
-              title: Text('AI 超分 (2x)'),
-              dense: true,
+            if (!isAndroidPlatform)
+              PopupMenuItem(
+                value: 'ai',
+                child: ListTile(
+                  leading: Icon(Icons.auto_fix_high),
+                  title: Text('AI 超分 (2x)'),
+                  dense: true,
+                ),
+              ),
+            PopupMenuItem(
+              value: 'rotate',
+              child: ListTile(
+                leading: Icon(
+                  _rotationMode ? Icons.rotate_left : Icons.rotate_right,
+                ),
+                title: Text(_rotationMode ? '退出旋转模式' : '界面旋转'),
+                dense: true,
+              ),
             ),
-          ),
-        PopupMenuItem(
-          value: 'rotate',
-          child: ListTile(
-            leading: Icon(
-              _rotationMode ? Icons.rotate_left : Icons.rotate_right,
-            ),
-            title: Text(_rotationMode ? '退出旋转模式' : '界面旋转'),
-            dense: true,
-          ),
-        ),
-      ],
-    ).then((value) {
-      if (value == 'ai_version') _toggleAiVersion();
-      if (value == 'split_page') unawaited(_setPageSplitOverride(true));
-      if (value == 'whole_page') unawaited(_setPageSplitOverride(false));
-      if (value == 'auto_page') unawaited(_setPageSplitOverride(null));
-      if (value == 'settings') _showSettings();
-      if (value == 'ai') _doAiSuperResolve();
-      if (value == 'rotate') _toggleRotationMode();
-    });
+          ],
+        );
+        if (value == 'ai_version') _toggleAiVersion();
+        if (value == 'split_page') unawaited(_setPageSplitOverride(true));
+        if (value == 'whole_page') unawaited(_setPageSplitOverride(false));
+        if (value == 'auto_page') unawaited(_setPageSplitOverride(null));
+        if (value == 'settings') _showSettings();
+        if (value == 'ai') _doAiSuperResolve();
+        if (value == 'rotate') _toggleRotationMode();
+        return value;
+      }),
+    );
   }
 
   Future<void> _doAiSuperResolve() async {
@@ -3022,7 +3592,7 @@ class _ReaderPageState extends State<ReaderPage> {
         ),
       );
       try {
-        final result = await superResolve(pageBytes: bytes, scale: 2);
+        final result = await _services.superResolve(pageBytes: bytes, scale: 2);
         if (!mounted) return;
         _clearDecodedImage(_page);
         setState(() {
@@ -3050,225 +3620,228 @@ class _ReaderPageState extends State<ReaderPage> {
 
   // ---- 设置 ----
   void _showSettings() {
-    showRchModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, ss) => SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(20, 12, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.outlineVariant,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              const Text(
-                '阅读设置(仅对本会话)',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 12),
-              const Text('阅读模式'),
-              const SizedBox(height: 6),
-              SegmentedButton<ReadMode>(
-                segments: ReadMode.values
-                    .map((r) => ButtonSegment(value: r, label: Text(r.label)))
-                    .toList(),
-                selected: {_mode},
-                onSelectionChanged: (vs) {
-                  ss(() {});
-                  final oldMode = _mode;
-                  final nextMode = vs.first;
-                  if (nextMode == ReadMode.webtoon &&
-                      oldMode != ReadMode.webtoon) {
-                    _webtoonRightToLeft = oldMode == ReadMode.manga;
-                  } else if (nextMode != ReadMode.webtoon) {
-                    _webtoonRightToLeft = nextMode == ReadMode.manga;
-                  }
-                  if ((oldMode == ReadMode.webtoon) !=
-                      (nextMode == ReadMode.webtoon)) {
-                    _wideDisplayGeneration++;
-                  }
-                  setState(() {
-                    _mode = nextMode;
-                    if ((oldMode == ReadMode.webtoon) !=
-                        (_mode == ReadMode.webtoon)) {
-                      _resolvedWidePages.clear();
-                      _splitSeams.clear();
-                      _splitQuarterTurns.clear();
-                    }
-                    _viewIndex = _viewOfPage(_page);
-                  });
-                  _observeCurrentCompletion();
-                  _recreatePageCtrl();
-                  _disposeDistantPhotoCtrls();
-                  if (_mode == ReadMode.webtoon) {
-                    if (oldMode != ReadMode.webtoon) {
-                      _webtoonPendingAttachPage = _page;
-                    }
-                    _ensureWebtoonWindow(_page);
-                  } else {
-                    _ensureVisiblePagedPages(_page);
-                  }
-                  _scheduleEndPrompt();
-                },
-              ),
-              const SizedBox(height: 16),
-              const Text('宽页处理'),
-              const SizedBox(height: 6),
-              SegmentedButton<WidePageMode>(
-                segments: WidePageMode.values
-                    .map(
-                      (mode) =>
-                          ButtonSegment(value: mode, label: Text(mode.label)),
-                    )
-                    .toList(),
-                selected: {_widePageMode},
-                onSelectionChanged: (values) {
-                  ss(() {});
-                  _wideDisplayGeneration++;
-                  setState(() {
-                    _widePageMode = values.first;
-                    _resolvedWidePages.clear();
-                    _splitSeams.clear();
-                    _splitQuarterTurns.clear();
-                    _viewIndex = _viewOfPage(_page);
-                  });
-                  _observeCurrentCompletion();
-                  _recreatePageCtrl();
-                  if (_canResolveWidePages) _ensureVisiblePagedPages(_page);
-                  _scheduleEndPrompt();
-                },
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '适合手机竖屏单页阅读双页扫描图；智能模式只在检测到清晰中缝时拆分。使用拆页时，请将「双页拼接」设为「关」。',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 16),
-              const Text('双页拼接'),
-              const SizedBox(height: 6),
-              SegmentedButton<DualPageMode>(
-                segments: DualPageMode.values
-                    .map((d) => ButtonSegment(value: d, label: Text(d.label)))
-                    .toList(),
-                selected: {_dual},
-                onSelectionChanged: (vs) {
-                  ss(() {});
-                  setState(() {
-                    _dual = vs.first;
-                    if (_dual == DualPageMode.off &&
-                        _mode != ReadMode.webtoon) {
-                      _wideDisplayGeneration++;
-                      _resolvedWidePages.clear();
-                      _splitSeams.clear();
-                      _splitQuarterTurns.clear();
-                    }
-                    _viewIndex = _viewOfPage(_page);
-                  });
-                  _observeCurrentCompletion();
-                  _recreatePageCtrl();
-                  _disposeDistantPhotoCtrls();
-                  if (_mode != ReadMode.webtoon) {
-                    _ensureVisiblePagedPages(_page);
-                  }
-                  _scheduleEndPrompt();
-                },
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '适合电脑或平板大屏，将相邻原始页并排显示。启用时请将「宽页处理」设为「保持整页」；不要同时使用拆页和拼接。',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 8),
-              Row(
+    unawaited(
+      _runReaderModal<void>(
+        () => showRchModalBottomSheet<void>(
+          context: context,
+          isScrollControlled: true,
+          builder: (ctx) => StatefulBuilder(
+            builder: (ctx, ss) => SingleChildScrollView(
+              padding: EdgeInsets.fromLTRB(20, 12, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('拼接间隙:'),
-                  SizedBox(
-                    width: 120,
-                    child: Slider(
-                      value: _gap.toDouble(),
-                      min: 0,
-                      max: 20,
-                      divisions: 20,
-                      label: '${_gap}px',
-                      onChanged: (v) {
-                        ss(() {});
-                        setState(() {
-                          _gap = v.toInt();
-                        });
-                      },
-                    ),
-                  ),
-                  Text('${_gap}px'),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  const Text('首页单独显示(不参与拼接)'),
-                  const Spacer(),
-                  Switch(
-                    value: _skipCover,
-                    onChanged: (v) {
-                      ss(() {});
-                      setState(() {
-                        _skipCover = v;
-                      });
-                      _recreatePageCtrl();
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              SwitchListTile(
-                title: const Text('日漫模式点击区反向'),
-                subtitle: const Text('打开后右侧区域变为前进'),
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                value: _invert,
-                onChanged: (v) {
-                  ss(() {});
-                  setState(() {
-                    _invert = v;
-                  });
-                },
-              ),
-              if (!isAndroidPlatform) ...[
-                SizedBox(height: 16),
-                Text(
-                  '🤖 AI 超分',
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
-                SizedBox(height: 6),
-                SizedBox(
-                  width: double.infinity,
-                  child: Card(
-                    child: Padding(
-                      padding: EdgeInsets.all(12),
-                      child: Text(
-                        '右键当前页选择 \'AI 超分 (2x)\' 即可端侧推理放大图片，已启用。',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
+                  Center(
+                    child: Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Theme.of(context).colorScheme.outlineVariant,
+                        borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                   ),
-                ),
-              ],
-            ],
+                  const SizedBox(height: 16),
+                  const Text(
+                    '阅读设置(仅对本会话)',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text('阅读模式'),
+                  const SizedBox(height: 6),
+                  SegmentedButton<ReadMode>(
+                    segments: ReadMode.values
+                        .map(
+                          (r) => ButtonSegment(value: r, label: Text(r.label)),
+                        )
+                        .toList(),
+                    selected: {_mode},
+                    onSelectionChanged: (vs) {
+                      ss(() {});
+                      final oldMode = _mode;
+                      final nextMode = vs.first;
+                      if (nextMode == ReadMode.webtoon &&
+                          oldMode != ReadMode.webtoon) {
+                        _webtoonRightToLeft = oldMode == ReadMode.manga;
+                      } else if (nextMode != ReadMode.webtoon) {
+                        _webtoonRightToLeft = nextMode == ReadMode.manga;
+                      }
+                      if ((oldMode == ReadMode.webtoon) !=
+                          (nextMode == ReadMode.webtoon)) {
+                        _wideDisplayGeneration++;
+                      }
+                      setState(() {
+                        _mode = nextMode;
+                        if ((oldMode == ReadMode.webtoon) !=
+                            (_mode == ReadMode.webtoon)) {
+                          _resolvedWidePages.clear();
+                          _splitSeams.clear();
+                          _splitQuarterTurns.clear();
+                        }
+                        _viewIndex = _viewOfPage(_page);
+                      });
+                      _observeCurrentCompletion();
+                      _recreatePageCtrl();
+                      _disposeDistantPhotoCtrls();
+                      if (_mode == ReadMode.webtoon) {
+                        if (oldMode != ReadMode.webtoon) {
+                          _webtoonPendingAttachPage = _page;
+                        }
+                        _ensureWebtoonWindow(_page);
+                      } else {
+                        _ensureVisiblePagedPages(_page);
+                      }
+                      _scheduleEndPrompt();
+                    },
+                  ),
+                  const SizedBox(height: 16),
+                  const Text('宽页处理'),
+                  const SizedBox(height: 6),
+                  SegmentedButton<WidePageMode>(
+                    segments: WidePageMode.values
+                        .map(
+                          (mode) => ButtonSegment(
+                            value: mode,
+                            label: Text(mode.label),
+                          ),
+                        )
+                        .toList(),
+                    selected: {_widePageMode},
+                    onSelectionChanged: (values) {
+                      ss(() {});
+                      _wideDisplayGeneration++;
+                      setState(() {
+                        _widePageMode = values.first;
+                        _resolvedWidePages.clear();
+                        _splitSeams.clear();
+                        _splitQuarterTurns.clear();
+                        _viewIndex = _viewOfPage(_page);
+                      });
+                      _observeCurrentCompletion();
+                      _recreatePageCtrl();
+                      if (_canResolveWidePages) _ensureVisiblePagedPages(_page);
+                      _scheduleEndPrompt();
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '适合手机竖屏单页阅读双页扫描图；智能模式只在检测到清晰中缝时拆分。使用拆页时，请将「双页拼接」设为「关」。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 16),
+                  const Text('双页拼接'),
+                  const SizedBox(height: 6),
+                  SegmentedButton<DualPageMode>(
+                    segments: DualPageMode.values
+                        .map(
+                          (d) => ButtonSegment(value: d, label: Text(d.label)),
+                        )
+                        .toList(),
+                    selected: {_dual},
+                    onSelectionChanged: (vs) {
+                      ss(() {});
+                      setState(() {
+                        _dual = vs.first;
+                        if (_dual == DualPageMode.off &&
+                            _mode != ReadMode.webtoon) {
+                          _wideDisplayGeneration++;
+                          _resolvedWidePages.clear();
+                          _splitSeams.clear();
+                          _splitQuarterTurns.clear();
+                        }
+                        _viewIndex = _viewOfPage(_page);
+                      });
+                      _observeCurrentCompletion();
+                      _recreatePageCtrl();
+                      _disposeDistantPhotoCtrls();
+                      if (_mode != ReadMode.webtoon) {
+                        _ensureVisiblePagedPages(_page);
+                      }
+                      _scheduleEndPrompt();
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '适合电脑或平板大屏，将相邻原始页并排显示。启用时请将「宽页处理」设为「保持整页」；不要同时使用拆页和拼接。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      const Text('拼接间隙:'),
+                      SizedBox(
+                        width: 120,
+                        child: Slider(
+                          value: _gap.toDouble(),
+                          min: 0,
+                          max: 20,
+                          divisions: 20,
+                          label: '${_gap}px',
+                          onChanged: (v) {
+                            ss(() {});
+                            setState(() {
+                              _gap = v.toInt();
+                            });
+                          },
+                        ),
+                      ),
+                      Text('${_gap}px'),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      const Text('首页单独显示(不参与拼接)'),
+                      const Spacer(),
+                      Switch(
+                        value: _skipCover,
+                        onChanged: (v) {
+                          ss(() {});
+                          setState(() {
+                            _skipCover = v;
+                          });
+                          _recreatePageCtrl();
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    '左右点击翻页已移除；点击阅读画面只显示或隐藏控制栏。翻页请使用滑动、箭头按钮或键盘。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  if (!isAndroidPlatform) ...[
+                    SizedBox(height: 16),
+                    Text(
+                      '🤖 AI 超分',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
+                    ),
+                    SizedBox(height: 6),
+                    SizedBox(
+                      width: double.infinity,
+                      child: Card(
+                        child: Padding(
+                          padding: EdgeInsets.all(12),
+                          child: Text(
+                            '右键当前页选择 \'AI 超分 (2x)\' 即可端侧推理放大图片，已启用。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -3278,6 +3851,8 @@ class _ReaderPageState extends State<ReaderPage> {
   @override
   Widget build(BuildContext context) {
     final b = _book;
+    final showChrome = _showReaderChrome;
+    final gestureEpoch = _readerGestureEpoch;
     final isManga = _mode == ReadMode.manga;
     final (leftPg, rightPg) = pairOf(_page);
     // 左键=后退(日漫为前进),右键=前进(日漫为后退);箭头一律指向目标方向。
@@ -3299,54 +3874,91 @@ class _ReaderPageState extends State<ReaderPage> {
     return PopScope(
       canPop: true,
       child: Scaffold(
-        appBar: AppBar(
-          title: GestureDetector(
-            onTap: _showJumpDialog,
-            child: Text(
-              b == null ? widget.title : '${b.title}  ($pageLabel)',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          actions: [
-            if (!isAndroidPlatform)
-              IconButton(
-                icon: Icon(
-                  _useAiVersion
-                      ? Icons.auto_fix_high
-                      : Icons.image_not_supported,
+        appBar: showChrome
+            ? AppBar(
+                title: GestureDetector(
+                  onTap: () => _runReaderChromeAction(_showJumpDialog),
+                  child: Text(
+                    b == null ? widget.title : '${b.title}  ($pageLabel)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
-                tooltip: _useAiVersion ? '当前为超分版本，点击切换原版' : '当前为原版，点击切换超分版本',
-                onPressed: _toggleAiVersion,
+                actions: [
+                  if (!isAndroidPlatform)
+                    IconButton(
+                      icon: Icon(
+                        _useAiVersion
+                            ? Icons.auto_fix_high
+                            : Icons.image_not_supported,
+                      ),
+                      tooltip: _useAiVersion
+                          ? '当前为超分版本，点击切换原版'
+                          : '当前为原版，点击切换超分版本',
+                      onPressed: () => _runReaderChromeAction(_toggleAiVersion),
+                    ),
+                  IconButton(
+                    icon: const Icon(Icons.casino_outlined),
+                    tooltip: '随机阅读一本',
+                    onPressed: _randomBookPicking
+                        ? null
+                        : () => _runReaderChromeAction(
+                            () => unawaited(_openRandomBook()),
+                          ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.tune),
+                    tooltip: '阅读设置',
+                    onPressed: () => _runReaderChromeAction(_showSettings),
+                  ),
+                ],
+              )
+            : null,
+        body: SafeArea(
+          top: !showChrome,
+          bottom: !showChrome,
+          // Full-bleed reading canvas: horizontal cutout insets are left to
+          // the chrome only (AppBar has its own SafeArea for the toolbar and
+          // the bottom bar is wrapped in SafeArea), matching mainstream manga
+          // readers where pages may extend into the cutout area. The canvas
+          // therefore keeps the legacy full-width body rectangle.
+          left: false,
+          right: false,
+          child: Focus(
+            focusNode: _focus,
+            autofocus: true,
+            onFocusChange: _onReaderFocusChanged,
+            onKeyEvent: _onKey,
+            child: KeyedSubtree(
+              key: ValueKey<int>(gestureEpoch),
+              child: Listener(
+                onPointerDown: (event) =>
+                    _onReaderPointerDown(event, gestureEpoch),
+                onPointerMove: (event) =>
+                    _onWebtoonPointerMove(event, gestureEpoch),
+                onPointerUp: (event) =>
+                    _onReaderPointerEnd(event.pointer, gestureEpoch),
+                onPointerCancel: (event) =>
+                    _onReaderPointerEnd(event.pointer, gestureEpoch),
+                child: GestureDetector(
+                  onTap: () => _toggleReaderChrome(gestureEpoch),
+                  // Keep a competing double-tap recognizer at this surface so
+                  // single-tap chrome toggles do not steal PhotoView zooms.
+                  onDoubleTap: _onReaderDoubleTap,
+                  onSecondaryTapUp: _onRightClick,
+                  onLongPressStart: (d) => _onRightClick(
+                    TapUpDetails(
+                      kind: PointerDeviceKind.touch,
+                      globalPosition: d.globalPosition,
+                    ),
+                  ),
+                  child: _buildBody(),
+                ),
               ),
-            IconButton(
-              icon: const Icon(Icons.casino_outlined),
-              tooltip: '随机阅读一本',
-              onPressed: _randomBookPicking ? null : _openRandomBook,
             ),
-            IconButton(
-              icon: const Icon(Icons.tune),
-              tooltip: '阅读设置',
-              onPressed: _showSettings,
-            ),
-          ],
-        ),
-        body: Focus(
-          focusNode: _focus,
-          autofocus: true,
-          onKeyEvent: _onKey,
-          child: GestureDetector(
-            onSecondaryTapUp: _onRightClick,
-            onLongPressStart: (d) => _onRightClick(
-              TapUpDetails(
-                kind: PointerDeviceKind.touch,
-                globalPosition: d.globalPosition,
-              ),
-            ),
-            child: _buildBody(),
           ),
         ),
-        bottomNavigationBar: b == null
+        bottomNavigationBar: b == null || !showChrome
             ? null
             : SafeArea(
                 child: Padding(
@@ -3354,9 +3966,12 @@ class _ReaderPageState extends State<ReaderPage> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      IconButton(icon: Icon(showL), onPressed: _back),
+                      IconButton(
+                        icon: Icon(showL),
+                        onPressed: () => _runReaderChromeAction(_back),
+                      ),
                       GestureDetector(
-                        onTap: _showJumpDialog,
+                        onTap: () => _runReaderChromeAction(_showJumpDialog),
                         child: Text(
                           pageLabel,
                           style: const TextStyle(
@@ -3365,7 +3980,10 @@ class _ReaderPageState extends State<ReaderPage> {
                           ),
                         ),
                       ),
-                      IconButton(icon: Icon(showR), onPressed: _forward),
+                      IconButton(
+                        icon: Icon(showR),
+                        onPressed: () => _runReaderChromeAction(_forward),
+                      ),
                     ],
                   ),
                 ),

@@ -39,6 +39,28 @@ void main() {
     mode: 'full',
   );
 
+  testWidgets('unconfirmed stopping states are not shown as completed', (
+    tester,
+  ) async {
+    for (final item in const [
+      ('pausing', '正在暂停，等待工作停止'),
+      ('cancelling', '正在取消，等待工作停止'),
+    ]) {
+      await tester.pumpWidget(
+        panel(
+          state: RemoteScanViewState(
+            sourceId: 'source-a',
+            status: item.$1,
+            mode: 'full',
+          ),
+        ),
+      );
+      expect(find.textContaining(item.$2), findsOneWidget);
+      expect(find.text('已暂停'), findsNothing);
+      expect(find.text('已取消'), findsNothing);
+    }
+  });
+
   testWidgets('运行中不再提供暂停/继续/增量重扫/全量重扫（2026-09-21 移除）', (tester) async {
     await tester.pumpWidget(panel(state: running, onRetry: () async {}));
     for (final label in ['暂停', '继续', '增量重新扫描', '全量重新扫描']) {

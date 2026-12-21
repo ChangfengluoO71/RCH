@@ -232,6 +232,9 @@ class RemoteScanCoordinator {
   late final StreamSubscription<RemoteSessionSuccess> _sessionSubscription;
   final Map<String, Future<RemoteScanStatus>> _inflight = {};
   final Map<String, String> _inflightModes = {};
+  final Map<String, String> _stopping = {};
+  final Set<String> _controlInFlight = {};
+  final Map<String, int> _controlEpoch = {};
   final Set<String> _observedSources = {};
   final Map<String, ValueNotifier<RemoteScanStatus?>> _statuses = {};
   final Map<String, ValueNotifier<RemoteScanViewState?>> _viewStates = {};
@@ -524,24 +527,75 @@ class RemoteScanCoordinator {
   }
 
   Future<void> pause(String sourceId) async {
-    await _pause(sourceId);
-    _setControlState(sourceId, 'paused');
-    _longTaskLeases[sourceId]?.update(phase: '已暂停');
-    _stopProgressMonitor(sourceId);
+    if (_stopping.containsKey(sourceId) || !_controlInFlight.add(sourceId)) {
+      throw StateError('scan stop is not confirmed');
+    }
+    _stopping[sourceId] = 'pause';
+    _controlEpoch[sourceId] = (_controlEpoch[sourceId] ?? 0) + 1;
+    _longTaskLeases[sourceId]?.update(phase: '正在暂停，等待扫描停止');
+    try {
+      await _pause(sourceId);
+      _setControlState(sourceId, 'paused');
+      _longTaskLeases[sourceId]?.update(phase: '已暂停');
+      _longTaskLeases[sourceId]?.setActive(false);
+      _stopping.remove(sourceId);
+      _stopProgressMonitor(sourceId);
+    } catch (_) {
+      _startProgressMonitor(sourceId);
+      rethrow;
+    } finally {
+      _controlInFlight.remove(sourceId);
+    }
   }
 
   Future<void> resume(String sourceId) async {
-    await _resume(sourceId);
-    _setControlState(sourceId, 'running');
-    _longTaskLeases[sourceId]?.update(phase: '继续目录扫描');
-    _startProgressMonitor(sourceId);
+    if (_taskRegistry.exitBarrierActive) {
+      throw StateError('app exit is pending; scan resume was not started');
+    }
+    if (_stopping.containsKey(sourceId) || !_controlInFlight.add(sourceId)) {
+      throw StateError('scan stop is not confirmed');
+    }
+    final lease = _longTaskLeases[sourceId];
+    if (lease != null && !lease.setActive(true)) {
+      _controlInFlight.remove(sourceId);
+      throw StateError('app exit is pending; scan resume was not started');
+    }
+    _controlEpoch[sourceId] = (_controlEpoch[sourceId] ?? 0) + 1;
+    _stopping[sourceId] = 'resume';
+    try {
+      await _resume(sourceId);
+      _stopping.remove(sourceId);
+      _setControlState(sourceId, 'running');
+      _longTaskLeases[sourceId]?.update(phase: '继续目录扫描');
+      _startProgressMonitor(sourceId);
+    } catch (_) {
+      _startProgressMonitor(sourceId);
+      rethrow;
+    } finally {
+      _controlInFlight.remove(sourceId);
+    }
   }
 
   Future<void> cancel(String sourceId) async {
-    await _cancel(sourceId);
-    _setControlState(sourceId, 'cancelled');
-    _stopProgressMonitor(sourceId);
-    _releaseLongTaskLease(sourceId);
+    if (!_controlInFlight.add(sourceId)) {
+      throw StateError('scan control is already in progress');
+    }
+    _stopping[sourceId] = 'cancel';
+    _controlEpoch[sourceId] = (_controlEpoch[sourceId] ?? 0) + 1;
+    _longTaskLeases[sourceId]?.setActive(true);
+    _longTaskLeases[sourceId]?.update(phase: '正在取消，等待扫描停止');
+    try {
+      await _cancel(sourceId);
+      _setControlState(sourceId, 'cancelled');
+      _stopping.remove(sourceId);
+      _stopProgressMonitor(sourceId);
+      _releaseLongTaskLease(sourceId);
+    } catch (_) {
+      _startProgressMonitor(sourceId);
+      rethrow;
+    } finally {
+      _controlInFlight.remove(sourceId);
+    }
   }
 
   Future<RemoteScanStatus> _startShared(
@@ -551,13 +605,27 @@ class RemoteScanCoordinator {
     String? initialListingJson,
     bool forceRecheck = false,
   }) {
-    final lease = _longTaskLeases[source.id] ??= _taskRegistry.register(
-      kind: 'remote_source_scan',
-      label: '${source.type} 书源扫描',
-      phase: '连接远程书源',
-      prepareForExit: () => cancel(source.id),
-    );
-    lease.update(phase: '启动目录扫描');
+    if (_stopping.containsKey(source.id) ||
+        _controlInFlight.contains(source.id)) {
+      return Future.error(StateError('scan stop is not confirmed'));
+    }
+    var lease = _longTaskLeases[source.id];
+    if (lease == null) {
+      lease = _taskRegistry.tryRegister(
+        kind: 'remote_source_scan',
+        label: '${source.type} 书源扫描',
+        phase: '连接远程书源',
+        prepareForExit: () => cancel(source.id),
+      );
+      if (lease == null) {
+        return Future.error(
+          StateError('app exit is pending; scan was not started'),
+        );
+      }
+      _longTaskLeases[source.id] = lease;
+    }
+    final taskLease = lease;
+    taskLease.update(phase: '启动目录扫描');
     // Native start returns a job handle while the status is polled. Publish a
     // state immediately so the status panel is useful during that interval.
     _setStatus(
@@ -617,11 +685,12 @@ class RemoteScanCoordinator {
               _completedAt[source.id] = _clock();
               _lastCompleted[source.id] = status;
             }
-            if (!_shouldMonitorProgress(status)) {
+            if (!_shouldMonitorProgress(status) &&
+                !_stopping.containsKey(source.id)) {
               _stopProgressMonitor(source.id);
               _releaseLongTaskLease(source.id);
             } else {
-              lease.update(phase: _scanExitPhase(status));
+              taskLease.update(phase: _scanExitPhase(status));
             }
             return status;
           },
@@ -651,8 +720,10 @@ class RemoteScanCoordinator {
             _observedSources.remove(source.id);
             _completedAt.remove(source.id);
             _lastCompleted.remove(source.id);
-            _stopProgressMonitor(source.id);
-            _releaseLongTaskLease(source.id);
+            if (!_stopping.containsKey(source.id)) {
+              _stopProgressMonitor(source.id);
+              _releaseLongTaskLease(source.id);
+            }
             return RemoteScanStatus(
               sourceId: source.id,
               status: 'failed',
@@ -676,8 +747,22 @@ class RemoteScanCoordinator {
 
   static bool _isActiveScanStatus(String status) {
     final normalized = status.trim().toLowerCase();
-    return normalized == 'queued' || normalized == 'running';
+    return normalized == 'queued' ||
+        normalized == 'running' ||
+        normalized == 'pausing' ||
+        normalized == 'cancelling';
   }
+
+  static bool _isConfirmedTerminalStatus(String status) => const {
+    'paused',
+    'cancelled',
+    'canceled',
+    'complete',
+    'completed',
+    'succeeded',
+    'failed',
+    'degraded',
+  }.contains(status.trim().toLowerCase());
 
   /// 目录发布和封面处理是两个独立阶段。目录进入终态后，只要还有
   /// 运行中、排队或待重试的封面任务，就继续使用当前来源唯一的轮询器，
@@ -690,6 +775,13 @@ class RemoteScanCoordinator {
   }
 
   bool _shouldMonitorProgress(RemoteScanStatus status) {
+    // Native exposes workerPanic as failed only after every tracked cover
+    // worker has exited. Persisted queue counters can outlive those workers;
+    // they must not keep an exit lease active indefinitely.
+    if (status.status.trim().toLowerCase() == 'failed' &&
+        status.errorCode == 'workerPanic') {
+      return false;
+    }
     // A disabled cover gate must stop polling a terminal generation whose
     // only remaining work is cover I/O. Listing discovery is independent and
     // remains observable while it is still queued/running.
@@ -725,14 +817,40 @@ class RemoteScanCoordinator {
         !_progressPollInFlight.add(sourceId)) {
       return;
     }
+    final epoch = _controlEpoch[sourceId] ?? 0;
     try {
       final status = await _status(sourceId);
       if (_disposed ||
           !_progressTimers.containsKey(sourceId) ||
+          epoch != (_controlEpoch[sourceId] ?? 0) ||
           status == null) {
         return;
       }
       _setStatus(sourceId, status);
+      if (_stopping[sourceId] == 'resume' &&
+          !_controlInFlight.contains(sourceId) &&
+          const {
+            'queued',
+            'running',
+          }.contains(status.status.trim().toLowerCase())) {
+        _stopping.remove(sourceId);
+        return;
+      }
+      if (_stopping.containsKey(sourceId) &&
+          !_controlInFlight.contains(sourceId) &&
+          _isConfirmedTerminalStatus(status.status)) {
+        final requested = _stopping.remove(sourceId);
+        _stopProgressMonitor(sourceId);
+        if ((requested == 'pause' || requested == 'resume') &&
+            status.status.trim().toLowerCase() == 'paused') {
+          _longTaskLeases[sourceId]?.update(phase: '已暂停');
+          _longTaskLeases[sourceId]?.setActive(false);
+        } else {
+          _releaseLongTaskLease(sourceId);
+        }
+        return;
+      }
+      if (_stopping.containsKey(sourceId)) return;
       if (!_shouldMonitorProgress(status)) {
         _stopProgressMonitor(sourceId);
         _releaseLongTaskLease(sourceId);
@@ -787,7 +905,9 @@ class RemoteScanCoordinator {
       if (status == null) continue;
       if (coverEnabled && _needsProgressMonitor(status)) {
         _startProgressMonitor(entry.key);
-      } else if (!coverEnabled && !_isActiveScanStatus(status.status)) {
+      } else if (!coverEnabled &&
+          !_isActiveScanStatus(status.status) &&
+          !_stopping.containsKey(entry.key)) {
         _stopProgressMonitor(entry.key);
         _releaseLongTaskLease(entry.key);
       }

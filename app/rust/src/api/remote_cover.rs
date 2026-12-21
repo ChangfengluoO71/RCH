@@ -807,9 +807,12 @@ mod reset_tests {
     /// 当前档的终态 failed 必须重新排队（attempt 归零），blocked/unsupported 不动。
     #[test]
     fn reset_purges_other_profiles_and_requeues_terminal_failures() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("reset");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
         // 注意：API 自己会锁 `db::get()`，所以播种必须在**作用域内**完成并释放锁，
         // 否则 std::sync::Mutex 不可重入 ⇒ 自死锁（第一版就是这样挂住的）。
-        let source = "reset-contract";
+        let source = format!("{ns}-contract");
         let current;
         let other;
         {
@@ -821,11 +824,11 @@ mod reset_tests {
                 "remote_cover_variant",
                 "remote_scan_epoch",
             ] {
-                conn.execute(&format!("DELETE FROM {table} WHERE source_id=?1"), [source])
+                conn.execute(&format!("DELETE FROM {table} WHERE source_id=?1"), [&source])
                     .unwrap();
             }
             let key = |profile: &str, asset: &str| CoverJobKey {
-                source_id: source.into(),
+                source_id: source.clone().into(),
                 asset_id: asset.into(),
                 content_revision: "c1".into(),
                 selection_revision: cover_store::DEFAULT_SELECTION_REVISION.into(),
@@ -865,7 +868,7 @@ mod reset_tests {
 
         let conn = db::get().lock().unwrap();
         let key = |profile: &str, asset: &str| CoverJobKey {
-            source_id: source.into(),
+            source_id: source.clone().into(),
             asset_id: asset.into(),
             content_revision: "c1".into(),
             selection_revision: cover_store::DEFAULT_SELECTION_REVISION.into(),

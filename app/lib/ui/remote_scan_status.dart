@@ -206,6 +206,8 @@ class RemoteScanStatusPanel extends StatelessWidget {
     return const {
           'queued': '排队中',
           'running': '扫描中',
+          'pausing': '正在暂停，等待工作停止',
+          'cancelling': '正在取消，等待工作停止',
           'complete': '已完成',
           'completed': '已完成',
           'succeeded': '已完成',

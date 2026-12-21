@@ -275,7 +275,8 @@ class AiUpscaleManager extends ChangeNotifier {
         final task = _nextQueued();
         if (task == null) break;
         try {
-          await _runTask(task);
+          final started = await _runTask(task);
+          if (!started) continue;
         } catch (e) {
           debugPrint('[AiUpscale] 任务异常: $e');
           await _finishFailed(task, '$e');
@@ -286,25 +287,37 @@ class AiUpscaleManager extends ChangeNotifier {
     }
   }
 
-  Future<void> _runTask(AiTask task) async {
-    task.status = AiTaskStatus.running;
-    task.updatedAt = DateTime.now().millisecondsSinceEpoch;
-    await _persist(task);
-    notifyListeners();
+  Future<bool> _runTask(AiTask task) async {
+    final registry = LongTaskRegistry.instance;
+    LongTaskLease? lease;
+    while (_tasks.contains(task) && task.status == AiTaskStatus.queued) {
+      lease = registry.tryRegister(
+        kind: 'ai_upscale',
+        label: 'AI 超分队列',
+        phase: '恢复任务检查点',
+        resumable: true,
+        prepareForExit: () async {
+          // AI progress and the running marker are already persisted. Startup
+          // converts a stale running row back to queued, so this flush gives the
+          // next process the latest completed-page count without canceling work.
+          await dbUpsertAiTask(task: task.toDto());
+        },
+      );
+      if (lease != null) break;
+      await registry.waitForAdmission();
+    }
+    if (lease == null) return false;
 
-    await LongTaskRegistry.instance.run<void>(
-      kind: 'ai_upscale',
-      label: 'AI 超分队列',
-      phase: '恢复任务检查点',
-      resumable: true,
-      prepareForExit: () async {
-        // AI progress and the running marker are already persisted. Startup
-        // converts a stale running row back to queued, so this flush gives the
-        // next process the latest completed-page count without canceling work.
-        await dbUpsertAiTask(task: task.toDto());
-      },
-      action: (lease) => _continueRunTask(task, lease),
-    );
+    try {
+      task.status = AiTaskStatus.running;
+      task.updatedAt = DateTime.now().millisecondsSinceEpoch;
+      await _persist(task);
+      notifyListeners();
+      await _continueRunTask(task, lease);
+      return true;
+    } finally {
+      lease.dispose();
+    }
   }
 
   Future<void> _continueRunTask(AiTask task, LongTaskLease lease) async {
@@ -370,7 +383,7 @@ class AiUpscaleManager extends ChangeNotifier {
       task.total = bk.pageCount;
       task.updatedAt = DateTime.now().millisecondsSinceEpoch;
       await _persist(task);
-      lease.update(phase: '处理页面 0/${task.total}');
+      lease.update(phase: '处理页面 0/${task.total}', progress: 0);
       notifyListeners();
 
       // 逐页处理：每页完成立即更新进度。
@@ -393,7 +406,10 @@ class AiUpscaleManager extends ChangeNotifier {
         }
         task.updatedAt = DateTime.now().millisecondsSinceEpoch;
         await _persist(task);
-        lease.update(phase: '处理页面 ${task.done}/${task.total}');
+        lease.update(
+          phase: '处理页面 ${task.done}/${task.total}',
+          progress: task.total > 0 ? task.done / task.total : null,
+        );
         notifyListeners();
         await _logProgress(
           '进度 ${task.status.name} ${task.done}/${task.total} ${task.title}',

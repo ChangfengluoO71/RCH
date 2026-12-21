@@ -1225,8 +1225,21 @@ class ComicCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final compact = isCompact(context);
+    final profile = resolveLayoutProfile(context);
+    final compact = profile.compact;
+    // Width alone cannot distinguish a landscape phone from a wide tablet.
+    final supportsAlignedCaption =
+        !kIsWeb &&
+        ((defaultTargetPlatform == TargetPlatform.windows && !profile.tablet) ||
+            (isAndroidPlatform && profile.tablet));
+    final alignedCaption = supportsAlignedCaption && !compact;
+    final cover = ComicCover(
+      source: source,
+      path: path,
+      remoteAssetId: remoteAssetId,
+      remoteSession: remoteSession,
+      preferUnifiedRemote: preferUnifiedRemote,
+    );
     return Card(
       clipBehavior: Clip.antiAlias,
       elevation: 3,
@@ -1235,57 +1248,169 @@ class ComicCard extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         onLongPress: onLongPress,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(
-              child: ComicCover(
-                source: source,
-                path: path,
-                remoteAssetId: remoteAssetId,
-                remoteSession: remoteSession,
-                preferUnifiedRemote: preferUnifiedRemote,
-              ),
-            ),
-            Container(
-              color: compact
-                  ? colorScheme.surfaceContainerHighest
-                  : Colors.black.withValues(alpha: 0.72),
-              padding: const EdgeInsets.fromLTRB(6, 5, 6, 6),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      height: 1.2,
-                      color: compact ? colorScheme.onSurface : Colors.white,
-                    ),
-                  ),
-                  if (subtitle != null) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle!,
-                      maxLines: compact ? 1 : null,
-                      overflow: compact ? TextOverflow.ellipsis : null,
-                      style: TextStyle(
-                        fontSize: 10,
-                        height: compact ? 1.2 : null,
-                        color: compact
-                            ? colorScheme.onSurfaceVariant
-                            : Colors.white70,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final caption = alignedCaption
+                ? _AlignedComicCaption(
+                    title: title,
+                    subtitle: subtitle,
+                    cardHeight: constraints.maxHeight,
+                  )
+                : _legacyCaption(context, compact: compact);
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Keep this slot stable when the viewport switches presentation.
+                Expanded(child: cover),
+                if (supportsAlignedCaption)
+                  // Paint below InkWell's feedback, with a stable draw order
+                  // even when a focused card crosses the width breakpoint.
+                  Ink(
+                    color: alignedCaption
+                        ? Theme.of(context).colorScheme.surfaceContainerHigh
+                        : null,
+                    child: caption,
+                  )
+                else
+                  caption,
+              ],
+            );
+          },
         ),
       ),
     );
   }
+
+  Widget _legacyCaption(BuildContext context, {required bool compact}) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Container(
+      color: compact
+          ? colorScheme.surfaceContainerHighest
+          : Colors.black.withValues(alpha: 0.72),
+      padding: const EdgeInsets.fromLTRB(6, 5, 6, 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.2,
+              color: compact ? colorScheme.onSurface : Colors.white,
+            ),
+          ),
+          if (subtitle != null) ...[
+            const SizedBox(height: 2),
+            Text(
+              subtitle!,
+              maxLines: compact ? 1 : null,
+              overflow: compact ? TextOverflow.ellipsis : null,
+              style: TextStyle(
+                fontSize: 10,
+                height: compact ? 1.2 : null,
+                color: compact ? colorScheme.onSurfaceVariant : Colors.white70,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// A theme-driven caption with the same footprint for every poster in a row.
+class _AlignedComicCaption extends StatelessWidget {
+  const _AlignedComicCaption({
+    required this.title,
+    required this.subtitle,
+    required this.cardHeight,
+  });
+
+  final String title;
+  final String? subtitle;
+  final double cardHeight;
+
+  static const _padding = EdgeInsetsDirectional.fromSTEB(6, 5, 6, 6);
+  static const _gap = 2.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final scaler = MediaQuery.textScalerOf(context);
+    final inherited = DefaultTextStyle.of(context).style;
+    final titleStyle = inherited.copyWith(
+      fontSize: 12,
+      height: 1.2,
+      color: colors.onSurface,
+    );
+    final subtitleStyle = inherited.copyWith(
+      fontSize: 10,
+      height: 1.2,
+      color: colors.onSurfaceVariant,
+    );
+
+    // Reserve line boxes, not the measured title's height. The extra logical
+    // pixel covers rounding of the font's ascent/descent at fractional DPI.
+    double lineExtent(TextStyle style) =>
+        (scaler.scale(style.fontSize!) * style.height!).ceilToDouble() + 1;
+
+    final titleLine = lineExtent(titleStyle);
+    final subtitleLine = lineExtent(subtitleStyle);
+    // Very short cards or extreme accessibility scaling should leave some
+    // cover visible. Every same-sized tile makes the same downgrade.
+    final budget = (cardHeight - 32 - _padding.vertical)
+        .clamp(0.0, double.infinity)
+        .toDouble();
+    if (budget < titleLine && cardHeight < _padding.vertical + titleLine) {
+      return Semantics(label: _description(), child: const SizedBox.shrink());
+    }
+    final titleLines = budget >= 2 * titleLine ? 2 : 1;
+    final hasSubtitleSlot =
+        budget >= titleLines * titleLine + _gap + subtitleLine;
+
+    return Padding(
+      padding: _padding,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            height: titleLines * titleLine,
+            child: Text(
+              title,
+              semanticsLabel: hasSubtitleSlot ? null : _description(),
+              maxLines: titleLines,
+              overflow: TextOverflow.ellipsis,
+              strutStyle: StrutStyle.fromTextStyle(
+                titleStyle,
+                forceStrutHeight: true,
+              ),
+              style: titleStyle,
+            ),
+          ),
+          if (hasSubtitleSlot) ...[
+            const SizedBox(height: _gap),
+            SizedBox(
+              height: subtitleLine,
+              child: subtitle == null
+                  ? null
+                  : Text(
+                      subtitle!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      strutStyle: StrutStyle.fromTextStyle(
+                        subtitleStyle,
+                        forceStrutHeight: true,
+                      ),
+                      style: subtitleStyle,
+                    ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  String _description() => subtitle == null ? title : '$title\n$subtitle';
 }

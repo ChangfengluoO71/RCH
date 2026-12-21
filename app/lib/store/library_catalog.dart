@@ -21,9 +21,12 @@ class LibraryCatalogStore extends ChangeNotifier {
 
   List<frb.SourceTreeNodeDto> devices = [];
   bool loaded = false;
+  Object? loadError;
 
   /// 加载设备 → 书源树（本机逻辑书源在前，远端按设备分组）。
   Future<void> loadTree() async {
+    loadError = null;
+    notifyListeners();
     try {
       devices = await frb.dbSourceTree();
       loaded = true;
@@ -33,6 +36,7 @@ class LibraryCatalogStore extends ChangeNotifier {
       }
       devices = [];
       loaded = false;
+      loadError = error;
     }
     notifyListeners();
   }

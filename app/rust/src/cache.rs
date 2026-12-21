@@ -35,7 +35,31 @@ pub fn cache_root() -> PathBuf {
         static TEST_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         TEST_ROOT
             .get_or_init(|| {
-                let dir = std::env::temp_dir().join(format!("RCH-test-{}", std::process::id()));
+                // 目录名必须包含**随机后缀**（不能只有 PID）。
+                //
+                // 为什么：PID 会被复用。旧名 `RCH-test-<pid>` 在复用时
+                // `create_dir_all` 对已存在目录不报错 ⇒ 会打开上一次运行遗留的库
+                // ⇒ 旧残留直接混进本次测试的基线，之后所有判据都失真（F13）。
+                //
+                // 形态：`RCH-test-<pid>-<nanos>-<seq>`
+                //   · 保留 `RCH-test-` 前缀 —— `test_globals::assert_test_cache_root` 靠它识别测试根
+                //   · nanos + 进程内自增序号 ⇒ 同一进程多次启动也不撞
+                //
+                // 已知代价（T7）：每次运行都会在 <TEMP> 留下一个新目录、不会自动回收。
+                // 空库只有几十 KB，累积很慢；清理用 run-tests-isolated.ps1（成功即删本次目录）
+                // 或手工 `Remove-Item $env:TEMP\RCH-test-* -Recurse`（不自动执行）。
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "RCH-test-{}-{:x}-{}",
+                    std::process::id(),
+                    nanos,
+                    seq
+                ));
                 let _ = std::fs::create_dir_all(&dir);
                 dir
             })

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:app/src/rust/source/cloud115/offline.dart' as cloud115;
 import 'package:app/store/cloud115_bt_batch.dart';
+import 'package:app/store/cloud115_bt_pending_delete.dart';
 import 'package:app/store/cloud115_bt_monitor.dart';
 import 'package:app/store/cloud115_session.dart';
 import 'package:app/store/eh_daily_coordinator.dart';
@@ -28,6 +29,7 @@ class Cloud115BtDailyWorkflow {
     bool Function(BookSource source)? cookieSessionIsCached,
     this.restoreCookieSession,
     this.batchRunner,
+    this.pendingDelete = const Cloud115BtPendingDelete(),
   }) : _sources = sources ?? (() => LibraryStore.instance.sources),
        _cookieSessionIsCached =
            cookieSessionIsCached ?? hasCachedCloud115CookieSession;
@@ -41,6 +43,9 @@ class Cloud115BtDailyWorkflow {
   /// foreground path retains its existing explicit-session behavior.
   final Future<void> Function(BookSource source)? restoreCookieSession;
   final Cloud115BtDailyBatchRunner? batchRunner;
+
+  /// 待删除目录：每天只在每日流程跑完之后清一次。
+  final Cloud115BtPendingDelete pendingDelete;
 
   Future<EhDailyCloudStageResult> run({
     required List<EhCheckedManifestEntry> entries,
@@ -119,7 +124,20 @@ class Cloud115BtDailyWorkflow {
         await Cloud115BtMonitor.instance.reconcileFromLedger();
         await Cloud115BtMonitor.instance.pollDueOnce();
       }
-      return summarizeBatchReport(report, entries.length);
+      // 每天清一次待删除目录。删除只发生在这一步，不发生在
+      // 逐个判断的那条路径上 —— 那一侧只负责"搬到待删除"。
+      final summary = summarizeBatchReport(report, entries.length);
+      final purge = await pendingDelete.purge(outputDir);
+      if (purge.failed > 0) {
+        return EhDailyCloudStageResult(
+          status: summary.status,
+          total: summary.total,
+          message:
+              '${summary.message}'
+              '（另有 ${purge.failed} 个待删除文件未能清除）',
+        );
+      }
+      return summary;
     } catch (error) {
       return EhDailyCloudStageResult(
         status: EhDailyCloudStageStatus.failed,

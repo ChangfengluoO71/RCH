@@ -8,6 +8,323 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'exit barrier prevents resuming an existing paused scan lease',
+    () async {
+      final registry = LongTaskRegistry();
+      var nativeResumeCalls = 0;
+      final coordinator = RemoteScanCoordinator(
+        taskRegistry: registry,
+        progressPollInterval: const Duration(days: 1),
+        start:
+            ({
+              required source,
+              required session,
+              required rootPath,
+              required mode,
+            }) async => RemoteScanStatus(
+              sourceId: source.id,
+              status: 'running',
+              mode: mode,
+              generation: 1,
+            ),
+        pauseCall: (_) async {},
+        resumeCall: (_) async {
+          nativeResumeCalls++;
+        },
+        statusCall: (_) async => const RemoteScanStatus(
+          sourceId: 'paused-resume-barrier',
+          status: 'running',
+          mode: 'full',
+          generation: 1,
+        ),
+      );
+      final source = BookSource(
+        id: 'paused-resume-barrier',
+        type: 'sftp',
+        name: 'scan',
+        path: '/',
+      );
+
+      await coordinator.rescanFull(source, BigInt.one);
+      await coordinator.pause(source.id);
+      expect(registry.activeSnapshot(), isEmpty);
+
+      final exitBarrier = registry.beginExitBarrier();
+      try {
+        await expectLater(
+          coordinator.resume(source.id),
+          throwsA(isA<StateError>()),
+        );
+        expect(nativeResumeCalls, 0);
+        expect(registry.activeSnapshot(), isEmpty);
+      } finally {
+        exitBarrier.release();
+      }
+
+      await coordinator.resume(source.id);
+      expect(nativeResumeCalls, 1);
+      expect(registry.activeSnapshot(), hasLength(1));
+      await coordinator.dispose();
+    },
+  );
+
+  test(
+    'panicked scan releases exit lease once native confirms no live workers',
+    () async {
+      final registry = LongTaskRegistry();
+      final observed = Completer<void>();
+      final coordinator = RemoteScanCoordinator(
+        taskRegistry: registry,
+        coverFetchEnabled: () => true,
+        progressPollInterval: const Duration(milliseconds: 5),
+        start:
+            ({
+              required source,
+              required session,
+              required rootPath,
+              required mode,
+            }) async => RemoteScanStatus(
+              sourceId: source.id,
+              status: 'running',
+              mode: mode,
+              generation: 1,
+            ),
+        statusCall: (_) async {
+          if (!observed.isCompleted) observed.complete();
+          return const RemoteScanStatus(
+            sourceId: 'panic-lease',
+            status: 'failed',
+            mode: 'full',
+            generation: 1,
+            errorCode: 'workerPanic',
+            activeBooks: 1,
+            pendingBooks: 2,
+            retryBooks: 1,
+          );
+        },
+      );
+      final source = BookSource(
+        id: 'panic-lease',
+        type: 'sftp',
+        name: 'scan',
+        path: '/',
+      );
+      await coordinator.rescanFull(source, BigInt.one);
+      await observed.future.timeout(const Duration(seconds: 2));
+      for (var i = 0; i < 100 && registry.activeSnapshot().isNotEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(registry.activeSnapshot(), isEmpty);
+      await coordinator.dispose();
+    },
+  );
+  test('failed resume cannot treat a transitional stop as resumed', () async {
+    final registry = LongTaskRegistry();
+    final observed = Completer<void>();
+    final coordinator = RemoteScanCoordinator(
+      taskRegistry: registry,
+      progressPollInterval: const Duration(milliseconds: 5),
+      start:
+          ({
+            required source,
+            required session,
+            required rootPath,
+            required mode,
+          }) async => RemoteScanStatus(
+            sourceId: source.id,
+            status: 'running',
+            mode: mode,
+            generation: 1,
+          ),
+      pauseCall: (_) async {},
+      resumeCall: (_) async => throw StateError('resume failed'),
+      statusCall: (_) async {
+        if (!observed.isCompleted) observed.complete();
+        return const RemoteScanStatus(
+          sourceId: 'resume-transition',
+          status: 'pausing',
+          mode: 'full',
+          generation: 1,
+        );
+      },
+    );
+    final source = BookSource(
+      id: 'resume-transition',
+      type: 'sftp',
+      name: 'scan',
+      path: '/',
+    );
+    await coordinator.rescanFull(source, BigInt.one);
+    await coordinator.pause(source.id);
+    await expectLater(coordinator.resume(source.id), throwsStateError);
+    await observed.future.timeout(const Duration(seconds: 2));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(registry.activeSnapshot(), hasLength(1));
+    await expectLater(
+      coordinator.rescanFull(source, BigInt.one),
+      throwsStateError,
+    );
+    await coordinator.dispose();
+  });
+  test(
+    'stale pre-request status cannot acknowledge a timed-out pause',
+    () async {
+      final registry = LongTaskRegistry();
+      final first = Completer<RemoteScanStatus?>();
+      final second = Completer<RemoteScanStatus?>();
+      final firstStarted = Completer<void>();
+      final secondStarted = Completer<void>();
+      var calls = 0;
+      final coordinator = RemoteScanCoordinator(
+        taskRegistry: registry,
+        progressPollInterval: const Duration(milliseconds: 5),
+        start:
+            ({
+              required source,
+              required session,
+              required rootPath,
+              required mode,
+            }) async => RemoteScanStatus(
+              sourceId: source.id,
+              status: 'running',
+              mode: mode,
+              generation: 1,
+            ),
+        statusCall: (_) {
+          calls++;
+          if (calls == 1) {
+            firstStarted.complete();
+            return first.future;
+          }
+          if (!secondStarted.isCompleted) secondStarted.complete();
+          return second.future;
+        },
+        pauseCall: (_) async => throw TimeoutException('unconfirmed'),
+        resumeCall: (_) async {},
+      );
+      final source = BookSource(
+        id: 'stale-stop',
+        type: 'sftp',
+        name: 'scan',
+        path: '/',
+      );
+      await coordinator.rescanFull(source, BigInt.one);
+      await firstStarted.future.timeout(const Duration(seconds: 2));
+      await expectLater(
+        coordinator.pause(source.id),
+        throwsA(isA<TimeoutException>()),
+      );
+      first.complete(
+        const RemoteScanStatus(
+          sourceId: 'stale-stop',
+          status: 'paused',
+          mode: 'full',
+          generation: 1,
+        ),
+      );
+      await secondStarted.future.timeout(const Duration(seconds: 2));
+      expect(registry.activeSnapshot(), hasLength(1));
+      await expectLater(coordinator.resume(source.id), throwsStateError);
+      second.complete(
+        const RemoteScanStatus(
+          sourceId: 'stale-stop',
+          status: 'paused',
+          mode: 'full',
+          generation: 1,
+        ),
+      );
+      for (var i = 0; i < 100 && registry.activeSnapshot().isNotEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(registry.activeSnapshot(), isEmpty);
+      await coordinator.dispose();
+    },
+  );
+  test(
+    'pause and cancel keep the lease active until native confirms stop',
+    () async {
+      final registry = LongTaskRegistry();
+      final pauseDone = Completer<void>();
+      final cancelDone = Completer<void>();
+      final coordinator = RemoteScanCoordinator(
+        taskRegistry: registry,
+        progressPollInterval: Duration.zero,
+        start:
+            ({
+              required source,
+              required session,
+              required rootPath,
+              required mode,
+            }) async => RemoteScanStatus(
+              sourceId: source.id,
+              status: 'running',
+              mode: mode,
+              generation: 1,
+            ),
+        pauseCall: (_) => pauseDone.future,
+        resumeCall: (_) async {},
+        cancelCall: (_) => cancelDone.future,
+      );
+      final source = BookSource(
+        id: 'stop-ack',
+        type: 'sftp',
+        name: 'scan',
+        path: '/',
+      );
+      await coordinator.rescanFull(source, BigInt.one);
+      final pausing = coordinator.pause(source.id);
+      expect(registry.activeSnapshot(), hasLength(1));
+      await expectLater(coordinator.resume(source.id), throwsStateError);
+      await expectLater(coordinator.cancel(source.id), throwsStateError);
+      pauseDone.complete();
+      await pausing;
+      expect(registry.activeSnapshot(), isEmpty);
+      await coordinator.resume(source.id);
+      final cancelling = coordinator.cancel(source.id);
+      expect(registry.activeSnapshot(), hasLength(1));
+      cancelDone.complete();
+      await cancelling;
+      expect(registry.activeSnapshot(), isEmpty);
+      await coordinator.dispose();
+    },
+  );
+
+  test('failed stop keeps active lease and rejects unsafe resume', () async {
+    final registry = LongTaskRegistry();
+    final coordinator = RemoteScanCoordinator(
+      taskRegistry: registry,
+      progressPollInterval: Duration.zero,
+      start:
+          ({
+            required source,
+            required session,
+            required rootPath,
+            required mode,
+          }) async => RemoteScanStatus(
+            sourceId: source.id,
+            status: 'running',
+            mode: mode,
+            generation: 1,
+          ),
+      pauseCall: (_) async => throw TimeoutException('unconfirmed'),
+      resumeCall: (_) async {},
+    );
+    final source = BookSource(
+      id: 'stop-timeout',
+      type: 'sftp',
+      name: 'scan',
+      path: '/',
+    );
+    await coordinator.rescanFull(source, BigInt.one);
+    await expectLater(
+      coordinator.pause(source.id),
+      throwsA(isA<TimeoutException>()),
+    );
+    expect(registry.activeSnapshot(), hasLength(1));
+    await expectLater(coordinator.resume(source.id), throwsStateError);
+    await coordinator.dispose();
+  });
+  test(
     'session success events are delivered after the current call stack',
     () async {
       final hub = RemoteSessionSuccessHub();

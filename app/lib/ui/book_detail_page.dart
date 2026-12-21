@@ -20,6 +20,7 @@ import 'package:app/store/models.dart';
 import 'package:app/ui/common.dart';
 import 'package:app/ui/comic_cover.dart';
 import 'package:app/ui/cover_editor_page.dart';
+import 'package:app/ui/eh_import_button.dart';
 import 'package:app/ui/opener.dart';
 import 'dart:convert';
 
@@ -417,13 +418,10 @@ class _BookDetailPageState extends State<BookDetailPage> {
     );
   }
 
-  Future<void> _ehImportPreview() async {
+  Future<void> _ehImportPreview(EhImportStageReporter report) async {
     final store = EhSubscriptionStore.instance;
+    report('读取刮削结果…');
     if (!store.rulesLoaded) await store.init();
-    if (!store.hasOutDir) {
-      _ehSnack('请先在「设置 → EH 订阅（可选插件）」里选择保存目录并运行一次扫描');
-      return;
-    }
     final localTags = TagRepository.instance.tagsForBook(_meta.key).toList();
     final snapshot = <String, dynamic>{
       'author': _meta.author,
@@ -442,6 +440,9 @@ class _BookDetailPageState extends State<BookDetailPage> {
     Map<String, dynamic>? plan;
     // 先走**实时搜索**（候选为全站，不受 manifest 只含订阅命中项的限制）
     try {
+      // 这一趟是整条链路里最慢的（联网搜索 + 匹配一次往返），
+      // 所以无条件显示，不等防抖窗口。
+      report('正在搜索 E 站…', alwaysShow: true);
       plan = await store.planImportLive(
         workTitle: identity.title,
         creators: identity.creators,
@@ -453,14 +454,22 @@ class _BookDetailPageState extends State<BookDetailPage> {
             : _metaSequenceNumber,
       );
     } catch (e) {
-      // 离线/失败时回退到落盘 manifest（可复现但覆盖窄）
+      // 实时搜索不依赖 EH 订阅的 Torrent 保存目录。只有用户确实配置了
+      // 本地清单目录时，才回退到落盘 manifest（可复现但覆盖较窄）。
+      if (!store.hasOutDir) {
+        _ehSnack('联网搜索失败，且未配置 EH 种子保存目录，无法回退本地清单：$e', error: true);
+        return;
+      }
+      report('联网失败，回退本地清单…', alwaysShow: true);
       try {
         plan = await store.planImport(
           workTitle: identity.title,
           creators: identity.creators,
           snapshot: snapshotWithIdentity,
         );
-        _ehSnack('实时搜索不可用，已回退到本地 manifest（覆盖较窄）');
+        // 说清是**网络**不可用，而不是含糊的"实时搜索不可用"：
+        // 后者会让人以为是站点的搜索坏了，去改规则。
+        _ehSnack('联网搜索失败（可能无网络），已回退到本地 manifest（覆盖较窄）');
       } catch (e2) {
         _ehSnack('规划失败：$e / $e2', error: true);
         return;
@@ -468,7 +477,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
     }
     if (!mounted) return;
     if (plan == null) {
-      _ehSnack('无法规划：请检查「设置 → EH 订阅」中的保存目录');
+      _ehSnack('无法生成导入预览：请检查 E 站搜索结果或本地清单状态', error: true);
       return;
     }
     await _showImportPlanDialog(plan, identity: identity);
@@ -1052,11 +1061,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                 ),
                 const Spacer(),
-                TextButton.icon(
-                  onPressed: _ehImportPreview,
-                  icon: const Icon(Icons.cloud_download_outlined, size: 18),
-                  label: const Text('从 E 站导入'),
-                ),
+                EhImportButton(runner: _ehImportPreview),
               ],
             ),
             const SizedBox(height: 4),

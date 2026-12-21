@@ -6,11 +6,11 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `consume_staged_covers`, `cover_budget_key`, `cover_cache_paths`, `cover_error_worth_escalating`, `cover_fetch_enabled_from_conn`, `cover_image_dimensions`, `cover_job_failure_decision`, `cover_job_failure_state`, `cover_open_reason`, `cover_page_scan_limit`, `cover_quality_profile_on`, `cover_read_windows`, `cover_reason`, `cover_route_for_job`, `cover_source_fingerprint`, `cover_source_info`, `cover_top_band_crop`, `cover_workers`, `current_cover_fetch_enabled`, `decode_cover_bounded`, `decode_first_usable_page`, `durable_cover_progress_on`, `effective_scan_mode`, `error_code`, `fetch_cover_by_windows`, `fetch_cover_from_document`, `fetch_remote_cover_image_with_dimensions`, `initial_scan_path`, `is_deliberate_whole_file`, `job_dto`, `jobs`, `long_retry_is_retryable`, `new`, `next_job_id`, `parse_bool_setting`, `parse_cover_profile`, `parse_cover_selection`, `parse_initial_listing`, `persist_config_status`, `persist_terminal`, `provider_failure_code`, `refresh_cover_progress`, `refresh_status_counts`, `run_remote_cover_worker`, `safe_http_class`, `safe_malformed_code`, `span`, `start_job`, `start_lock`, `storage_failed`, `wake_cover_worker_for_source`, `wake_cover_worker`, `wake_remote_cover_worker`, `with_budget`, `write_remote_cover_cache`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `AdapterByteSource`, `CoverConsumeResult`, `CoverFailureDecision`, `CoverFetchTrace`, `CoverSourceInfo`, `InitialListingEntry`, `ScanJob`, `SqliteScanSink`, `StartConfig`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `admit_wake`, `begin_exit_barrier`, `consume_staged_covers`, `cover_budget_key`, `cover_cache_paths`, `cover_error_worth_escalating`, `cover_fetch_enabled_from_conn`, `cover_image_dimensions`, `cover_job_failure_decision`, `cover_job_failure_state`, `cover_open_reason`, `cover_page_scan_limit`, `cover_quality_profile_on`, `cover_read_windows`, `cover_reason`, `cover_route_for_job`, `cover_source_fingerprint`, `cover_source_info`, `cover_top_band_crop`, `cover_worker_set_is_active`, `cover_workers_changed`, `cover_workers`, `current_cover_fetch_enabled`, `decode_cover_bounded`, `decode_first_usable_page`, `durable_cover_progress_on`, `effective_scan_mode`, `end_exit_barrier`, `error_code`, `existing_worker_blocks_start`, `fetch_cover_by_windows`, `fetch_cover_from_document`, `fetch_remote_cover_image_with_dimensions`, `initial_scan_path`, `is_deliberate_whole_file`, `job_dto`, `jobs`, `long_retry_is_retryable`, `new`, `next_job_id`, `parse_bool_setting`, `parse_cover_profile`, `parse_cover_selection`, `parse_initial_listing`, `persist_config_status`, `persist_terminal`, `provider_failure_code`, `refresh_cover_progress`, `refresh_status_counts`, `remove_cover_worker`, `run_remote_cover_worker`, `safe_http_class`, `safe_malformed_code`, `set_cover_worker_active`, `source_has_cover_worker`, `span`, `start_job`, `start_lock`, `storage_failed`, `visible_scan_status`, `wait_for_cover_workers`, `wait_for_provider_budget_decision`, `wait_for_source_workers`, `wait`, `wake_cover_worker_for_source`, `wake_cover_worker`, `wake_remote_cover_worker`, `with_budget`, `write_remote_cover_cache`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `AdapterByteSource`, `CoverConsumeResult`, `CoverFailureDecision`, `CoverFetchTrace`, `CoverSourceInfo`, `CoverWorkerGuard`, `CoverWorkerState`, `InitialListingEntry`, `ScanCompletionGuard`, `ScanCompletion`, `ScanJob`, `SqliteScanSink`, `StartConfig`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `drop`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `enqueue_cover`, `has_unknown_sizes`, `len`, `previous_fingerprint`, `read_at`, `should_recheck_directory`, `spill_directory`, `stage_directory`, `take_spilled_directory`
-// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`, `default`
 
 /// **source-session lifecycle 事实通知**（P1-C）。
 ///
@@ -78,6 +78,25 @@ Future<RemoteScanJobDto> remoteScanStartManual({
 /// **运行期不要调用**（会把正在进行的扫描误标为中断）。
 Future<int> remoteScanRecoverInterruptedAll() =>
     RustLib.instance.api.crateApiRemoteScanRemoteScanRecoverInterruptedAll();
+
+/// Whether any native remote-cover queue worker is currently executing.
+/// Persisted pending/retry rows are deliberately not treated as active work.
+Future<bool> remoteCoverWorkersActive() =>
+    RustLib.instance.api.crateApiRemoteScanRemoteCoverWorkersActive();
+
+/// Atomically prevent new cover work from being admitted and report whether a
+/// worker already owns active work. Wake requests received under the barrier
+/// remain deferred until the caller releases it after canceling exit.
+Future<bool> remoteCoverWorkersBeginExitBarrier({required BigInt requestId}) =>
+    RustLib.instance.api.crateApiRemoteScanRemoteCoverWorkersBeginExitBarrier(
+      requestId: requestId,
+    );
+
+/// Release the exit barrier and replay any durable worker wake requests.
+Future<void> remoteCoverWorkersEndExitBarrier({required BigInt requestId}) =>
+    RustLib.instance.api.crateApiRemoteScanRemoteCoverWorkersEndExitBarrier(
+      requestId: requestId,
+    );
 
 Future<RemoteScanStatusDto?> remoteScanStatus({required String sourceId}) =>
     RustLib.instance.api.crateApiRemoteScanRemoteScanStatus(sourceId: sourceId);

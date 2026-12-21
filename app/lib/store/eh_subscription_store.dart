@@ -5,11 +5,21 @@ import 'dart:math';
 import 'package:app/store/eh_daily_coordinator.dart';
 import 'package:app/src/rust/api/eh_subscription.dart' as eh_api;
 import 'package:app/store/long_task_registry.dart';
+import 'package:app/store/eh_daily_task_view.dart';
+import 'package:app/store/eh_daily_result_retention.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 typedef EhRulesWriter = Future<void> Function(String rulesJson);
 typedef EhCollectRunner = Future<String> Function(String rulesJson);
+typedef EhLiveImportPlanner =
+    Future<String> Function({
+      required String rulesJson,
+      required String workTitle,
+      required String creatorsJson,
+      required String snapshotJson,
+      required String number,
+    });
 typedef EhDailyCloudStageRunner =
     Future<EhDailyCloudStageResult> Function(
       List<EhCheckedManifestEntry> entries,
@@ -375,6 +385,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
     VoidCallback? onScanRequested,
     EhRulesWriter? rulesWriter,
     EhCollectRunner? collectRunner,
+    EhLiveImportPlanner? liveImportPlanner,
     EhProgress progress = const EhProgress(),
     String? rulesPath,
     EhDailyCloudStageRunner? dailyCloudStageRunner,
@@ -403,8 +414,11 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
     store._onScanRequested = onScanRequested;
     store._rulesWriter = rulesWriter;
     store._collectRunner = collectRunner;
+    store._liveImportPlanner = liveImportPlanner;
     store._dailyCloudStageRunner = dailyCloudStageRunner;
     store.progress = progress;
+    // 测试实例不挂真实定时器（见 EhDailyResultRetention.enabled）。
+    store._resultRetention.enabled = false;
     if (rulesPath != null) {
       store._rulesPath = rulesPath;
       store._persistedRulesJson = store._rulesJson;
@@ -475,10 +489,21 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
   BigInt? _testWorkflowLease;
   static int _nextTestWorkflowLease = 0;
   EhCollectRunner? _collectRunner;
+  EhLiveImportPlanner? _liveImportPlanner;
   bool _cancelRequested = false;
   EhDailyCloudStageRunner? _dailyCloudStageRunner;
 
   Timer? _poll;
+
+  /// 正在运行的那一轮在长任务浮层里的租约。
+  ///
+  /// 轮询回调靠它把每次快照推给浮层；不在跑的时候为 null。
+  LongTaskLease? _activeLongTaskLease;
+
+  /// 跑完之后把结果在浮层上多留一会儿。
+  final EhDailyResultRetention _resultRetention = EhDailyResultRetention(
+    registry: LongTaskRegistry.instance,
+  );
 
   // ---- 规则读写 ----
 
@@ -901,13 +926,22 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
     if (!rulesLoaded) await init();
     _normalizeHost();
     _encodeRules();
-    final raw = await eh_api.ehPlanBookLive(
-      rulesJson: _rulesJson,
-      workTitle: workTitle,
-      creatorsJson: jsonEncode(creators),
-      snapshotJson: jsonEncode(snapshot),
-      number: number,
-    );
+    final planner = _liveImportPlanner;
+    final raw = planner == null
+        ? await eh_api.ehPlanBookLive(
+            rulesJson: _rulesJson,
+            workTitle: workTitle,
+            creatorsJson: jsonEncode(creators),
+            snapshotJson: jsonEncode(snapshot),
+            number: number,
+          )
+        : await planner(
+            rulesJson: _rulesJson,
+            workTitle: workTitle,
+            creatorsJson: jsonEncode(creators),
+            snapshotJson: jsonEncode(snapshot),
+            number: number,
+          );
     return Map<String, dynamic>.from(jsonDecode(raw) as Map);
   }
 
@@ -1033,7 +1067,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
         initialAutomation.lastRun?.status == EhDailyRunStatus.claimed) {
       return EhRunOutcome.busy;
     }
-    final longTask = LongTaskRegistry.instance.register(
+    final longTask = LongTaskRegistry.instance.tryRegister(
       kind: source == EhDailyRunSource.dailyAuto
           ? 'eh_daily_subscription'
           : 'eh_subscription_scan',
@@ -1041,6 +1075,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
       phase: '准备扫描',
       prepareForExit: _cancelAndWaitForScan,
     );
+    if (longTask == null) return EhRunOutcome.busy;
     _onScanRequested?.call();
     _normalizeHost();
     _encodeRules();
@@ -1072,6 +1107,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
             );
       await updateDailyRun(activeRun);
       started = true;
+      _activeLongTaskLease = longTask;
       longTask.update(phase: '检索 EH 订阅');
       _startPolling();
       final runner = _collectRunner;
@@ -1171,8 +1207,10 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
         error: safeError,
       );
     } finally {
+      _activeLongTaskLease = null;
       longTask.dispose();
       _stopPolling();
+      if (started) _publishResult(source, outcome);
       busy = false;
       if (!manifestRefreshed) await refreshManifest();
       if (started) {
@@ -1195,6 +1233,23 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
       notifyListeners();
     }
     return outcome;
+  }
+
+  /// 把这一轮的终态放到浮层上。
+  ///
+  /// 只在真的跑过（`started`）时放：连门都没出就失败的情况，
+  /// 用户已经在当前页面看到了 snackbar，再弹一条是噪音。
+  void _publishResult(EhDailyRunSource source, EhRunOutcome outcome) {
+    final view = EhDailyTaskView.from(progress);
+    final isDaily = source == EhDailyRunSource.dailyAuto;
+    _resultRetention.show(
+      kind: isDaily ? 'eh_daily_result' : 'eh_scan_result',
+      label: isDaily ? 'EH 每日订阅' : 'EH 订阅扫描',
+      phase: view.phase,
+      progress: view.progress,
+      // 失败必须被看见：它不会自己消失。
+      keepUntilDismissed: outcome.status == EhDailyRunStatus.failed,
+    );
   }
 
   Future<void> _cancelAndWaitForScan() async {
@@ -1242,6 +1297,13 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
         progress = EhProgress.fromJson(
           Map<String, dynamic>.from(jsonDecode(raw) as Map),
         );
+        // 仅靠面板里那块进度条不够：人一旦离开设置页就什么都看不到了。
+        // 每次轮询顺手把同一个快照喂给浮层。
+        final lease = _activeLongTaskLease;
+        if (lease != null) {
+          final view = EhDailyTaskView.from(progress);
+          lease.update(phase: view.phase, progress: view.progress);
+        }
         notifyListeners();
       } catch (_) {
         // 轮询失败不打断主流程

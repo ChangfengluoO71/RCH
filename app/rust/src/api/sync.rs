@@ -102,6 +102,24 @@ pub fn sync_set_last_error(message: String) -> Result<(), String> {
     sync::base::set_meta_on(&conn, sync::base::META_LAST_ERROR, &message).map_err(|e| e.to_string())
 }
 
+/// 记录一次同步前阶段（建连等）的失败。
+///
+/// `stage` 白名单：`connect` / `probe`，其它值统一归一为 `unknown`（不报错）。
+/// 记录只在异常路径上调用，不能因为一个参数不合法就把整条记录丢掉。
+///
+/// `message` 必须是调用方**已经脱敏**的文本（见 Dart 侧 `sanitizeSyncError`）。
+/// 这里不再做二次脱敏：Rust 侧拿不到“什么是敏感”的完整上下文（比如 UI 文案策略）。
+///
+/// 不增列、不迁移：阶段写进 `summary` 的 `_stage` 键。
+pub fn sync_record_sync_failure(stage: String, message: String) -> Result<(), String> {
+    let conn = db::get().lock().unwrap();
+    let revision = sync::base::get_meta_on(&conn, sync::base::META_LAST_REVISION)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    sync::history::record_stage_on(&conn, &stage, &message, db::now_ms(), revision)
+        .map_err(|e| e.to_string())
+}
+
 /// 清除同步错误标记。
 pub fn sync_clear_last_error() -> Result<(), String> {
     let conn = db::get().lock().unwrap();

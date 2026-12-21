@@ -19,4 +19,12 @@ pub mod scrape_projection;
 pub mod scraper;
 pub mod source;
 pub mod sync;
+
+/// 测试隔离契约（仅 `#[cfg(test)]` 构建）。
+///
+/// 详见模块文档：它提供命名空间、进入时清扫 + 校验、套件级基线不变量、
+/// 库身份守卫四层保护，防止 lib 单测把数据写进用户的真实数据库。
+#[cfg(test)]
+mod test_globals;
+
 pub mod util;

@@ -38,7 +38,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.12.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1569759524;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 867233793;
 
 // Section: executor
 
@@ -7331,6 +7331,112 @@ fn wire__crate__api__remote_cover__remote_cover_state_impl(
         },
     )
 }
+fn wire__crate__api__remote_scan__remote_cover_workers_active_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "remote_cover_workers_active",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::remote_scan::remote_cover_workers_active()?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__remote_scan__remote_cover_workers_begin_exit_barrier_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "remote_cover_workers_begin_exit_barrier",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_request_id = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Result::<_, ()>::Ok(
+                        crate::api::remote_scan::remote_cover_workers_begin_exit_barrier(
+                            api_request_id,
+                        ),
+                    )?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__remote_scan__remote_cover_workers_end_exit_barrier_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "remote_cover_workers_end_exit_barrier",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_request_id = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Result::<_, ()>::Ok({
+                        crate::api::remote_scan::remote_cover_workers_end_exit_barrier(
+                            api_request_id,
+                        );
+                    })?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__remote_cover__remote_directory_view_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -8900,6 +9006,41 @@ fn wire__crate__api__sync__sync_now_impl(
             move |context| {
                 transform_result_sse::<_, String>((move || {
                     let output_ok = crate::api::sync::sync_now(api_session, api_dir, api_platform)?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__sync__sync_record_sync_failure_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_record_sync_failure",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_stage = <String>::sse_decode(&mut deserializer);
+            let api_message = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok =
+                        crate::api::sync::sync_record_sync_failure(api_stage, api_message)?;
                     Ok(output_ok)
                 })())
             }
@@ -12417,134 +12558,155 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        195 => wire__crate__api__remote_cover__remote_directory_view_impl(
+        195 => wire__crate__api__remote_scan__remote_cover_workers_active_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        196 => wire__crate__api__source__remote_image_folder_manifest_complete_impl(
+        196 => wire__crate__api__remote_scan__remote_cover_workers_begin_exit_barrier_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        197 => wire__crate__api__remote_scan__remote_scan_cancel_impl(
+        197 => wire__crate__api__remote_scan__remote_cover_workers_end_exit_barrier_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        198 => {
-            wire__crate__api__remote_scan__remote_scan_pause_impl(port, ptr, rust_vec_len, data_len)
-        }
-        199 => wire__crate__api__remote_scan__remote_scan_recover_interrupted_all_impl(
+        198 => wire__crate__api__remote_cover__remote_directory_view_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        200 => wire__crate__api__remote_scan__remote_scan_resume_impl(
+        199 => wire__crate__api__source__remote_image_folder_manifest_complete_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        200 => wire__crate__api__remote_scan__remote_scan_cancel_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
         201 => {
+            wire__crate__api__remote_scan__remote_scan_pause_impl(port, ptr, rust_vec_len, data_len)
+        }
+        202 => wire__crate__api__remote_scan__remote_scan_recover_interrupted_all_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        203 => wire__crate__api__remote_scan__remote_scan_resume_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        204 => {
             wire__crate__api__remote_scan__remote_scan_start_impl(port, ptr, rust_vec_len, data_len)
         }
-        202 => wire__crate__api__remote_scan__remote_scan_start_manual_impl(
+        205 => wire__crate__api__remote_scan__remote_scan_start_manual_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        203 => wire__crate__api__remote_scan__remote_scan_status_impl(
+        206 => wire__crate__api__remote_scan__remote_scan_status_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        204 => wire__crate__api__remote_cover__remote_view_revision_impl(
+        207 => wire__crate__api__remote_cover__remote_view_revision_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        205 => wire__crate__api__db__reopen_data_db_impl(port, ptr, rust_vec_len, data_len),
-        206 => wire__crate__api__source__s3_connect_impl(port, ptr, rust_vec_len, data_len),
-        207 => wire__crate__api__source__s3_cover_impl(port, ptr, rust_vec_len, data_len),
-        208 => wire__crate__api__source__s3_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        209 => {
+        208 => wire__crate__api__db__reopen_data_db_impl(port, ptr, rust_vec_len, data_len),
+        209 => wire__crate__api__source__s3_connect_impl(port, ptr, rust_vec_len, data_len),
+        210 => wire__crate__api__source__s3_cover_impl(port, ptr, rust_vec_len, data_len),
+        211 => wire__crate__api__source__s3_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        212 => {
             wire__crate__api__source__s3_download_progress_impl(port, ptr, rust_vec_len, data_len)
         }
-        210 => wire__crate__api__source__s3_has_raw_cache_impl(port, ptr, rust_vec_len, data_len),
-        211 => wire__crate__api__source__s3_list_impl(port, ptr, rust_vec_len, data_len),
-        212 => wire__crate__api__cache__set_cache_root_path_impl(port, ptr, rust_vec_len, data_len),
-        213 => wire__crate__api__pdf__set_native_lib_dir_impl(port, ptr, rust_vec_len, data_len),
-        214 => wire__crate__api__book__set_reader_page_split_override_impl(
+        213 => wire__crate__api__source__s3_has_raw_cache_impl(port, ptr, rust_vec_len, data_len),
+        214 => wire__crate__api__source__s3_list_impl(port, ptr, rust_vec_len, data_len),
+        215 => wire__crate__api__cache__set_cache_root_path_impl(port, ptr, rust_vec_len, data_len),
+        216 => wire__crate__api__pdf__set_native_lib_dir_impl(port, ptr, rust_vec_len, data_len),
+        217 => wire__crate__api__book__set_reader_page_split_override_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        215 => wire__crate__api__source__sftp_connect_impl(port, ptr, rust_vec_len, data_len),
-        216 => wire__crate__api__source__sftp_cover_impl(port, ptr, rust_vec_len, data_len),
-        217 => wire__crate__api__source__sftp_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        218 => {
+        218 => wire__crate__api__source__sftp_connect_impl(port, ptr, rust_vec_len, data_len),
+        219 => wire__crate__api__source__sftp_cover_impl(port, ptr, rust_vec_len, data_len),
+        220 => wire__crate__api__source__sftp_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        221 => {
             wire__crate__api__source__sftp_download_progress_impl(port, ptr, rust_vec_len, data_len)
         }
-        219 => wire__crate__api__source__sftp_has_raw_cache_impl(port, ptr, rust_vec_len, data_len),
-        220 => wire__crate__api__source__sftp_list_impl(port, ptr, rust_vec_len, data_len),
-        221 => {
+        222 => wire__crate__api__source__sftp_has_raw_cache_impl(port, ptr, rust_vec_len, data_len),
+        223 => wire__crate__api__source__sftp_list_impl(port, ptr, rust_vec_len, data_len),
+        224 => {
             wire__crate__api__source__sftp_probe_host_key_impl(port, ptr, rust_vec_len, data_len)
         }
-        222 => wire__crate__api__source__smb_connect_impl(port, ptr, rust_vec_len, data_len),
-        223 => wire__crate__api__source__smb_cover_impl(port, ptr, rust_vec_len, data_len),
-        224 => wire__crate__api__source__smb_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        225 => {
+        225 => wire__crate__api__source__smb_connect_impl(port, ptr, rust_vec_len, data_len),
+        226 => wire__crate__api__source__smb_cover_impl(port, ptr, rust_vec_len, data_len),
+        227 => wire__crate__api__source__smb_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        228 => {
             wire__crate__api__source__smb_download_progress_impl(port, ptr, rust_vec_len, data_len)
         }
-        226 => wire__crate__api__source__smb_has_raw_cache_impl(port, ptr, rust_vec_len, data_len),
-        227 => wire__crate__api__source__smb_list_impl(port, ptr, rust_vec_len, data_len),
-        228 => wire__crate__api__remote_cover__subscribe_cover_revisions_impl(
+        229 => wire__crate__api__source__smb_has_raw_cache_impl(port, ptr, rust_vec_len, data_len),
+        230 => wire__crate__api__source__smb_list_impl(port, ptr, rust_vec_len, data_len),
+        231 => wire__crate__api__remote_cover__subscribe_cover_revisions_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        229 => wire__crate__api__ai__super_resolve_impl(port, ptr, rust_vec_len, data_len),
-        230 => wire__crate__api__ai__super_resolve_batch_impl(port, ptr, rust_vec_len, data_len),
-        231 => {
+        232 => wire__crate__api__ai__super_resolve_impl(port, ptr, rust_vec_len, data_len),
+        233 => wire__crate__api__ai__super_resolve_batch_impl(port, ptr, rust_vec_len, data_len),
+        234 => {
             wire__crate__api__sync__sync_clear_last_error_impl(port, ptr, rust_vec_len, data_len)
         }
-        232 => wire__crate__api__sync__sync_devices_list_impl(port, ptr, rust_vec_len, data_len),
-        233 => wire__crate__api__sync__sync_history_recent_impl(port, ptr, rust_vec_len, data_len),
-        234 => wire__crate__api__sync__sync_local_counts_impl(port, ptr, rust_vec_len, data_len),
-        235 => wire__crate__api__sync__sync_now_impl(port, ptr, rust_vec_len, data_len),
-        236 => wire__crate__api__sync__sync_remote_revision_impl(port, ptr, rust_vec_len, data_len),
-        237 => wire__crate__api__sync__sync_set_last_error_impl(port, ptr, rust_vec_len, data_len),
-        238 => wire__crate__api__sync__sync_status_impl(port, ptr, rust_vec_len, data_len),
-        239 => wire__crate__api__cache__total_cache_size_impl(port, ptr, rust_vec_len, data_len),
-        240 => wire__crate__api__source__webdav_connect_impl(port, ptr, rust_vec_len, data_len),
-        241 => wire__crate__api__source__webdav_cover_impl(port, ptr, rust_vec_len, data_len),
-        242 => wire__crate__api__source__webdav_delete_file_impl(port, ptr, rust_vec_len, data_len),
-        243 => wire__crate__api__source__webdav_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        244 => {
+        235 => wire__crate__api__sync__sync_devices_list_impl(port, ptr, rust_vec_len, data_len),
+        236 => wire__crate__api__sync__sync_history_recent_impl(port, ptr, rust_vec_len, data_len),
+        237 => wire__crate__api__sync__sync_local_counts_impl(port, ptr, rust_vec_len, data_len),
+        238 => wire__crate__api__sync__sync_now_impl(port, ptr, rust_vec_len, data_len),
+        239 => {
+            wire__crate__api__sync__sync_record_sync_failure_impl(port, ptr, rust_vec_len, data_len)
+        }
+        240 => wire__crate__api__sync__sync_remote_revision_impl(port, ptr, rust_vec_len, data_len),
+        241 => wire__crate__api__sync__sync_set_last_error_impl(port, ptr, rust_vec_len, data_len),
+        242 => wire__crate__api__sync__sync_status_impl(port, ptr, rust_vec_len, data_len),
+        243 => wire__crate__api__cache__total_cache_size_impl(port, ptr, rust_vec_len, data_len),
+        244 => wire__crate__api__source__webdav_connect_impl(port, ptr, rust_vec_len, data_len),
+        245 => wire__crate__api__source__webdav_cover_impl(port, ptr, rust_vec_len, data_len),
+        246 => wire__crate__api__source__webdav_delete_file_impl(port, ptr, rust_vec_len, data_len),
+        247 => wire__crate__api__source__webdav_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        248 => {
             wire__crate__api__source__webdav_download_file_impl(port, ptr, rust_vec_len, data_len)
         }
-        245 => wire__crate__api__source__webdav_download_progress_impl(
+        249 => wire__crate__api__source__webdav_download_progress_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        246 => {
+        250 => {
             wire__crate__api__source__webdav_has_raw_cache_impl(port, ptr, rust_vec_len, data_len)
         }
-        247 => wire__crate__api__source__webdav_list_impl(port, ptr, rust_vec_len, data_len),
-        248 => wire__crate__api__source__webdav_make_dir_impl(port, ptr, rust_vec_len, data_len),
-        249 => wire__crate__api__source__webdav_upload_file_impl(port, ptr, rust_vec_len, data_len),
+        251 => wire__crate__api__source__webdav_list_impl(port, ptr, rust_vec_len, data_len),
+        252 => wire__crate__api__source__webdav_make_dir_impl(port, ptr, rust_vec_len, data_len),
+        253 => wire__crate__api__source__webdav_upload_file_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

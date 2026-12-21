@@ -42,6 +42,122 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'batch_tagging.dart';
 
+typedef _MarkToolbarMenuItem = Widget Function(Widget child);
+
+Widget _sourceToolbarMenu(
+  BuildContext context, {
+  required Widget icon,
+  required String role,
+  required String tooltip,
+  required ValueChanged<String> onSelected,
+  required List<PopupMenuEntry<String>> Function(_MarkToolbarMenuItem) items,
+  String? initialValue,
+}) {
+  if (!isAndroidPlatform || !resolveLayoutProfile(context).tablet) {
+    return PopupMenuButton<String>(
+      icon: icon,
+      tooltip: tooltip,
+      initialValue: initialValue,
+      onSelected: onSelected,
+      itemBuilder: (_) => items((child) => child),
+    );
+  }
+  return _TabletSourceToolbarMenu(
+    key: ValueKey(role),
+    icon: icon,
+    tooltip: tooltip,
+    initialValue: initialValue,
+    onSelected: onSelected,
+    items: items,
+  );
+}
+
+class _TabletSourceToolbarMenu extends StatefulWidget {
+  const _TabletSourceToolbarMenu({
+    required super.key,
+    required this.icon,
+    required this.tooltip,
+    required this.initialValue,
+    required this.onSelected,
+    required this.items,
+  });
+
+  final Widget icon;
+  final String tooltip;
+  final String? initialValue;
+  final ValueChanged<String> onSelected;
+  final List<PopupMenuEntry<String>> Function(_MarkToolbarMenuItem) items;
+
+  @override
+  State<_TabletSourceToolbarMenu> createState() =>
+      _TabletSourceToolbarMenuState();
+}
+
+class _TabletSourceToolbarMenuState extends State<_TabletSourceToolbarMenu> {
+  final _token = Object();
+  final _routes = <Route<Object?>>{};
+  bool _retired = false;
+
+  void _removeAfterFrame(Route<Object?> route, NavigatorState owner) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (owner.mounted && identical(route.navigator, owner) && route.isActive) {
+        owner.removeRoute<Object?>(route);
+      }
+    });
+  }
+
+  void _capture(BuildContext markerContext, NavigatorState owner) {
+    final route = ModalRoute.of<Object?>(markerContext);
+    if (route is! PopupRoute<Object?> ||
+        !identical(route.settings.arguments, _token) ||
+        !identical(route.navigator, owner) ||
+        !_routes.add(route)) {
+      return;
+    }
+    unawaited(route.popped.then<void>((_) {
+      _routes.remove(route);
+    }));
+    if (_retired) _removeAfterFrame(route, owner);
+  }
+
+  @override
+  void dispose() {
+    // The old toolbar disappeared (e.g. wide became compact on folding).
+    // Invalidate actions before scheduling removal of only its menu route.
+    _retired = true;
+    for (final route in _routes) {
+      final owner = route.navigator;
+      if (owner != null) _removeAfterFrame(route, owner);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final onSelected = widget.onSelected;
+    return PopupMenuButton<String>(
+      icon: widget.icon,
+      tooltip: widget.tooltip,
+      initialValue: widget.initialValue,
+      routeSettings: RouteSettings(arguments: _token),
+      onSelected: (value) {
+        if (!_retired && mounted) onSelected(value);
+      },
+      itemBuilder: (buttonContext) {
+        final owner = Navigator.of(buttonContext);
+        return widget.items(
+          (child) => Builder(
+            builder: (markerContext) {
+              _capture(markerContext, owner);
+              return child;
+            },
+          ),
+        );
+      },
+    );
+  }
+}
+
 /// 文件夹卡片封面形态（纯本地判定，不发网盘请求）。
 enum _FolderCoverKind {
   /// 普通文件夹：本地确认无漫画文件 → 无封面。
@@ -1863,10 +1979,15 @@ class _SourceBrowserState extends State<SourceBrowser>
     }
   }
 
-  List<PopupMenuEntry<String>> _compactToolbarMenuItems() {
+  List<PopupMenuEntry<String>> _compactToolbarMenuItems(
+    _MarkToolbarMenuItem mark,
+  ) {
     if (_selectMode) {
       return [
-        PopupMenuItem(value: 'selection_all', child: const Text('全选')),
+        PopupMenuItem(
+          value: 'selection_all',
+          child: mark(const Text('全选')),
+        ),
         PopupMenuItem(
           value: 'selection_clear',
           enabled: _selectedPaths.isNotEmpty,
@@ -1885,7 +2006,7 @@ class _SourceBrowserState extends State<SourceBrowser>
     return [
       if (_offlineMode)
         const PopupMenuItem(value: 'exit_offline', child: Text('退出离线浏览')),
-      const PopupMenuItem(value: 'refresh', child: Text('刷新')),
+      PopupMenuItem(value: 'refresh', child: mark(const Text('刷新'))),
       PopupMenuItem(
         value: 'toggle_view',
         child: Text(_posterMode ? '切换为简略列表' : '切换为海报墙'),
@@ -1914,7 +2035,7 @@ class _SourceBrowserState extends State<SourceBrowser>
     ];
   }
 
-  Widget _buildCompactToolbarActions() => Row(
+  Widget _buildCompactToolbarActions(BuildContext context) => Row(
     mainAxisSize: MainAxisSize.min,
     children: [
       if (!_selectMode)
@@ -1923,11 +2044,13 @@ class _SourceBrowserState extends State<SourceBrowser>
           tooltip: '进入选择模式',
           onPressed: () => _safeSetState(() => _selectMode = true),
         ),
-      PopupMenuButton<String>(
+      _sourceToolbarMenu(
+        context,
         icon: const Icon(Icons.more_vert),
+        role: _selectMode ? 'selection' : 'compact',
         tooltip: _selectMode ? '选择操作' : '其他操作',
         onSelected: _onCompactToolbarAction,
-        itemBuilder: (_) => _compactToolbarMenuItems(),
+        items: _compactToolbarMenuItems,
       ),
     ],
   );
@@ -1975,7 +2098,7 @@ class _SourceBrowserState extends State<SourceBrowser>
                               overflow: TextOverflow.ellipsis,
                             ),
                       trailing: isCompact(context)
-                          ? _buildCompactToolbarActions()
+                          ? _buildCompactToolbarActions(context)
                           : Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -2022,8 +2145,10 @@ class _SourceBrowserState extends State<SourceBrowser>
                                         _safeSetState(() => _selectMode = true),
                                   ),
                                 ],
-                                PopupMenuButton<String>(
+                                _sourceToolbarMenu(
+                                  context,
                                   icon: const Icon(Icons.sort),
+                                  role: 'wide',
                                   tooltip: '更多',
                                   initialValue: _sort,
                                   onSelected: (v) {
@@ -2033,10 +2158,10 @@ class _SourceBrowserState extends State<SourceBrowser>
                                     }
                                     _safeSetState(() => _sort = v);
                                   },
-                                  itemBuilder: (c) => [
-                                    const PopupMenuItem(
+                                  items: (mark) => [
+                                    PopupMenuItem(
                                       value: 'alpha',
-                                      child: Text('按字母'),
+                                      child: mark(const Text('按字母')),
                                     ),
                                     const PopupMenuItem(
                                       value: 'added',

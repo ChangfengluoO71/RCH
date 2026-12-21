@@ -13,6 +13,7 @@ import 'package:app/store/remote_scan_coordinator.dart';
 import 'package:app/ui/common.dart';
 import 'package:app/ui/remote_scan_status.dart';
 import 'package:app/ui/source_browser.dart';
+import 'package:app/ui/tablet_reader_viewport.dart';
 import 'package:flutter/material.dart';
 
 typedef SourceAction = void Function(frb.SourceAvailabilityDto source);
@@ -382,9 +383,10 @@ class _SourceTile extends StatelessWidget {
     beforeBrowse?.call();
     navigator.push(
       MaterialPageRoute(
-        builder: (context) =>
-            injected?.buildBrowser(context, src, true) ??
-            SourceBrowser(source: src, showBack: true),
+        builder: (context) => adaptiveSourceBrowserViewport(
+          injected?.buildBrowser(context, src, true) ??
+              SourceBrowser(source: src, showBack: true),
+        ),
       ),
     );
   }

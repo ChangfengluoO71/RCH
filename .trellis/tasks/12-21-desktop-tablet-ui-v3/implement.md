@@ -7,3 +7,10 @@
 - 更新 `compact_home_search_test.dart`、`home_page_refresh_catalog_failure_test.dart` 以匹配宽屏触控侧栏工具提示。
 - 新增 `adaptive_desktop_tablet_ui_test.dart`（14 项）：壳层阈值、平板双栏判定、侧栏触控规则、宽屏续读筛选、最新可读记录选择、任务带 40dp、平板安全区、Windows 三档壳层与 Android 平板触控侧栏、搜索摘要与适配范围。
 - 验证：`flutter test --no-pub` 目标用例 52 + 11 项通过；`flutter analyze --no-pub` 无问题。
+
+## 2026-12-21 第二段：折轴 Reader / 平板书源 / Windows 全屏
+
+- 回写 `tablet_reader_viewport.dart`、`rch_overlay.dart`、`reader_page.dart`、`reader_page_services.dart`、`window_material_controller.dart`、`opener.dart`、`source_browser.dart`、`source_tree.dart` 及 Windows runner 的 `reader_fullscreen.h` / `flutter_window.*`（保留 `RegisterPlugins`）；剥离 QA listing scope、QA reader services scope 与 D+ retry。
+- 移植 UI QA 的 4 个测试文件；`reader_chrome_visibility_test.dart` 49 项（含折轴/全屏/F11）、`home_source_browser_*` 与 `tablet_layout_test.dart` 全部通过。
+- `flutter analyze --no-pub` 无问题；目标 Flutter 测试合计新增覆盖 49 + 52 + 11 + 14 项通过。
+- 未完成：Windows 原生构建因既有 `prepare_pdfium.ps1` 下载/解压失败未编译（154s 中止）；空库 onboarding、性能采样、实体平板/折叠与细边框验收仍待。

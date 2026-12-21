@@ -6,8 +6,10 @@
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
 
+#include <cstdint>
 #include <memory>
 
+#include "reader_fullscreen.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -25,6 +27,10 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  bool ExitReaderFullscreen(bool notify = true);
+  OwnedReaderFullscreen reader_fullscreen_;
+  int64_t reader_fullscreen_revision_ = 0;
+
   // The project to run.
   flutter::DartProject project_;
 

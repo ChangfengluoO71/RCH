@@ -16,8 +16,12 @@ import 'package:app/store/random_read_selector.dart';
 import 'package:app/store/remote_cache_cleanup.dart';
 import 'package:app/store/remote_scan_coordinator.dart';
 import 'package:app/store/remote_scan_models.dart';
+import 'package:app/store/window_material_controller.dart';
 import 'package:app/ui/common.dart';
 import 'package:flutter/foundation.dart' show VoidCallback;
+
+export 'package:app/store/window_material_controller.dart'
+    show ReaderFullscreenEvent, ReaderFullscreenState, ReaderFullscreenStatus;
 
 /// Per-ReaderPage boundary for stores, Rust/FRB, leases, and platform effects.
 ///
@@ -35,6 +39,14 @@ class ReaderPageServices {
   AppSettings get settings => _missing('settings');
 
   ReaderPageClock createClock() => _missing('createClock');
+
+  Stream<ReaderFullscreenEvent> get readerFullscreenEvents => const Stream.empty();
+  Future<ReaderFullscreenStatus?> getReaderFullscreen(String owner) async => null;
+  Future<ReaderFullscreenStatus?> setReaderFullscreen(
+    String owner,
+    bool enabled,
+  ) async => null;
+  Future<void> releaseReaderFullscreen(String owner) async {}
 
   BookMeta readBookMeta({required BookSource source, required String path}) =>
       _missing('readBookMeta');
@@ -186,6 +198,24 @@ class ProductionReaderPageServices extends ReaderPageServices {
 
   @override
   ReaderPageClock createClock() => StopwatchReaderPageClock();
+
+  @override
+  Stream<ReaderFullscreenEvent> get readerFullscreenEvents =>
+      WindowMaterialController.readerFullscreenEvents;
+
+  @override
+  Future<ReaderFullscreenStatus?> getReaderFullscreen(String owner) =>
+      WindowMaterialController.getReaderFullscreen(owner);
+
+  @override
+  Future<ReaderFullscreenStatus?> setReaderFullscreen(
+    String owner,
+    bool enabled,
+  ) => WindowMaterialController.setReaderFullscreen(owner, enabled);
+
+  @override
+  Future<void> releaseReaderFullscreen(String owner) =>
+      WindowMaterialController.releaseReaderFullscreen(owner);
 
   @override
   AppSettings get settings => LibraryStore.instance.settings;

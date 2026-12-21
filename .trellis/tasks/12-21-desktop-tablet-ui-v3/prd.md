@@ -10,9 +10,15 @@
 - Android 平板：首页包在安全区视口内，横屏且无遮挡显示特性时用 260dp 触控侧栏，否则 230dp。
 - 搜索范围摘要：Windows 与 Android 平板显示“当前视图筛选 / 跨书源搜索”摘要。
 
-## 不在本段（仍待后续）
+## 第二段（2026-12-21 追加，已实现）
 
-- 平板折轴 Reader 视口与私有模态定位（`tablet_reader_viewport` 候选）。
-- 空库“添加本地书源”引导（依赖已搁置的旧库准入/启动引导 API）。
+- 平板折轴 Reader 视口与私有模态定位：`tablet_reader_viewport.dart`、`rch_overlay.dart` 视口接口、`reader_page.dart` 私有模态/库存弹窗守卫、`source_tree.dart` 自适应 SourceBrowser 视口、`source_browser.dart` 平板折叠工具栏菜单、`source_browser.dart`/`opener.dart` 路由接线。
+- Windows Reader 全屏 V2：`window_material_controller.dart` 状态流与 `Windows/runner` 方法通道、`reader_fullscreen.h`、窗口消息处理（保留插件注册）；Reader 工具栏提供全屏/退出/恢复按钮。
+- 新增/移植验证：`reader_chrome_visibility_test.dart` 增加折轴销毁重开、Windows 全屏与 F11 4 项；`home_source_browser_resize_test.dart`、`home_source_browser_fold_menu_ownership_test.dart`、`tablet_layout_test.dart` 移植并通过。
+
+## 仍待后续
+
+- 空库“添加本地书源”引导（依赖已搁置的旧库准入/启动引导 API，未回写）。
 - Windows 细边框/DWM 四态、500/5000 大库性能采样与实体平板/折叠姿态验收（以验收文档为准）。
+- Windows 原生构建本机被既有 PDFium 下载/解压失败阻断，未完成本轮 C++ 编译验证；Dart/Flutter 目标测试与 analyze 已通过。
 - 手机五页、书源导入按钮删除、标签 PageStorage 修复、书源刷新失败态等 v0.7.1 行为保持不变。

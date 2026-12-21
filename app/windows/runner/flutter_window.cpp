@@ -4,6 +4,35 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
+
+namespace {
+
+const char* ReaderFullscreenStateName(ReaderFullscreen::State state) {
+  switch (state) {
+    case ReaderFullscreen::State::kEntered:
+      return "entered";
+    case ReaderFullscreen::State::kRestorePending:
+      return "restorePending";
+    case ReaderFullscreen::State::kNormal:
+      return "normal";
+  }
+  return "normal";
+}
+
+flutter::EncodableValue ReaderFullscreenStateValue(
+    ReaderFullscreen::State state, int64_t revision, const std::string& owner = "") {
+  flutter::EncodableMap value;
+  value[flutter::EncodableValue("state")] =
+      flutter::EncodableValue(ReaderFullscreenStateName(state));
+  value[flutter::EncodableValue("revision")] = flutter::EncodableValue(revision);
+  if (!owner.empty()) {
+    value[flutter::EncodableValue("owner")] = flutter::EncodableValue(owner);
+  }
+  return flutter::EncodableValue(value);
+}
+
+}  // namespace
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
@@ -38,7 +67,53 @@ bool FlutterWindow::OnCreate() {
           flutter::EncodableMap capabilities;
           capabilities[flutter::EncodableValue("mica")] =
               flutter::EncodableValue(IsMicaSupported());
+          capabilities[flutter::EncodableValue("readerFullscreenV2")] =
+              flutter::EncodableValue(true);
           result->Success(flutter::EncodableValue(capabilities));
+          return;
+        }
+
+        const auto& method = call.method_name();
+        if (method == "getReaderFullscreenV2" ||
+            method == "setReaderFullscreenV2" ||
+            method == "releaseReaderFullscreenV2") {
+          const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+          if (!args) {
+            result->Error("bad_arguments");
+            return;
+          }
+          const auto id_entry = args->find(flutter::EncodableValue("owner"));
+          const auto* owner = id_entry == args->end()
+              ? nullptr
+              : std::get_if<std::string>(&id_entry->second);
+          if (!owner || owner->empty()) {
+            result->Error("bad_arguments");
+            return;
+          }
+          if (method == "getReaderFullscreenV2") {
+            result->Success(ReaderFullscreenStateValue(
+                reader_fullscreen_.StateFor(*owner), reader_fullscreen_revision_));
+            return;
+          }
+          if (method == "releaseReaderFullscreenV2") {
+            if (reader_fullscreen_.owner() == *owner) {
+              reader_fullscreen_.Release(GetHandle(), *owner);
+              ++reader_fullscreen_revision_;
+            }
+            result->Success();
+            return;
+          }
+
+          const auto on_entry = args->find(flutter::EncodableValue("enabled"));
+          const auto* enabled = on_entry == args->end()
+              ? nullptr
+              : std::get_if<bool>(&on_entry->second);
+          if (!enabled) {
+            result->Error("bad_arguments");
+            return;
+          }
+          const auto state = reader_fullscreen_.Request(GetHandle(), *owner, *enabled);
+          result->Success(ReaderFullscreenStateValue(state, ++reader_fullscreen_revision_));
           return;
         }
 
@@ -115,10 +190,55 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+bool FlutterWindow::ExitReaderFullscreen(bool notify) {
+  const auto owner = reader_fullscreen_.owner();
+  const bool restored = reader_fullscreen_.Exit(GetHandle());
+  if (notify && !owner.empty() && window_material_channel_) {
+    const auto event = ReaderFullscreenStateValue(
+        reader_fullscreen_.StateFor(owner), ++reader_fullscreen_revision_, owner);
+    window_material_channel_->InvokeMethod(
+        "readerFullscreenStateV2",
+        std::make_unique<flutter::EncodableValue>(event));
+  }
+  return restored;
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  using FullscreenState = ReaderFullscreen::State;
+  if (message == ReaderFullscreen::kRestoreAfterDisplayChange) {
+    if (reader_fullscreen_.state() == FullscreenState::kEntered &&
+        wparam == reader_fullscreen_.generation()) {
+      ExitReaderFullscreen();
+    }
+    return 0;
+  }
+
+  if (reader_fullscreen_.state() == FullscreenState::kEntered &&
+      !reader_fullscreen_.transitioning()) {
+    if (message == WM_DISPLAYCHANGE || message == WM_DPICHANGED ||
+        (message == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA)) {
+      // Leave one queued attempt to the original Reader generation; when
+      // restoration is pending, later notifications cannot spin on it.
+      PostMessageW(hwnd, ReaderFullscreen::kRestoreAfterDisplayChange,
+                   reader_fullscreen_.generation(), 0);
+    } else if (message == WM_SYSCOMMAND) {
+      switch (wparam & 0xFFF0) {
+        case SC_RESTORE:
+          ExitReaderFullscreen();
+          return 0;
+        case SC_MINIMIZE:
+        case SC_MAXIMIZE:
+        case SC_MOVE:
+        case SC_SIZE:
+          ExitReaderFullscreen();
+          break;
+      }
+    }
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

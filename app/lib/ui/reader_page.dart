@@ -17,6 +17,7 @@ import 'package:app/ui/common.dart';
 import 'package:app/ui/quark_qr_scan.dart';
 import 'package:app/ui/webtoon_navigation.dart';
 import 'package:app/ui/rch_overlay.dart';
+import 'package:app/ui/tablet_reader_viewport.dart';
 import 'package:app/ui/sftp_host_key_dialog.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart'
@@ -32,6 +33,18 @@ import 'package:photo_view/photo_view.dart';
 
 export 'package:app/store/reader_display.dart'
     show DisplayPage, DisplayPageRegion, ReaderPaging;
+
+typedef _OwnedReaderDialog = ({
+  ModalRoute<dynamic> owner,
+  int generation,
+  RchModalViewport viewport,
+  RchPrivateDialogSession session,
+});
+
+typedef _ReaderScopedPickOwner = ({
+  ModalRoute<dynamic> route,
+  bool Function() isCurrent,
+});
 
 class ReaderPage extends StatefulWidget {
   final String path;
@@ -98,6 +111,96 @@ enum _EndPromptAction { backToFirstPage, exitToDetails, pickRandomBook }
 class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   late final ReaderPageServices _services;
   late final ReaderPageClock _readerClock;
+
+  static int _nextFullscreenOwner = 0;
+  final String _fullscreenOwner = (++_nextFullscreenOwner).toString();
+  StreamSubscription<ReaderFullscreenEvent>? _fullscreenSubscription;
+  bool _fullscreenSupported = false;
+  bool _fullscreenPending = false;
+  ReaderFullscreenState _fullscreenState = ReaderFullscreenState.normal;
+  int _fullscreenRevision = -1;
+  RchPaneMenuSession? _paneMenuSession;
+  final _privateDialogSessions = <RchPrivateDialogSession>{};
+  final _stockReaderDialogs = <ReaderStockModalPostureGuard>{};
+  final _ownedRandomDeadlineHolds = <void Function(bool)>{};
+  Object? _ownedRandomPickToken;
+
+  void _applyFullscreenStatus(ReaderFullscreenStatus? status) {
+    if (status == null || status.revision < _fullscreenRevision) return;
+    _fullscreenRevision = status.revision;
+    _fullscreenState = status.state;
+    _fullscreenSupported = true;
+  }
+
+  void _attachFullscreen() {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) return;
+    _fullscreenSubscription = _services.readerFullscreenEvents.listen((event) {
+      if (!mounted || event.owner != _fullscreenOwner ||
+          event.status.revision < _fullscreenRevision) {
+        return;
+      }
+      setState(() => _applyFullscreenStatus(event.status));
+    });
+    unawaited(_services.getReaderFullscreen(_fullscreenOwner).then((status) {
+      if (mounted && status != null) {
+        setState(() => _applyFullscreenStatus(status));
+      }
+    }));
+  }
+
+  Future<void> _changeFullscreen(bool enabled) async {
+    if (!_fullscreenSupported || _fullscreenPending || !mounted) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isCurrent || _readerModalDepth != 0) return;
+    setState(() => _fullscreenPending = true);
+    final status = await _services.setReaderFullscreen(_fullscreenOwner, enabled);
+    if (!mounted) return; // The ordered release is issued once by dispose.
+    setState(() {
+      _applyFullscreenStatus(status);
+      _fullscreenPending = false;
+    });
+  }
+
+  KeyEventResult _onFullscreenKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        _readerModalDepth != 0 ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        HardwareKeyboard.instance.isAltPressed ||
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed ||
+        HardwareKeyboard.instance.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.escape) {
+      if (_fullscreenState != ReaderFullscreenState.entered) {
+        return KeyEventResult.ignored;
+      }
+      if (!_fullscreenPending) unawaited(_changeFullscreen(false));
+      return KeyEventResult.handled;
+    }
+    if (key != LogicalKeyboardKey.f11 ||
+        kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.windows ||
+        !_fullscreenSupported ||
+        _fullscreenState == ReaderFullscreenState.restorePending) {
+      return KeyEventResult.ignored;
+    }
+    // Leave every existing user binding with the Reader's original key
+    // handler. Unassigned F11 is local to this Windows Reader, never global.
+    final keys = _keys;
+    if (key == keys.forwardKey ||
+        key == keys.backKey ||
+        key == keys.zoomInKey ||
+        key == keys.zoomOutKey ||
+        key == keys.zoomResetKey) {
+      return KeyEventResult.ignored;
+    }
+    if (!_fullscreenPending) {
+      unawaited(_changeFullscreen(_fullscreenState != ReaderFullscreenState.entered));
+    }
+    return KeyEventResult.handled;
+  }
 
   /// 到达最后一屏后**延迟 3 秒**再提示（不打断最后一页的显示）；
   /// 离开末屏会取消计时并允许下次再提示。
@@ -651,10 +754,98 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     });
   }
 
+  _OwnedReaderDialog? _capturePrivateDialog({required bool rootNavigator}) {
+    final placement = readerPrivateModalPlacement(context, rootNavigator: rootNavigator);
+    if (placement == null) return null;
+    return (
+      owner: placement.owner,
+      generation: _openGeneration,
+      viewport: placement.viewport,
+      session: RchPrivateDialogSession(),
+    );
+  }
+
+  bool _ownsPrivateDialog(_OwnedReaderDialog dialog) =>
+      mounted &&
+      dialog.session.acceptsResult &&
+      dialog.generation == _openGeneration &&
+      dialog.owner.isActive &&
+      identical(ModalRoute.of(context), dialog.owner);
+
+  bool _privateDialogCanAct(_OwnedReaderDialog? dialog, BuildContext modalContext) =>
+      dialog == null ||
+      (_ownsPrivateDialog(dialog) &&
+          modalContext.mounted &&
+          ModalRoute.of(modalContext)?.isCurrent == true);
+
+  bool _privateDialogReaderIsCurrent(_OwnedReaderDialog dialog) =>
+      _ownsPrivateDialog(dialog) && dialog.owner.isCurrent;
+
+  void Function(bool) _holdOwnedRandomDeadline() {
+    _pauseReaderDeadlines();
+    late final void Function(bool) release;
+    release = (schedule) {
+      if (!_ownedRandomDeadlineHolds.remove(release)) return;
+      _resumeReaderDeadlines(schedule: schedule);
+    };
+    _ownedRandomDeadlineHolds.add(release);
+    return release;
+  }
+
+  ReaderStockModalPostureGuard? _captureStockReaderDialog() {
+    final generation = _openGeneration;
+    return readerStockDialogPostureGuard(
+      context,
+      readingGenerationIsCurrent: () => mounted && generation == _openGeneration,
+    );
+  }
+
+  bool _stockReaderDialogCanAct(
+    ReaderStockModalPostureGuard? guard,
+    BuildContext modalContext,
+  ) => guard == null || guard.canActFrom(modalContext);
+
+  void _retireOwnedReaderDialogs() {
+    for (final session in _privateDialogSessions) {
+      session.dismiss();
+    }
+    _privateDialogSessions.clear();
+    for (final dialog in _stockReaderDialogs) {
+      dialog.retireReaderOwner();
+    }
+    _stockReaderDialogs.clear();
+    // A replaced book or disposed Reader may stop owning the pending pick
+    // before its service responds. Retire only the owned pick and its holds.
+    for (final release in _ownedRandomDeadlineHolds.toList()) {
+      release(false);
+    }
+    if (_ownedRandomPickToken != null) {
+      _ownedRandomPickToken = null;
+      _randomBookPicking = false;
+    }
+  }
+
   Future<T?> _runReaderModal<T>(
     Future<T?> Function() showModal, {
     bool resumeDeadlines = true,
+    _OwnedReaderDialog? privateDialog,
+    ReaderStockModalPostureGuard? stockDialog,
   }) async {
+    final session = privateDialog?.session;
+    if (privateDialog != null) {
+      if (!_ownsPrivateDialog(privateDialog) || !privateDialog.owner.isCurrent) {
+        privateDialog.session.dismiss();
+        return null;
+      }
+      _privateDialogSessions.add(privateDialog.session);
+    }
+    if (stockDialog != null) {
+      if (!stockDialog.canUseResult) {
+        stockDialog.retireReaderOwner();
+        return null;
+      }
+      _stockReaderDialogs.add(stockDialog);
+    }
     final generation = _openGeneration;
     _readerModalDepth++;
     _pauseReaderDeadlines();
@@ -668,6 +859,8 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     try {
       return await showModal();
     } finally {
+      if (session != null) _privateDialogSessions.remove(session);
+      if (stockDialog != null) _stockReaderDialogs.remove(stockDialog);
       if (_readerModalDepth > 0) _readerModalDepth--;
       final shouldResume =
           resumeDeadlines &&
@@ -860,6 +1053,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     _services = widget.services ?? ReaderPageServices.production();
     _readerClock = _services.createClock();
+    _attachFullscreen();
     _dualZoomCtrl.addListener(_onDualZoomChanged);
     _webtoonCtrl.addListener(_onWebtoonScroll);
     _services.enterReaderOrientation(_readerOrientationOwner);
@@ -993,6 +1187,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   }
 
   Future<void> _open() async {
+    _retireOwnedReaderDialogs();
     final generation = ++_openGeneration;
     _cancelReaderDeadlineTimer();
     _chromeIdleDeadline = null;
@@ -1241,6 +1436,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     final source = widget.source;
     if (source == null || !source.isQuark || _refreshingQuarkIndex) return;
 
+    _retireOwnedReaderDialogs();
     final generation = ++_openGeneration;
     bool isCurrent() => mounted && generation == _openGeneration;
     final messenger = ScaffoldMessenger.of(context);
@@ -2436,12 +2632,23 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     final book = _book;
     if (book == null) return;
     final ctrl = TextEditingController();
+    final privateDialog = _capturePrivateDialog(rootNavigator: true);
+    final stockGuard = privateDialog == null ? _captureStockReaderDialog() : null;
+    void submit(String value, BuildContext dialogContext) {
+      if (_privateDialogCanAct(privateDialog, dialogContext) &&
+          _stockReaderDialogCanAct(stockGuard, dialogContext)) {
+        _doJump(value, dialogContext);
+      }
+    }
     unawaited(
       _runReaderModal<void>(
         () => showRchDialog<void>(
           context: context,
+          anchorPoint: readerPaneModalAnchor(context),
+          viewport: privateDialog?.viewport,
+          privateSession: privateDialog?.session,
           builder: (ctx) => AlertDialog(
-            title: const Text('跳转到页码'),
+            title: stockGuard?.wrap(const Text('跳转到页码')) ?? const Text('跳转到页码'),
             content: TextField(
               controller: ctrl,
               keyboardType: TextInputType.number,
@@ -2450,20 +2657,27 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                 hintText: '输入页码',
                 border: OutlineInputBorder(),
               ),
-              onSubmitted: (value) => _doJump(value, ctx),
+              onSubmitted: (value) => submit(value, ctx),
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
+                onPressed: () {
+                  if (_privateDialogCanAct(privateDialog, ctx) &&
+                      _stockReaderDialogCanAct(stockGuard, ctx)) {
+                    Navigator.of(ctx).pop();
+                  }
+                },
                 child: const Text('取消'),
               ),
               FilledButton(
-                onPressed: () => _doJump(ctrl.text, ctx),
+                onPressed: () => submit(ctrl.text, ctx),
                 child: const Text('跳转'),
               ),
             ],
           ),
         ),
+        privateDialog: privateDialog,
+        stockDialog: stockGuard,
       ),
     );
   }
@@ -2525,6 +2739,8 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
 
   // ---- 键盘(可自定义的 5 个动作) ----
   KeyEventResult _onKey(FocusNode n, KeyEvent e) {
+    final fullscreen = _onFullscreenKey(n, e);
+    if (fullscreen == KeyEventResult.handled) return fullscreen;
     if (e is! KeyDownEvent) return KeyEventResult.ignored;
     _noteReaderActivity();
     final k = e.logicalKey;
@@ -2624,79 +2840,170 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   }
 
   Future<void> _showEndPrompt() async {
-    final action = await _runReaderModal<_EndPromptAction>(
-      () => showRchDialog<_EndPromptAction>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: const Text('已经读到最后一页'),
-          content: const Text('要不要再随机挑一本接着看？'),
-          actions: [
-            TextButton(
-              onPressed: () =>
-                  Navigator.of(c).pop(_EndPromptAction.exitToDetails),
-              child: const Text('退出到漫画详情页'),
-            ),
-            TextButton(
-              onPressed: () =>
-                  Navigator.of(c).pop(_EndPromptAction.backToFirstPage),
-              child: const Text('回到漫画第一页'),
-            ),
-            FilledButton(
-              onPressed: () {
-                // Transfer a pause to the asynchronous picker before the
-                // prompt route closes, so pointer/focus events cannot re-arm
-                // idle between the modal and the selector.
-                _pauseReaderDeadlines();
-                Navigator.of(c).pop(_EndPromptAction.pickRandomBook);
-              },
-              child: const Text('再随机一本'),
-            ),
-          ],
+    final privateDialog = _capturePrivateDialog(rootNavigator: true);
+    final stockGuard = privateDialog == null ? _captureStockReaderDialog() : null;
+    final _ReaderScopedPickOwner? pickOwner;
+    if (privateDialog != null) {
+      pickOwner = (
+        route: privateDialog.owner,
+        isCurrent: () => _privateDialogReaderIsCurrent(privateDialog),
+      );
+    } else if (stockGuard != null) {
+      pickOwner = (
+        route: stockGuard.readerOwner,
+        isCurrent: () => stockGuard.canUseResult,
+      );
+    } else {
+      pickOwner = null;
+    }
+    void Function(bool)? releaseOwnedPick;
+    try {
+      final action = await _runReaderModal<_EndPromptAction>(
+        () => showRchDialog<_EndPromptAction>(
+          context: context,
+          anchorPoint: readerPaneModalAnchor(context),
+          viewport: privateDialog?.viewport,
+          privateSession: privateDialog?.session,
+          builder: (c) => AlertDialog(
+            title: stockGuard?.wrap(const Text('已经读到最后一页')) ??
+                const Text('已经读到最后一页'),
+            content: const Text('要不要再随机挑一本接着看？'),
+            actions: [
+              TextButton(
+                onPressed: () {
+                  if (_privateDialogCanAct(privateDialog, c) &&
+                      _stockReaderDialogCanAct(stockGuard, c)) {
+                    Navigator.of(c).pop(_EndPromptAction.exitToDetails);
+                  }
+                },
+                child: const Text('退出到漫画详情页'),
+              ),
+              TextButton(
+                onPressed: () {
+                  if (_privateDialogCanAct(privateDialog, c) &&
+                      _stockReaderDialogCanAct(stockGuard, c)) {
+                    Navigator.of(c).pop(_EndPromptAction.backToFirstPage);
+                  }
+                },
+                child: const Text('回到漫画第一页'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (!_privateDialogCanAct(privateDialog, c) ||
+                      !_stockReaderDialogCanAct(stockGuard, c)) {
+                    return;
+                  }
+                  // Transfer a pause to the asynchronous picker before the
+                  // prompt route closes, so pointer/focus events cannot re-arm
+                  // idle between the modal and the selector.
+                  if (pickOwner == null) {
+                    _pauseReaderDeadlines();
+                  } else {
+                    if (releaseOwnedPick != null) return;
+                    releaseOwnedPick = _holdOwnedRandomDeadline();
+                  }
+                  Navigator.of(c).pop(_EndPromptAction.pickRandomBook);
+                },
+                child: const Text('再随机一本'),
+              ),
+            ],
+          ),
         ),
-      ),
-      // Keep idle suspended until the selected end-prompt action is complete.
-      // In particular, random selection can wait on storage/network and may
-      // replace or pop this route.
-      resumeDeadlines: false,
-    );
-    if (!mounted) return;
-    if (action == _EndPromptAction.backToFirstPage) {
-      _navigateToPage(0);
-      return;
-    }
-    if (action == _EndPromptAction.pickRandomBook) {
-      await _openRandomBook(deadlinePauseHeld: true);
-      return;
-    }
-    if (action == _EndPromptAction.exitToDetails || action == null) {
-      // 退出到漫画详情页：关闭阅读器
-      Navigator.of(context).pop();
+        // Keep idle suspended until the selected end-prompt action is complete.
+        // In particular, random selection can wait on storage/network and may
+        // replace or pop this route.
+        resumeDeadlines: false,
+        privateDialog: privateDialog,
+        stockDialog: stockGuard,
+      );
+      if (!mounted ||
+          (stockGuard != null && !stockGuard.canUseResult) ||
+          (privateDialog != null && !_privateDialogReaderIsCurrent(privateDialog))) {
+        return;
+      }
+      if (action == _EndPromptAction.backToFirstPage) {
+        _navigateToPage(0);
+        return;
+      }
+      if (action == _EndPromptAction.pickRandomBook) {
+        if (pickOwner != null && releaseOwnedPick == null) return;
+        await _openRandomBook(
+          deadlinePauseHeld: true,
+          scopedOwner: pickOwner,
+        );
+        return;
+      }
+      if (action == _EndPromptAction.exitToDetails || action == null) {
+        // 退出到漫画详情页：关闭阅读器
+        Navigator.of(context).pop();
+      }
+    } finally {
+      final release = releaseOwnedPick;
+      if (release != null) {
+        release(pickOwner?.isCurrent() == true);
+      }
     }
   }
 
-  Future<void> _openRandomBook({bool deadlinePauseHeld = false}) async {
+  Future<void> _openRandomBook({
+    bool deadlinePauseHeld = false,
+    _ReaderScopedPickOwner? scopedOwner,
+  }) async {
+    assert(scopedOwner == null || deadlinePauseHeld);
+    if (scopedOwner != null && !scopedOwner.isCurrent()) {
+      return;
+    }
     if (_randomBookPicking) {
-      if (deadlinePauseHeld) _resumeReaderDeadlines(schedule: false);
+      if (deadlinePauseHeld && scopedOwner == null) {
+        _resumeReaderDeadlines(schedule: false);
+      }
       return;
     }
     if (!deadlinePauseHeld) _pauseReaderDeadlines();
     final generation = _openGeneration;
+    final pickToken = scopedOwner == null ? null : Object();
+    if (pickToken != null) _ownedRandomPickToken = pickToken;
+    bool ownsPick() =>
+        pickToken == null || identical(pickToken, _ownedRandomPickToken);
+    bool canUseOwnedPick() =>
+        scopedOwner == null || (ownsPick() && scopedOwner.isCurrent());
     setState(() => _randomBookPicking = true);
     final messenger = ScaffoldMessenger.of(context);
-    messenger.showSnackBar(const SnackBar(content: Text('正在挑选下一本漫画…')));
+    if (scopedOwner == null) {
+      messenger.showSnackBar(const SnackBar(content: Text('正在挑选下一本漫画…')));
+    }
     try {
       final next = await _services.pickRandomBook(
         excludeSource: widget.source,
         excludePath: widget.path,
       );
-      if (!mounted) {
-        messenger.hideCurrentSnackBar();
+      if (!mounted || !canUseOwnedPick()) {
+        // A late owned pick cannot hide another route's current snackbar.
+        if (scopedOwner == null) messenger.hideCurrentSnackBar();
         return;
       }
-      messenger.hideCurrentSnackBar();
+      if (scopedOwner == null) messenger.hideCurrentSnackBar();
       if (next == null) {
         messenger.showSnackBar(
           const SnackBar(content: Text('漫画库里暂时没有别的可随机阅读的漫画')),
+        );
+        return;
+      }
+      if (scopedOwner != null) {
+        await _services.openRandomCandidate(
+          candidate: next,
+          open: () async {
+            // The service may defer the callback. Check again at the actual
+            // mutation, not merely when the candidate future completed.
+            if (!canUseOwnedPick()) return;
+            final nav = scopedOwner.route.navigator;
+            if (nav == null || !nav.mounted || !identical(Navigator.of(context), nav)) {
+              return;
+            }
+            nav.pop();
+            if (!nav.mounted || scopedOwner.route.isCurrent) return;
+            await openBook(nav.context, next.source, next.path, next.title);
+          },
         );
         return;
       }
@@ -2707,24 +3014,36 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         open: () => openBook(nav.context, next.source, next.path, next.title),
       );
     } catch (_) {
-      messenger.hideCurrentSnackBar();
+      if (!canUseOwnedPick()) return;
+      if (scopedOwner == null) messenger.hideCurrentSnackBar();
       if (!mounted) return;
       messenger.showSnackBar(const SnackBar(content: Text('随机挑选失败，请稍后重试')));
     } finally {
-      final shouldResume = mounted && generation == _openGeneration;
-      if (mounted) {
+      final ownsThisPick = ownsPick();
+      final shouldResume =
+          mounted && generation == _openGeneration && canUseOwnedPick();
+      if (pickToken != null && ownsThisPick) _ownedRandomPickToken = null;
+      if (mounted && ownsThisPick) {
         setState(() => _randomBookPicking = false);
         if (shouldResume && _chromeVisible && _hasReadableReaderPage) {
           _chromeIdleDeadline = _readerNow + _readerChromeIdleDelay;
         }
       }
-      _resumeReaderDeadlines(schedule: shouldResume);
+      if (scopedOwner == null) _resumeReaderDeadlines(schedule: shouldResume);
     }
   }
 
   @override
   void dispose() {
+    _paneMenuSession?.dismiss();
+    _paneMenuSession = null;
+    _retireOwnedReaderDialogs();
     WidgetsBinding.instance.removeObserver(this);
+    final fullscreenEvents = _fullscreenSubscription;
+    if (fullscreenEvents != null) unawaited(fullscreenEvents.cancel());
+    if (_fullscreenSupported || _fullscreenPending) {
+      unawaited(_services.releaseReaderFullscreen(_fullscreenOwner));
+    }
     _openGeneration++;
     _webtoonScrollGeneration++;
     _controllerCleanupGeneration++;
@@ -3470,17 +3789,19 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   }
 
   void _onRightClick(TapUpDetails details) {
+    final generation = _openGeneration;
+    final stockGuard = readerStockPopupPostureGuard(
+      context,
+      readingGenerationIsCurrent: () => mounted && generation == _openGeneration,
+    );
     unawaited(
       _runReaderModal<String>(() async {
-        final value = await showMenu<String>(
-          position: RelativeRect.fromLTRB(
-            details.globalPosition.dx,
-            details.globalPosition.dy,
-            details.globalPosition.dx + 1,
-            details.globalPosition.dy + 1,
-          ),
-          context: context,
-          items: [
+        const settingsItem = ListTile(
+          leading: Icon(Icons.tune),
+          title: Text('阅读设置'),
+          dense: true,
+        );
+        final items = <PopupMenuEntry<String>>[
             if (_canResolveWidePages) ...[
               const PopupMenuItem(
                 value: 'split_page',
@@ -3522,11 +3843,9 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
               ),
             PopupMenuItem(
               value: 'settings',
-              child: ListTile(
-                leading: Icon(Icons.tune),
-                title: Text('阅读设置'),
-                dense: true,
-              ),
+              // A child-only probe: Flutter keeps the original entry, hit
+              // targets, keyboard/semantics and typed selection unchanged.
+              child: stockGuard?.wrap(settingsItem) ?? settingsItem,
             ),
             if (!isAndroidPlatform)
               PopupMenuItem(
@@ -3547,8 +3866,48 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                 dense: true,
               ),
             ),
-          ],
+        ];
+        final placement = readerPrivateModalPlacement(
+          context, rootNavigator: false, globalTrigger: details.globalPosition,
         );
+        final paneViewport = placement?.menuViewport;
+        String? value;
+        if (paneViewport == null) {
+          value = await showMenu<String>(
+            position: RelativeRect.fromLTRB(
+              details.globalPosition.dx,
+              details.globalPosition.dy,
+              details.globalPosition.dx + 1,
+              details.globalPosition.dy + 1,
+            ),
+            context: context,
+            items: items,
+            routeSettings: stockGuard?.popupRouteSettings,
+          );
+          if (stockGuard != null && !stockGuard.canUseResult) return null;
+        } else {
+          final owner = ModalRoute.of(context);
+          if (_paneMenuSession != null || owner?.isCurrent != true) return null;
+          final session = RchPaneMenuSession();
+          _paneMenuSession = session;
+          try {
+            value = await showRchPaneMenu<String>(
+              context: context,
+              viewport: paneViewport,
+              session: session,
+              items: items,
+            );
+            if (!mounted ||
+                !context.mounted ||
+                !identical(_paneMenuSession, session) ||
+                owner?.isCurrent != true ||
+                !identical(ModalRoute.of(context), owner)) {
+              return null;
+            }
+          } finally {
+            if (identical(_paneMenuSession, session)) _paneMenuSession = null;
+          }
+        }
         if (value == 'ai_version') _toggleAiVersion();
         if (value == 'split_page') unawaited(_setPageSplitOverride(true));
         if (value == 'whole_page') unawaited(_setPageSplitOverride(false));
@@ -3557,7 +3916,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         if (value == 'ai') _doAiSuperResolve();
         if (value == 'rotate') _toggleRotationMode();
         return value;
-      }),
+      }, stockDialog: stockGuard),
     );
   }
 
@@ -3618,14 +3977,26 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     }
   }
 
+  Widget _wrapReaderSettingsChild(
+    Widget Function(Widget)? guard,
+    Widget child,
+  ) => guard?.call(child) ?? child;
+
   // ---- 设置 ----
   void _showSettings() {
+    final privateDialog = _capturePrivateDialog(rootNavigator: false);
+    final stockGuard = privateDialog == null
+        ? readerStockSettingsPostureGuard(context)
+        : null;
     unawaited(
       _runReaderModal<void>(
         () => showRchModalBottomSheet<void>(
           context: context,
+          anchorPoint: readerPaneModalAnchor(context, rootNavigator: false),
+          viewport: privateDialog?.viewport,
+          privateSession: privateDialog?.session,
           isScrollControlled: true,
-          builder: (ctx) => StatefulBuilder(
+          builder: (ctx) => _wrapReaderSettingsChild(stockGuard, StatefulBuilder(
             builder: (ctx, ss) => SingleChildScrollView(
               padding: EdgeInsets.fromLTRB(20, 12, 20, 24),
               child: Column(
@@ -3658,6 +4029,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                         .toList(),
                     selected: {_mode},
                     onSelectionChanged: (vs) {
+                      if (!_privateDialogCanAct(privateDialog, ctx)) return;
                       ss(() {});
                       final oldMode = _mode;
                       final nextMode = vs.first;
@@ -3709,6 +4081,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                         .toList(),
                     selected: {_widePageMode},
                     onSelectionChanged: (values) {
+                      if (!_privateDialogCanAct(privateDialog, ctx)) return;
                       ss(() {});
                       _wideDisplayGeneration++;
                       setState(() {
@@ -3740,6 +4113,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                         .toList(),
                     selected: {_dual},
                     onSelectionChanged: (vs) {
+                      if (!_privateDialogCanAct(privateDialog, ctx)) return;
                       ss(() {});
                       setState(() {
                         _dual = vs.first;
@@ -3779,6 +4153,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                           divisions: 20,
                           label: '${_gap}px',
                           onChanged: (v) {
+                            if (!_privateDialogCanAct(privateDialog, ctx)) return;
                             ss(() {});
                             setState(() {
                               _gap = v.toInt();
@@ -3797,6 +4172,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                       Switch(
                         value: _skipCover,
                         onChanged: (v) {
+                          if (!_privateDialogCanAct(privateDialog, ctx)) return;
                           ss(() {});
                           setState(() {
                             _skipCover = v;
@@ -3842,8 +4218,9 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                 ],
               ),
             ),
-          ),
+          )),
         ),
+        privateDialog: privateDialog,
       ),
     );
   }
@@ -3871,7 +4248,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     } else {
       pageLabel = '${_page + 1} / ${b.pageCount}';
     }
-    return PopScope(
+    final page = PopScope(
       canPop: true,
       child: Scaffold(
         appBar: showChrome
@@ -3885,6 +4262,26 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                   ),
                 ),
                 actions: [
+                  if (_fullscreenSupported)
+                    IconButton(
+                      icon: Icon(switch (_fullscreenState) {
+                        ReaderFullscreenState.normal => Icons.fullscreen,
+                        ReaderFullscreenState.entered => Icons.fullscreen_exit,
+                        ReaderFullscreenState.restorePending => Icons.settings_backup_restore,
+                      }),
+                      tooltip: switch (_fullscreenState) {
+                        ReaderFullscreenState.normal => '进入全屏',
+                        ReaderFullscreenState.entered => '退出全屏',
+                        ReaderFullscreenState.restorePending => '恢复窗口',
+                      },
+                      onPressed: _fullscreenPending
+                          ? null
+                          : () => _runReaderChromeAction(
+                              () => unawaited(_changeFullscreen(
+                                _fullscreenState == ReaderFullscreenState.normal,
+                              )),
+                            ),
+                    ),
                   if (!isAndroidPlatform)
                     IconButton(
                       icon: Icon(
@@ -3989,6 +4386,13 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                 ),
               ),
       ),
+    );
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) return page;
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: _onFullscreenKey,
+      child: page,
     );
   }
 }

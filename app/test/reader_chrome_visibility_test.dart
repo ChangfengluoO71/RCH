@@ -4,10 +4,13 @@ import 'dart:ui' as ui;
 
 import 'package:app/src/rust/api/book.dart' as rust_book;
 import 'package:app/store/book_open_coordinator.dart';
+import 'package:app/store/library_store.dart';
 import 'package:app/store/random_read_selector.dart' show RandomReadCandidate;
 import 'package:app/store/models.dart';
 import 'package:app/ui/reader_page.dart';
+import 'package:app/ui/tablet_reader_viewport.dart';
 import 'package:app/ui/reader_page_services.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
@@ -168,6 +171,7 @@ class _FakeReaderPageServices extends ReaderPageServices {
   final Map<int, Completer<Uint8List>> pendingPrefetches =
       <int, Completer<Uint8List>>{};
   Object? randomReadError;
+  Object? openSessionError;
   Completer<RandomReadCandidate?>? pendingRandomRead;
   RandomReadCandidate? randomCandidate;
   final List<RandomReadCandidate> openedRandomCandidates =
@@ -241,6 +245,8 @@ class _FakeReaderPageServices extends ReaderPageServices {
     void Function(String providerPath)? onProviderPathResolved,
   }) async {
     _hit('openSession');
+    final error = openSessionError;
+    if (error != null) throw error;
     if (source == null) throw StateError('Expected the isolated fake source.');
     onStage(BookOpenStage.openingBook);
     onRemoteImageFolder?.call(reportImageFolder);
@@ -380,6 +386,48 @@ class _FakeReaderPageServices extends ReaderPageServices {
   }
 }
 
+class _FakeFullscreenServices extends _FakeReaderPageServices {
+  _FakeFullscreenServices(super.pngBytes);
+
+  final events = StreamController<ReaderFullscreenEvent>.broadcast();
+  final requests = <bool>[];
+  final releases = <String>[];
+  final programmed = <ReaderFullscreenState>[];
+  String? owner;
+  int revision = 0;
+
+  @override
+  Stream<ReaderFullscreenEvent> get readerFullscreenEvents => events.stream;
+
+  @override
+  Future<ReaderFullscreenStatus?> getReaderFullscreen(String requestOwner) async =>
+      (state: ReaderFullscreenState.normal, revision: revision);
+
+  @override
+  Future<ReaderFullscreenStatus?> setReaderFullscreen(
+    String requestOwner,
+    bool enabled,
+  ) async {
+    if (owner != null && owner != requestOwner) {
+      throw StateError('Fullscreen ownership changed');
+    }
+    owner = requestOwner;
+    requests.add(enabled);
+    final state = programmed.isNotEmpty ? programmed.removeAt(0)
+        : enabled ? ReaderFullscreenState.entered : ReaderFullscreenState.normal;
+    return (state: state, revision: ++revision);
+  }
+
+  @override
+  Future<void> releaseReaderFullscreen(String requestOwner) async {
+    releases.add(requestOwner);
+  }
+
+  void emit(String requestOwner, ReaderFullscreenState state, int at) {
+    events.add((owner: requestOwner, status: (state: state, revision: at)));
+  }
+}
+
 Future<void> _pumpClocked(
   WidgetTester tester,
   _FakeReaderPageServices services,
@@ -513,6 +561,28 @@ Future<Rect> _pumpLegacyReaderBodyRect(WidgetTester tester) async {
   );
   await tester.pump();
   return tester.getRect(find.byKey(bodyKey));
+}
+
+Future<void> _withReaderTestPlatform(
+  TargetPlatform platform,
+  Future<void> Function() test,
+) async {
+  final previous = debugDefaultTargetPlatformOverride;
+  debugDefaultTargetPlatformOverride = platform;
+  try {
+    await test();
+  } finally {
+    debugDefaultTargetPlatformOverride = previous;
+  }
+}
+
+// Drive only known modal animation durations; a platform image decoder's
+// loading indicator may tick indefinitely under the Widget test fake clock.
+Future<void> _pumpReaderTestRouteFrames(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 450));
+  await tester.pump();
+  await tester.pump();
 }
 
 void main() {
@@ -3001,6 +3071,1114 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
+  testWidgets('Android tablet Reader avoids separating hinges without reopening', (
+    tester,
+  ) => _withReaderTestPlatform(TargetPlatform.android, () async {
+    final settings = LibraryStore.instance.settings;
+    final previousMode = settings.tabletLayout;
+    settings.tabletLayout = 'auto';
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.display.size = const Size(1200, 800);
+    final direction = ValueNotifier(TextDirection.ltr);
+    addTearDown(() {
+      direction.dispose();
+      tester.view.reset();
+      tester.view.display.reset();
+      settings.tabletLayout = previousMode;
+    });
+
+    late Uint8List png;
+    await tester.runAsync(() async {
+      png = await _fakePng();
+    });
+    final source = BookSource(id: 'isolated-fold', type: 'local', name: '合成源');
+    final services = _FakeReaderPageServices(png)..reportImageFolder = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => ValueListenableBuilder<TextDirection>(
+          valueListenable: direction,
+          child: child,
+          builder: (context, textDirection, child) =>
+              Directionality(textDirection: textDirection, child: child!),
+        ),
+        onGenerateRoute: (_) => adaptiveReaderRoute(
+          builder: (_) => ReaderPage(
+            path: 'isolated_fold_reader.cbz',
+            title: '合成折叠读本',
+            source: source,
+            skipAiCache: true,
+            services: services,
+          ),
+        ),
+      ),
+    );
+    for (var frame = 0; frame < 10; frame++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    // PhotoView's real decoder can keep its loading spinner ticking under fake
+    // time. Drive the bounded route animations, not global spinner idleness.
+    Future<void> pumpReaderModalFrames() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pump();
+      await tester.pump();
+    }
+
+    final reader = find.byType(ReaderPage);
+    final readerState = tester.state(reader);
+    final scaffold = find.descendant(
+      of: reader,
+      matching: find.byType(Scaffold),
+    );
+    expect(tester.getRect(scaffold), const Rect.fromLTWH(0, 0, 1200, 800));
+    expect(services.count('openSession'), 1);
+
+
+    // This sheet starts as ordinary Flutter stock. A subsequently reported
+    // verified multi-fold topology places that stock surface in the wrong
+    // pane. Preserve the independent top route; retire only the exact stock
+    // sheet once it is foreground again. The same Reader can reopen settings.
+    await tester.tap(find.byTooltip('阅读设置'));
+    await pumpReaderModalFrames();
+    final stockSettings = ModalRoute.of(
+      tester.element(find.byType(BottomSheet)),
+    )!;
+    final settingsNavigator = Navigator.of(tester.element(reader));
+    final shield = DialogRoute<void>(
+      context: tester.element(reader),
+      builder: (_) => const AlertDialog(title: Text('折叠时的前台对话框')),
+    );
+    unawaited(settingsNavigator.push(shield));
+    await pumpReaderModalFrames();
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(240, 0, 260, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(920, 0, 940, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(0, 210, 1200, 230),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await pumpReaderModalFrames();
+    expect(shield.isCurrent, isTrue);
+    expect(find.text('折叠时的前台对话框'), findsOneWidget);
+    expect(stockSettings.isActive, isTrue);
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(stockSettings.isActive, isFalse);
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(tester.state(reader), same(readerState));
+    expect(services.count('openSession'), 1);
+
+    await tester.tap(find.byTooltip('阅读设置'));
+    await pumpReaderModalFrames();
+    final reopened = find.byType(BottomSheet);
+    final safeSheet = tester.getRect(reopened);
+    expect(safeSheet.left, greaterThanOrEqualTo(260));
+    expect(safeSheet.top, greaterThanOrEqualTo(230));
+    expect(safeSheet.right, lessThanOrEqualTo(920));
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(460, 0, 480, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await tester.pump();
+    expect(tester.getRect(scaffold), const Rect.fromLTWH(480, 0, 720, 800));
+    expect(MediaQuery.sizeOf(tester.element(reader)), const Size(720, 800));
+    final readerFocus = tester.widgetList<Focus>(
+      find.descendant(of: reader, matching: find.byType(Focus)),
+    ).firstWhere((focus) => focus.onFocusChange != null).focusNode!;
+    expect(readerFocus.hasFocus, isTrue);
+
+    // A real top-edge camera cutout is another obstruction, not another
+    // separator. It must not send the reader settings back to the left pane.
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(460, 0, 480, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(530, 0, 570, 30),
+        type: ui.DisplayFeatureType.cutout,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await tester.pump();
+    expect(tester.getRect(scaffold), const Rect.fromLTWH(480, 0, 720, 800));
+    await tester.tap(find.byTooltip('阅读设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final sheet = find.byType(BottomSheet);
+    expect(tester.getRect(sheet).left, greaterThanOrEqualTo(480));
+    expect(tester.getRect(sheet).right, lessThanOrEqualTo(1200));
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(sheet, findsNothing);
+    expect(readerFocus.hasFocus, isTrue);
+
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(0, 350, 1200, 350),
+        type: ui.DisplayFeatureType.fold,
+        state: ui.DisplayFeatureState.postureHalfOpened,
+      ),
+    ];
+    await tester.pump();
+    expect(tester.getRect(scaffold), const Rect.fromLTWH(0, 350, 1200, 450));
+    await tester.tap(find.textContaining('合成折叠读本'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final jump = find.widgetWithText(AlertDialog, '跳转到页码');
+    final jumpTitle = find.text('跳转到页码');
+    expect(tester.getRect(jumpTitle).top, greaterThanOrEqualTo(350));
+    await tester.enterText(
+      find.descendant(of: jump, matching: find.byType(TextField)),
+      '3',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '跳转'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(jump, findsNothing);
+    expect(readerFocus.hasFocus, isTrue);
+
+    await _pumpClocked(tester, services, const Duration(seconds: 3));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final endTitle = find.text('已经读到最后一页');
+    expect(tester.getRect(endTitle).top, greaterThanOrEqualTo(350));
+    await tester.tap(find.text('回到漫画第一页'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(endTitle, findsNothing);
+    expect(readerFocus.hasFocus, isTrue);
+
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(0, 350, 1200, 350),
+        type: ui.DisplayFeatureType.fold,
+        state: ui.DisplayFeatureState.postureFlat,
+      ),
+    ];
+    await tester.pump();
+    expect(tester.getRect(scaffold), const Rect.fromLTWH(0, 0, 1200, 800));
+
+    const firstVertical = ui.DisplayFeature(
+      bounds: Rect.fromLTRB(300, 0, 320, 800),
+      type: ui.DisplayFeatureType.hinge,
+      state: ui.DisplayFeatureState.unknown,
+    );
+    const secondVertical = ui.DisplayFeature(
+      bounds: Rect.fromLTRB(760, 0, 760, 800),
+      type: ui.DisplayFeatureType.fold,
+      state: ui.DisplayFeatureState.postureHalfOpened,
+    );
+    for (final separators in const [
+      [firstVertical, secondVertical],
+      [secondVertical, firstVertical, firstVertical],
+    ]) {
+      tester.view.displayFeatures = separators;
+      await tester.pump();
+      expect(tester.getRect(scaffold), const Rect.fromLTWH(320, 0, 440, 800));
+    }
+
+    const firstHorizontal = ui.DisplayFeature(
+      bounds: Rect.fromLTRB(0, 150, 1200, 170),
+      type: ui.DisplayFeatureType.hinge,
+      state: ui.DisplayFeatureState.unknown,
+    );
+    const secondHorizontal = ui.DisplayFeature(
+      bounds: Rect.fromLTRB(0, 540, 1200, 560),
+      type: ui.DisplayFeatureType.hinge,
+      state: ui.DisplayFeatureState.unknown,
+    );
+    const invalidEdge = ui.DisplayFeature(
+      bounds: Rect.fromLTRB(0, 0, 1200, 20),
+      type: ui.DisplayFeatureType.hinge,
+      state: ui.DisplayFeatureState.unknown,
+    );
+    for (final separators in const [
+      [firstHorizontal, secondHorizontal],
+      [invalidEdge, secondHorizontal, firstHorizontal],
+    ]) {
+      tester.view.displayFeatures = separators;
+      await tester.pump();
+      expect(tester.getRect(scaffold), const Rect.fromLTWH(0, 170, 1200, 370));
+    }
+
+    // Two vertical and one horizontal separators select an interior pane.
+    // Flutter's stock second split can pick a phantom cross-seam rectangle.
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(240, 0, 260, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(920, 0, 940, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(0, 210, 1200, 230),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await tester.pump();
+    const interior = Rect.fromLTRB(260, 230, 920, 800);
+    expect(tester.getRect(scaffold), interior);
+    final navigator = Navigator.of(tester.element(reader));
+    void expectInside(Finder item) {
+      final rect = tester.getRect(item);
+      expect(rect.left, greaterThanOrEqualTo(interior.left));
+      expect(rect.top, greaterThanOrEqualTo(interior.top));
+      expect(rect.right, lessThanOrEqualTo(interior.right));
+      expect(rect.bottom, lessThanOrEqualTo(interior.bottom));
+      expect(Navigator.of(tester.element(item)), same(navigator));
+    }
+
+    await tester.tap(find.byTooltip('阅读设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expectInside(find.byType(BottomSheet));
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(readerFocus.hasFocus, isTrue);
+
+    await tester.tap(find.textContaining('合成折叠读本'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expectInside(find.text('跳转到页码'));
+    final pageInput = find.descendant(
+      of: find.widgetWithText(AlertDialog, '跳转到页码'),
+      matching: find.byType(TextField),
+    );
+    expectInside(pageInput);
+    await tester.enterText(pageInput, '3');
+    await tester.tap(find.widgetWithText(FilledButton, '跳转'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await _pumpClocked(tester, services, const Duration(seconds: 3));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expectInside(find.text('已经读到最后一页'));
+    await tester.tap(find.text('回到漫画第一页'));
+    await pumpReaderModalFrames();
+    expect(readerFocus.hasFocus, isTrue);
+
+    // Long-press uses the Reader's real secondary menu and old action values.
+    await tester.longPressAt(const Offset(330, 380));
+    await pumpReaderModalFrames();
+    final settingsItem = find.widgetWithText(PopupMenuItem<String>, '阅读设置');
+    expectInside(settingsItem);
+    expectInside(find.text('界面旋转'));
+    await tester.tap(settingsItem);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(settingsItem, findsNothing);
+    expectInside(find.byType(BottomSheet));
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(readerFocus.hasFocus, isTrue);
+    expect(tester.state(reader), same(readerState));
+    expect(services.count('openSession'), 1);
+
+
+
+    // Losing the private pane is not an ordinary "close the Reader" action.
+    // Keep a different top Dialog and the underlying real Reader intact.
+    final knownHinges = tester.view.displayFeatures;
+    Future<void> invalidateUnderAnotherDialog(
+      Finder content,
+      String foreground,
+    ) async {
+      final owned = ModalRoute.of(tester.element(content))!;
+      final neighbor = DialogRoute<void>(
+        context: tester.element(reader),
+        builder: (_) => AlertDialog(title: Text(foreground)),
+      );
+      unawaited(navigator.push(neighbor));
+      await pumpReaderModalFrames();
+      tester.view.displayFeatures = const [];
+      await pumpReaderModalFrames();
+      expect(owned.isActive, isFalse);
+      expect(neighbor.isCurrent, isTrue);
+      expect(find.text(foreground), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await pumpReaderModalFrames();
+      expect(tester.state(reader), same(readerState));
+      expect(readerFocus.hasFocus, isTrue);
+      tester.view.displayFeatures = knownHinges;
+      await pumpReaderModalFrames();
+    }
+
+    await tester.tap(find.textContaining('合成折叠读本'));
+    await pumpReaderModalFrames();
+    final readWrites = services.count('recordRead');
+    await invalidateUnderAnotherDialog(
+      find.text('跳转到页码'),
+      '跳页上方的独立对话框',
+    );
+    expect(services.count('recordRead'), readWrites);
+
+    await tester.tap(find.textContaining('合成折叠读本'));
+    await pumpReaderModalFrames();
+    await tester.enterText(pageInput, '3');
+    await tester.tap(find.widgetWithText(FilledButton, '跳转'));
+    await pumpReaderModalFrames();
+    await _pumpClocked(tester, services, const Duration(seconds: 3));
+    await pumpReaderModalFrames();
+    await invalidateUnderAnotherDialog(
+      find.text('已经读到最后一页'),
+      '读完提示上方的独立对话框',
+    );
+    expect(services.count('pickRandomBook'), 0);
+    expect(_readerPageIndex(tester, 3), 2);
+
+
+    // The Reader stays mounted, but its selected candidate arrives while an
+    // unrelated dialog owns the Navigator. It may neither dismiss that route
+    // nor open a book, and the Reader's own idle clock must recover on return.
+    final priorLastPage = _readerPageIndex(tester, 3);
+    expect(priorLastPage, 2);
+    Future<void> jumpForPendingPick(String page) async {
+      await tester.tap(find.textContaining('合成折叠读本'));
+      await pumpReaderModalFrames();
+      await tester.enterText(pageInput, page);
+      await tester.tap(find.widgetWithText(FilledButton, '跳转'));
+      await pumpReaderModalFrames();
+    }
+    await jumpForPendingPick('1');
+    await jumpForPendingPick('3');
+    await _pumpClocked(tester, services, const Duration(seconds: 3));
+    await pumpReaderModalFrames();
+    final pendingPick = Completer<RandomReadCandidate?>();
+    services.pendingRandomRead = pendingPick;
+    await tester.tap(find.text('再随机一本'));
+    await pumpReaderModalFrames();
+    expect(services.count('pickRandomBook'), 1);
+    final covering = DialogRoute<void>(
+      context: tester.element(reader),
+      builder: (_) => const AlertDialog(title: Text('候选读取时另开的对话框')),
+    );
+    unawaited(navigator.push(covering));
+    await pumpReaderModalFrames();
+    pendingPick.complete(RandomReadCandidate(
+      bookKey: 'isolated-late-fold-candidate',
+      source: source,
+      path: 'isolated_late_fold_candidate.cbz',
+      title: '绝不真正打开的候选',
+    ));
+    await pumpReaderModalFrames();
+    expect(covering.isCurrent, isTrue);
+    expect(find.text('候选读取时另开的对话框'), findsOneWidget);
+    expect(services.count('openRandomCandidate'), 0);
+    expect(services.openedRandomCandidates, isEmpty);
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(tester.state(reader), same(readerState));
+    expect(readerFocus.hasFocus, isTrue);
+    expect(find.byTooltip('阅读设置'), findsOneWidget);
+    await _pumpClocked(tester, services, const Duration(milliseconds: 3200));
+    await pumpReaderModalFrames();
+    expect(find.byTooltip('阅读设置'), findsNothing);
+    await tester.tapAt(const Offset(330, 380));
+    await pumpReaderModalFrames();
+    expect(find.byTooltip('阅读设置'), findsOneWidget);
+
+
+    // A valid read completion also must not hide an existing message or
+    // enqueue a transient "choosing" message behind it. The fake consumes
+    // the selected candidate without opening any real path.
+    await jumpForPendingPick('1');
+    await jumpForPendingPick('3');
+    await _pumpClocked(tester, services, const Duration(seconds: 3));
+    await pumpReaderModalFrames();
+    final validPick = Completer<RandomReadCandidate?>();
+    services.pendingRandomRead = validPick;
+    final readerMessenger = ScaffoldMessenger.of(tester.element(reader));
+    readerMessenger.showSnackBar(const SnackBar(
+      content: Text('较早的独立提示 A'),
+      duration: Duration(seconds: 20),
+    ));
+    await pumpReaderModalFrames();
+    await tester.tap(find.text('再随机一本'));
+    await pumpReaderModalFrames();
+    expect(services.count('pickRandomBook'), 2);
+    expect(find.text('较早的独立提示 A'), findsOneWidget);
+    expect(find.text('正在挑选下一本漫画…'), findsNothing);
+
+    final usableCandidate = RandomReadCandidate(
+      bookKey: 'isolated-usable-fold-candidate',
+      source: source,
+      path: 'isolated_usable_fold_candidate.cbz',
+      title: '合成有效候选',
+    );
+    validPick.complete(usableCandidate);
+    await pumpReaderModalFrames();
+    expect(services.openedRandomCandidates, [usableCandidate]);
+    expect(find.text('较早的独立提示 A'), findsOneWidget);
+    expect(find.text('正在挑选下一本漫画…'), findsNothing);
+    readerMessenger.hideCurrentSnackBar();
+    await pumpReaderModalFrames();
+    expect(find.text('较早的独立提示 A'), findsNothing);
+    expect(find.text('正在挑选下一本漫画…'), findsNothing);
+
+
+    // Stock jump and finish dialogs begin with ordinary Android layout.
+    // After the confirmed fold, only an actually misplaced old dialog is
+    // retired. In particular finish's retirement is not a user "exit".
+    tester.view.displayFeatures = const [];
+    await pumpReaderModalFrames();
+    final beforeStockJump = _readerPageIndex(tester, 3);
+    await tester.tap(find.textContaining('合成折叠读本'));
+    await pumpReaderModalFrames();
+    final stockJump = ModalRoute.of(tester.element(find.text('跳转到页码')))!;
+    await tester.enterText(pageInput, '2');
+    tester.view.displayFeatures = knownHinges;
+    await pumpReaderModalFrames();
+    expect(stockJump.isActive, isFalse);
+    expect(find.text('跳转到页码'), findsNothing);
+    expect(_readerPageIndex(tester, 3), beforeStockJump);
+
+    await tester.tap(find.textContaining('合成折叠读本'));
+    await pumpReaderModalFrames();
+    expectInside(find.text('跳转到页码'));
+    await tester.tap(find.text('取消'));
+    await pumpReaderModalFrames();
+
+    tester.view.displayFeatures = const [];
+    await pumpReaderModalFrames();
+    await jumpForPendingPick('1');
+    await jumpForPendingPick('3');
+    await _pumpClocked(tester, services, const Duration(seconds: 3));
+    await pumpReaderModalFrames();
+    final stockEnd = ModalRoute.of(tester.element(find.text('已经读到最后一页')))!;
+    final dialogAboveStock = DialogRoute<void>(
+      context: tester.element(reader),
+      builder: (_) => const AlertDialog(title: Text('stock 读完提示上方的对话框')),
+    );
+    unawaited(navigator.push(dialogAboveStock));
+    await pumpReaderModalFrames();
+    tester.view.displayFeatures = knownHinges;
+    await pumpReaderModalFrames();
+    expect(dialogAboveStock.isCurrent, isTrue);
+    expect(stockEnd.isActive, isTrue);
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(stockEnd.isActive, isFalse);
+    expect(tester.state(reader), same(readerState));
+    expect(_readerPageIndex(tester, 3), 2);
+    expect(services.count('closeBook'), 0);
+    expect(services.count('pickRandomBook'), 2);
+
+
+    // The managed stock prompt is an owner too: a real non-null candidate
+    // may arrive after a different dialog has taken the Navigator.
+    tester.view.displayFeatures = const [];
+    await pumpReaderModalFrames();
+    await jumpForPendingPick('1');
+    await jumpForPendingPick('3');
+    await _pumpClocked(tester, services, const Duration(seconds: 3));
+    await pumpReaderModalFrames();
+    final stockPick = Completer<RandomReadCandidate?>();
+    services.pendingRandomRead = stockPick;
+    await tester.tap(find.text('再随机一本'));
+    await pumpReaderModalFrames();
+    expect(services.count('pickRandomBook'), 3);
+    final priorOpened = services.openedRandomCandidates.length;
+    final aboveStockPick = DialogRoute<void>(
+      context: tester.element(reader),
+      builder: (_) => const AlertDialog(title: Text('stock 随机等待中的新对话框')),
+    );
+    unawaited(navigator.push(aboveStockPick));
+    await pumpReaderModalFrames();
+    stockPick.complete(RandomReadCandidate(
+      bookKey: 'isolated-stock-late-candidate',
+      source: source,
+      path: 'isolated_stock_late_candidate.cbz',
+      title: '不能打开的旧候选',
+    ));
+    await pumpReaderModalFrames();
+    expect(aboveStockPick.isCurrent, isTrue);
+    expect(find.text('stock 随机等待中的新对话框'), findsOneWidget);
+    expect(services.openedRandomCandidates.length, priorOpened);
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(tester.state(reader), same(readerState));
+    tester.view.displayFeatures = knownHinges;
+    await pumpReaderModalFrames();
+
+
+    // Preserve the real stock mouse menu's Escape and ordinary action flow
+    // before any fold, then keep its exact route on single-hinge geometry.
+    tester.view.displayFeatures = const [];
+    await pumpReaderModalFrames();
+    Future<ModalRoute<dynamic>> openMouseMenuAt(Offset where) async {
+      await tester.tapAt(
+        where,
+        buttons: kSecondaryMouseButton,
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      await pumpReaderModalFrames();
+      expect(settingsItem, findsOneWidget);
+      return ModalRoute.of(tester.element(settingsItem))!;
+    }
+    final escapeStockMenu = await openMouseMenuAt(const Offset(530, 390));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpReaderModalFrames();
+    expect(escapeStockMenu.isActive, isFalse);
+    expect(find.byType(BottomSheet), findsNothing);
+
+    final stockSelection = await openMouseMenuAt(const Offset(530, 390));
+    await tester.tap(settingsItem);
+    await pumpReaderModalFrames();
+    expect(stockSelection.isActive, isFalse);
+    expect(find.byType(BottomSheet), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(tester.state(reader), same(readerState));
+
+    final observedStockMenu = await openMouseMenuAt(const Offset(530, 390));
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(400, 0, 420, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await pumpReaderModalFrames();
+    expect(observedStockMenu.isCurrent, isTrue);
+    expect(ModalRoute.of(tester.element(settingsItem)), same(observedStockMenu));
+    final stockMenuNeighbor = DialogRoute<void>(
+      context: tester.element(reader),
+      builder: (_) => const AlertDialog(title: Text('旧菜单上方的独立对话框')),
+    );
+    unawaited(navigator.push(stockMenuNeighbor));
+    await pumpReaderModalFrames();
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(400, 0, 420, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(660, 0, 680, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await pumpReaderModalFrames();
+    expect(stockMenuNeighbor.isCurrent, isTrue);
+    expect(observedStockMenu.isActive, isTrue);
+    expect(find.text('旧菜单上方的独立对话框'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(observedStockMenu.isActive, isFalse);
+    expect(settingsItem, findsNothing);
+    expect(tester.getRect(scaffold), const Rect.fromLTRB(680, 0, 1200, 800));
+    expect(tester.state(reader), same(readerState));
+    expect(services.count('openSession'), 1);
+
+    final reopenedPaneMenu = await openMouseMenuAt(const Offset(900, 390));
+    expect(tester.getRect(settingsItem).left, greaterThanOrEqualTo(680));
+    await tester.tap(settingsItem);
+    await pumpReaderModalFrames();
+    expect(reopenedPaneMenu.isActive, isFalse);
+    final rightSheet = find.byType(BottomSheet);
+    expect(tester.getRect(rightSheet).left, greaterThanOrEqualTo(680));
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    tester.view.displayFeatures = knownHinges;
+    await pumpReaderModalFrames();
+
+    final menuSemantics = find.byWidgetPredicate(
+      (widget) => widget is Semantics &&
+          widget.properties.role == ui.SemanticsRole.menu &&
+          widget.properties.scopesRoute == true &&
+          widget.explicitChildNodes,
+    );
+    Future<void> openPaneMenu(Offset trigger) async {
+      await tester.longPressAt(trigger);
+      await pumpReaderModalFrames();
+      expect(menuSemantics, findsOneWidget);
+      expect(settingsItem, findsOneWidget);
+    }
+
+    // Stock alignment grows toward the edge with more space. The same
+    // equidistant trigger grows left in RTL, without moving the Reader.
+    await openPaneMenu(const Offset(890, 390));
+    expect(tester.getRect(menuSemantics).right, closeTo(890, 1));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpReaderModalFrames();
+    expect(menuSemantics, findsNothing);
+    expect(readerFocus.hasFocus, isTrue);
+
+    await openPaneMenu(const Offset(590, 390));
+    expect(tester.getRect(menuSemantics).left, closeTo(590, 1));
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    direction.value = TextDirection.rtl;
+    await pumpReaderModalFrames();
+    await openPaneMenu(const Offset(590, 390));
+    expect(tester.getRect(menuSemantics).right, closeTo(590, 1));
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    direction.value = TextDirection.ltr;
+    await pumpReaderModalFrames();
+
+    await openPaneMenu(const Offset(330, 380));
+    final menuRoute = ModalRoute.of(tester.element(menuSemantics));
+    final menuTopLeft = tester.getTopLeft(menuSemantics);
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(260, 0, 280, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(920, 0, 940, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(0, 250, 1200, 270),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await pumpReaderModalFrames();
+    expect(tester.getRect(scaffold), const Rect.fromLTRB(280, 270, 920, 800));
+    expect(ModalRoute.of(tester.element(menuSemantics)), same(menuRoute));
+    expect(tester.getTopLeft(menuSemantics), menuTopLeft);
+
+    // Losing verified multi-pane geometry removes only this menu. A separate
+    // dialog pushed above the menu is not popped, selected, or replaced.
+    final topDialog = DialogRoute<void>(
+      context: tester.element(reader),
+      builder: (_) => const AlertDialog(title: Text('独立上层弹窗')),
+    );
+    unawaited(navigator.push(topDialog));
+    await pumpReaderModalFrames();
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(460, 0, 480, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await pumpReaderModalFrames();
+    expect(menuRoute?.isActive, isFalse);
+    expect(topDialog.isCurrent, isTrue);
+    expect(find.text('独立上层弹窗'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(readerFocus.hasFocus, isTrue);
+    expect(tester.state(reader), same(readerState));
+    expect(services.count('openSession'), 1);
+
+    // Auto phone, even with reported hinge geometry, keeps the original route.
+    tester.view.display.size = const Size(450, 900);
+    tester.view.physicalSize = const Size(450, 900);
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(215, 0, 235, 900),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await tester.pump();
+    expect(tester.getRect(scaffold), const Rect.fromLTWH(0, 0, 450, 900));
+    expect(tester.state(reader), same(readerState));
+    expect(services.count('openSession'), 1);
+    expect(services.count('closeBook'), 0);
+    expect(tester.takeException(), isNull);
+
+    // Even without a display metric change, removing the exact owner Reader
+    // disposes its menu without removing a separate successor route.
+    tester.view.display.size = const Size(1200, 800);
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.displayFeatures = const [
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(240, 0, 260, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+      ui.DisplayFeature(
+        bounds: Rect.fromLTRB(920, 0, 940, 800),
+        type: ui.DisplayFeatureType.hinge,
+        state: ui.DisplayFeatureState.unknown,
+      ),
+    ];
+    await pumpReaderModalFrames();
+    await openPaneMenu(const Offset(330, 380));
+    final ownerRoute = ModalRoute.of(tester.element(reader))!;
+    final detachedMenu = ModalRoute.of(tester.element(menuSemantics))!;
+    final successor = MaterialPageRoute<void>(
+      builder: (_) => const Scaffold(body: Text('新的独立页面')),
+    );
+    unawaited(navigator.push(successor));
+    await pumpReaderModalFrames();
+    navigator.removeRoute(ownerRoute);
+    await pumpReaderModalFrames();
+    expect(detachedMenu.isActive, isFalse);
+    expect(successor.isCurrent, isTrue);
+    expect(find.text('新的独立页面'), findsOneWidget);
+
+
+    final settingsServices = _FakeReaderPageServices(png)..reportImageFolder = true;
+    unawaited(navigator.push(adaptiveReaderRoute(
+      builder: (_) => ReaderPage(
+        path: 'isolated_fold_settings_owner.cbz',
+        title: '设置浮层所有者',
+        source: source,
+        skipAiCache: true,
+        services: settingsServices,
+      ),
+    )));
+    for (var frame = 0; frame < 10; frame++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    await pumpReaderModalFrames();
+    final settingsOwner = ModalRoute.of(tester.element(reader))!;
+    await tester.tap(find.byTooltip('阅读设置'));
+    await pumpReaderModalFrames();
+    final oldSheet = ModalRoute.of(tester.element(find.byType(BottomSheet)))!;
+    final unrelated = DialogRoute<void>(
+      context: tester.element(reader),
+      builder: (_) => const AlertDialog(title: Text('阅读设置上方的新对话框')),
+    );
+    unawaited(navigator.push(unrelated));
+    await pumpReaderModalFrames();
+    navigator.removeRoute(settingsOwner);
+    await pumpReaderModalFrames();
+    expect(oldSheet.isActive, isFalse);
+    expect(unrelated.isCurrent, isTrue);
+    expect(find.text('阅读设置上方的新对话框'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await pumpReaderModalFrames();
+    expect(successor.isCurrent, isTrue);
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  }));
+
+
+  testWidgets('managed stock jump loses exact Reader and retained reopen owner', (
+    tester,
+  ) => _withReaderTestPlatform(TargetPlatform.android, () async {
+    final settings = LibraryStore.instance.settings;
+    final previousMode = settings.tabletLayout;
+    settings.tabletLayout = 'auto';
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.display.size = const Size(1200, 800);
+    addTearDown(() {
+      tester.view.reset();
+      tester.view.display.reset();
+      settings.tabletLayout = previousMode;
+    });
+
+    late Uint8List png;
+    await tester.runAsync(() async {
+      png = await _fakePng();
+    });
+    final services = _FakeReaderPageServices(png)
+      ..reportImageFolder = true
+      ..openSessionError = StateError('合成首次打开失败');
+    final source = BookSource(id: 'stock-reopen', type: 'local', name: '合成换代源');
+    late BuildContext parent;
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(builder: (context) {
+        parent = context;
+        return const Scaffold(body: Text('父页面'));
+      }),
+    ));
+    final navigator = Navigator.of(parent);
+    unawaited(navigator.push(adaptiveReaderRoute(
+      builder: (_) => ReaderPage(
+        path: 'isolated_stock_reopen.cbz',
+        title: '合成换代读本',
+        source: source,
+        skipAiCache: true,
+        services: services,
+      ),
+    )));
+    await _pumpReaderTestRouteFrames(tester);
+
+    final retry = find.ancestor(
+      of: find.text('重新打开'),
+      matching: find.byWidgetPredicate((widget) => widget is FilledButton),
+    );
+    final reopen = tester.widget<FilledButton>(retry).onPressed!;
+    services.openSessionError = null;
+    await tester.tap(find.text('重新打开'));
+    await _pumpReaderTestRouteFrames(tester);
+    final reader = find.byType(ReaderPage);
+    final sameReader = tester.state(reader);
+    expect(services.count('openSession'), 2);
+
+    Future<(ModalRoute<dynamic>, ValueChanged<String>)> stockJump() async {
+      await tester.tap(find.textContaining('合成换代读本'));
+      await _pumpReaderTestRouteFrames(tester);
+      final input = find.descendant(
+        of: find.widgetWithText(AlertDialog, '跳转到页码'),
+        matching: find.byType(TextField),
+      );
+      return (
+        ModalRoute.of(tester.element(input))!,
+        tester.widget<TextField>(input).onSubmitted!,
+      );
+    }
+
+    final (oldJump, oldIme) = await stockJump();
+    // Invoke the real retained retry callback, not a private test seam,
+    // then model an IME callback already queued by that old dialog.
+    reopen();
+    oldIme('3');
+    final aboveReopen = DialogRoute<void>(
+      context: parent,
+      builder: (_) => const AlertDialog(title: Text('换代后的独立路由')),
+    );
+    unawaited(navigator.push(aboveReopen));
+    await _pumpReaderTestRouteFrames(tester);
+    expect(aboveReopen.isCurrent, isTrue);
+    expect(oldJump.isActive, isFalse);
+    expect(services.count('openSession'), 3);
+    expect(services.recordedPages, isNot(contains(2)));
+    await tester.binding.handlePopRoute();
+    await _pumpReaderTestRouteFrames(tester);
+    expect(tester.state(reader), same(sameReader));
+    expect(_readerPageIndex(tester, 3), 0);
+
+    final (orphan, orphanIme) = await stockJump();
+    final readerRoute = ModalRoute.of(tester.element(reader))!;
+    navigator.removeRoute(readerRoute);
+    orphanIme('3');
+    final aboveRemoval = DialogRoute<void>(
+      context: parent,
+      builder: (_) => const AlertDialog(title: Text('移除阅读器后的独立路由')),
+    );
+    unawaited(navigator.push(aboveRemoval));
+    await _pumpReaderTestRouteFrames(tester);
+    expect(aboveRemoval.isCurrent, isTrue);
+    expect(orphan.isActive, isFalse);
+    expect(services.recordedPages, isNot(contains(2)));
+    await tester.binding.handlePopRoute();
+    await _pumpReaderTestRouteFrames(tester);
+    expect(find.text('父页面'), findsOneWidget);
+    expect(find.byType(ReaderPage), findsNothing);
+    expect(tester.takeException(), isNull);
+  }));
+
+  testWidgets('Windows reader fullscreen keeps modal Escape and route ownership', (
+    tester,
+  ) => _withReaderTestPlatform(TargetPlatform.windows, () async {
+    late Uint8List png;
+    await tester.runAsync(() async {
+      png = await _fakePng();
+    });
+    final services = _FakeFullscreenServices(png)..reportImageFolder = true;
+    addTearDown(services.events.close);
+    services.appSettings.readMode = ReadMode.comic;
+    services.appSettings.keys.forward = LogicalKeyboardKey.escape.keyId;
+    services.appSettings.keys.back = LogicalKeyboardKey.f11.keyId;
+    final source = BookSource(id: 'fullscreen-test', type: 'local', name: '合成');
+    await _pumpParentAndReader(
+      tester,
+      ReaderPage(
+        path: 'fullscreen_fixture.cbz',
+        title: 'fullscreen fixture',
+        source: source,
+        services: services,
+        skipAiCache: true,
+      ),
+    );
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    final reader = find.byType(ReaderPage);
+    final original = tester.state(reader);
+    expect(find.byTooltip('进入全屏'), findsOneWidget);
+    expect(_readerPageIndex(tester, 3), 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(_readerPageIndex(tester, 3), 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(_readerPageIndex(tester, 3), 0);
+    expect(services.requests, isEmpty);
+    await tester.tap(find.byTooltip('进入全屏'));
+    await tester.pump();
+    expect(services.requests, [true]);
+    expect(find.byTooltip('退出全屏'), findsOneWidget);
+
+    await tester.tap(find.textContaining('fullscreen fixture'));
+    await _pumpReaderTestRouteFrames(tester);
+    expect(find.text('跳转到页码'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await _pumpReaderTestRouteFrames(tester);
+    expect(find.text('跳转到页码'), findsNothing);
+    expect(services.requests, [true]);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(services.requests, [true, false]);
+    expect(_readerPageIndex(tester, 3), 0);
+    expect(find.byTooltip('进入全屏'), findsOneWidget);
+    expect(tester.state(reader), same(original));
+    expect(services.count('openSession'), 1);
+
+    services.programmed.addAll([
+      ReaderFullscreenState.restorePending,
+      ReaderFullscreenState.restorePending,
+    ]);
+    await tester.tap(find.byTooltip('进入全屏'));
+    await tester.pump();
+    expect(find.byTooltip('恢复窗口'), findsOneWidget);
+    expect(find.byTooltip('退出全屏'), findsNothing);
+    final owner = services.owner!;
+    // A pending restore may never have entered fullscreen. Old Escape and
+    // F11 bindings still navigate the book, instead of touching the window.
+    expect(_readerPageIndex(tester, 3), 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(_readerPageIndex(tester, 3), 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(_readerPageIndex(tester, 3), 0);
+    expect(find.byTooltip('恢复窗口'), findsOneWidget);
+    expect(services.requests, [true, false, true]);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(services.requests, [true, false, true]); // no background retry
+    await tester.tap(find.byTooltip('恢复窗口'));
+    await tester.pump();
+    expect(find.byTooltip('恢复窗口'), findsOneWidget);
+    await tester.tap(find.byTooltip('恢复窗口'));
+    await tester.pump();
+    expect(find.byTooltip('进入全屏'), findsOneWidget);
+
+    // A former route may abandon its snapshot after this Reader saw normal.
+    // Its first Enter response reports only recovery; no implicit second call.
+    services.programmed.add(ReaderFullscreenState.normal);
+    await tester.tap(find.byTooltip('进入全屏'));
+    await tester.pump();
+    expect(find.byTooltip('进入全屏'), findsOneWidget);
+    expect(services.requests, [true, false, true, false, false, true]);
+
+    await tester.tap(find.byTooltip('进入全屏'));
+    await tester.pump();
+    services.emit('unrelated-reader', ReaderFullscreenState.normal, ++services.revision);
+    services.emit(owner, ReaderFullscreenState.normal, 1);
+    await tester.pump();
+    expect(find.byTooltip('退出全屏'), findsOneWidget);
+    services.emit(owner, ReaderFullscreenState.restorePending, ++services.revision);
+    await tester.pump();
+    expect(find.byTooltip('恢复窗口'), findsOneWidget);
+
+    Navigator.of(tester.element(reader)).pop();
+    await _pumpReaderTestRouteFrames(tester);
+    expect(services.requests, [true, false, true, false, false, true, true]);
+    expect(services.releases, [owner]);
+    expect(find.byType(ReaderPage), findsNothing);
+    expect(services.count('openSession'), 1);
+  }));
+
+
+  testWidgets('unassigned Windows F11 toggles fullscreen only on the active Reader', (
+    tester,
+  ) => _withReaderTestPlatform(TargetPlatform.windows, () async {
+    late Uint8List png;
+    await tester.runAsync(() async {
+      png = await _fakePng();
+    });
+    final services = _FakeFullscreenServices(png)..reportImageFolder = true;
+    addTearDown(services.events.close);
+    final source = BookSource(id: 'f11-unassigned', type: 'local', name: '合成');
+    await _pumpParentAndReader(
+      tester,
+      ReaderPage(
+        path: 'free_f11_fixture.cbz',
+        title: 'free F11 fixture',
+        source: source,
+        services: services,
+        skipAiCache: true,
+      ),
+    );
+    for (var frame = 0; frame < 10; frame++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    final reader = find.byType(ReaderPage);
+    final original = tester.state(reader);
+    expect(find.byTooltip('进入全屏'), findsOneWidget);
+    expect(_readerPageIndex(tester, 3), 0);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(services.requests, isEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+    await tester.pump();
+    expect(services.requests, [true]);
+    expect(find.byTooltip('退出全屏'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+    await tester.pump();
+    expect(services.requests, [true, false]);
+    expect(find.byTooltip('进入全屏'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+    await tester.pump();
+    expect(services.requests, [true, false, true]);
+    await tester.tap(find.textContaining('free F11 fixture'));
+    await _pumpReaderTestRouteFrames(tester);
+    expect(find.text('跳转到页码'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+    await tester.pump();
+    expect(services.requests, [true, false, true]);
+    expect(find.text('跳转到页码'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await _pumpReaderTestRouteFrames(tester);
+    expect(find.text('跳转到页码'), findsNothing);
+    expect(services.requests, [true, false, true]);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(services.requests, [true, false, true, false]);
+    expect(_readerPageIndex(tester, 3), 0);
+
+    services.programmed.add(ReaderFullscreenState.restorePending);
+    await tester.tap(find.byTooltip('进入全屏'));
+    await tester.pump();
+    expect(find.byTooltip('恢复窗口'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+    await tester.pump();
+    expect(services.requests, [true, false, true, false, true]);
+    expect(find.byTooltip('恢复窗口'), findsOneWidget);
+    expect(tester.state(reader), same(original));
+    expect(services.count('openSession'), 1);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  }));
+
   testWidgets(
     'actual ReaderPage opens with isolated PNG bytes and no production effects',
     (tester) async {

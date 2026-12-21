@@ -189,6 +189,12 @@ class LibraryStore extends ChangeNotifier {
   Completer<void>? _loadsIdle;
   Object? _lastSaveError;
 
+  /// Whether an initial load attempt has finished.
+  bool get loaded => _loaded;
+
+  @visibleForTesting
+  void debugSetLoaded(bool value) => _loaded = value;
+
   /// 最近一次持久化失败的原因（无失败为 null）。供 UI 观测。
   Object? get lastSaveError => _lastSaveError;
 

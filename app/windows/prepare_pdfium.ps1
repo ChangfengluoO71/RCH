@@ -36,8 +36,15 @@ try {
         throw "PDFium archive hash mismatch for $release. Expected $expectedSha256, received $actualSha256."
     }
 
-    $tar = Get-Command tar.exe -ErrorAction Stop
-    & $tar.Source -xzf $archivePath -C $extractPath
+    # Prefer Windows' built-in bsdtar. A caller's PATH may otherwise resolve
+    # Git Bash/MSYS tar.exe, which cannot extract this Windows path reliably.
+    $windowsTar = Join-Path $env:SystemRoot 'System32/tar.exe'
+    $tar = if (Test-Path -LiteralPath $windowsTar) {
+        Get-Item -LiteralPath $windowsTar
+    } else {
+        Get-Command tar.exe -ErrorAction Stop
+    }
+    & $tar.FullName -xzf $archivePath -C $extractPath
     if ($LASTEXITCODE -ne 0) {
         throw "Could not extract PDFium archive (tar exit code $LASTEXITCODE)."
     }

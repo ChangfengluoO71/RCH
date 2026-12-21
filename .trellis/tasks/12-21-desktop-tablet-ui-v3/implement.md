@@ -14,3 +14,8 @@
 - 移植 UI QA 的 4 个测试文件；`reader_chrome_visibility_test.dart` 49 项（含折轴/全屏/F11）、`home_source_browser_*` 与 `tablet_layout_test.dart` 全部通过。
 - `flutter analyze --no-pub` 无问题；目标 Flutter 测试合计新增覆盖 49 + 52 + 11 + 14 项通过。
 - 未完成：Windows 原生构建因既有 `prepare_pdfium.ps1` 下载/解压失败未编译（154s 中止）；空库 onboarding、性能采样、实体平板/折叠与细边框验收仍待。
+
+## 2026-12-21 第三段：空库引导与 Windows 构建修复
+
+- 补上空库“添加本地书源”引导：`LibraryStore.loaded` 暴露，Windows/Android 平板在 loaded、无 sources/records、目录树已加载且无错误/设备时显示 CTA，打开 `AddSourceDialog(initialType: 'local')`；新增对应回归（`adaptive_desktop_tablet_ui_test.dart` 15 项）。
+- 修复 `prepare_pdfium.ps1` 在 Git Bash 环境下 `tar.exe` 解析到 MSYS tar 导致解压失败的问题：优先使用 `%SystemRoot%\System32	ar.exe`；PDFium 已准备成功，`flutter build windows --debug --no-pub` 构建成功（RCH.exe）。

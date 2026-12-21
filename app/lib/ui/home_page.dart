@@ -136,6 +136,7 @@ class _HomePageState extends State<HomePage> {
   late final Listenable _tagManagerListenable;
   bool _randomPicking = false;
   bool _refreshingSources = false;
+  bool _openingFreshLocalSource = false;
 
   /// 阅读统计当前维度（漫画/系列/标签/作者/类别）。
   String _statsDim = '漫画';
@@ -1486,6 +1487,59 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  bool _canPresentFreshLocalSource(BuildContext context) =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.windows ||
+          (defaultTargetPlatform == TargetPlatform.android &&
+              resolveLayoutProfile(context).tablet)) &&
+      _section == 'recent' &&
+      !_globalMode &&
+      !_refreshingSources &&
+      _textSearch.trim().isEmpty &&
+      _tagDraft.trim().isEmpty &&
+      _tags.isEmpty &&
+      LibraryStore.instance.loaded &&
+      LibraryStore.instance.sources.isEmpty &&
+      LibraryStore.instance.recent.isEmpty &&
+      LibraryCatalogStore.instance.loaded &&
+      LibraryCatalogStore.instance.loadError == null &&
+      LibraryCatalogStore.instance.devices.isEmpty;
+
+  Widget _withFreshLocalSourceOffer(Widget Function() fallback) {
+    if (!_canPresentFreshLocalSource(context)) return fallback();
+    return ListenableBuilder(
+      listenable: LibraryCatalogStore.instance,
+      builder: (context, _) {
+        if (!_canPresentFreshLocalSource(context)) return fallback();
+        return _buildCompactEmptyState(
+          icon: Icons.create_new_folder_outlined,
+          title: '还没有书源',
+          message: '添加本地漫画文件夹，开始建立书库。',
+          actionLabel: '添加本地书源',
+          onAction: () => unawaited(_openFreshLocalSource()),
+        );
+      },
+    );
+  }
+
+  Future<void> _openFreshLocalSource() async {
+    if (!mounted ||
+        _openingFreshLocalSource ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        !_canPresentFreshLocalSource(context)) {
+      return;
+    }
+    _openingFreshLocalSource = true;
+    try {
+      await showRchDialog<void>(
+        context: context,
+        builder: (_) => const AddSourceDialog(initialType: 'local'),
+      );
+    } finally {
+      _openingFreshLocalSource = false;
+    }
+  }
+
   Widget _buildCompactRecentResults(List<ReadRecord> records) {
     final filtersActive =
         _compactRecentSearchOpen &&
@@ -1830,12 +1884,14 @@ class _HomePageState extends State<HomePage> {
           ),
         Expanded(
           child: list.isEmpty
-              ? Center(
-                  child: Text(
-                    '当前列表暂无记录\n可点“随机一本”从已索引书库阅读',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ? _withFreshLocalSourceOffer(
+                  () => Center(
+                    child: Text(
+                      '当前列表暂无记录\n可点“随机一本”从已索引书库阅读',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 )

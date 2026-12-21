@@ -1,4 +1,7 @@
+import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_store.dart';
+import 'package:app/store/models.dart';
+import 'package:app/src/rust/api/library.dart' as frb;
 import 'package:app/ui/adaptive_library_shell.dart';
 import 'package:app/ui/adaptive_search_scope.dart';
 import 'package:app/ui/common.dart';
@@ -351,6 +354,71 @@ void main() {
       expect(find.text('最近阅读'), findsWidgets);
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   });
+
+  testWidgets('Windows empty library offers adding a local source', (
+    tester,
+  ) async {
+    final store = LibraryStore.instance;
+    final originalSources = List<BookSource>.of(store.sources);
+    final originalRecords = Map<String, ReadRecord>.of(store.records);
+    final originalMetas = Map<String, BookMeta>.of(store.metas);
+    final originalLoaded = store.loaded;
+    final catalog = LibraryCatalogStore.instance;
+    final originalDevices = List<frb.SourceTreeNodeDto>.of(catalog.devices);
+    final originalCatalogLoaded = catalog.loaded;
+    final originalCatalogError = catalog.loadError;
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      store.sources
+        ..clear()
+        ..addAll(originalSources);
+      store.records
+        ..clear()
+        ..addAll(originalRecords);
+      store.metas
+        ..clear()
+        ..addAll(originalMetas);
+      store.debugSetLoaded(originalLoaded);
+      store.notifyListeners();
+      catalog.devices = originalDevices;
+      catalog.loaded = originalCatalogLoaded;
+      catalog.loadError = originalCatalogError;
+      catalog.notifyListeners();
+      tester.view.reset();
+      tester.view.display.reset();
+    });
+
+    store.sources.clear();
+    store.records.clear();
+    store.metas.clear();
+    store.debugSetLoaded(true);
+    store.notifyListeners();
+    catalog.devices = [];
+    catalog.loaded = true;
+    catalog.loadError = null;
+    catalog.notifyListeners();
+
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    tester.view.display.size = const Size(1280, 800);
+    tester.view.display.devicePixelRatio = 1;
+    await tester.pumpWidget(
+      const MaterialApp(home: HomePage.forLayoutTesting(tagNames: [])),
+    );
+    await tester.pump();
+
+    expect(find.text('还没有书源'), findsOneWidget);
+    expect(find.text('添加本地书源'), findsOneWidget);
+    await tester.tap(find.text('添加本地书源'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(AddSourceDialog), findsOneWidget);
+    expect(find.text('本地目录'), findsWidgets);
+    await tester.tap(find.text('取消'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(AddSourceDialog), findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   test('adaptive search scope only applies to Windows and Android tablet', () {
     expect(

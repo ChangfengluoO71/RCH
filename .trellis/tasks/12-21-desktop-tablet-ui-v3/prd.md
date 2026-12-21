@@ -22,3 +22,13 @@
 - Windows 细边框/DWM 四态、500/5000 大库性能采样与实体平板/折叠姿态验收（以验收文档为准）。
 - Windows 原生构建本机被既有 PDFium 下载/解压失败阻断，未完成本轮 C++ 编译验证；Dart/Flutter 目标测试与 analyze 已通过。
 - 手机五页、书源导入按钮删除、标签 PageStorage 修复、书源刷新失败态等 v0.7.1 行为保持不变。
+
+## 文档核对结果（对照 RCH-UI-v3-evening-acceptance-F-ready-r1.md）
+
+| 文档范围 | 本分支实现状态 | 仍缺 |
+|---|---|---|
+| Windows 首页、书源、阅读入口 | 已回写桌面首页壳层/宽屏续读/书源平板菜单；已有 Dart 测试覆盖 | 本轮未跑 Windows 实机完整流程 |
+| 窗口与细边框（DWM/100%/150%/双屏/移动拔插） | 未发现待回写的产品修复；属于验收缺口 | 未验证，缺 DWM/DPI/多屏证据 |
+| 平板和手机（Home 双栏、安全区、Reader 折轴、SourceBrowser 菜单） | 已回写 Home/Reader/SourceBrowser 相关代码与测试 | 无实体平板/折叠姿态、软键盘/手势区、48dp/大字号实机 |
+| 空库与真实读取（fresh local source 引导） | 依赖 `source_bootstrap_bindings`/旧库准入 guarded tree API，本分支未回写 | 需在旧库准入/引导 API 恢复后再接入 |
+| 500/5000 大库性能 | 无产品代码变更 | 采样/基线对比未做 |

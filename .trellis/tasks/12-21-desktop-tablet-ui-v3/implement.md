@@ -19,3 +19,9 @@
 
 - 补上空库“添加本地书源”引导：`LibraryStore.loaded` 暴露，Windows/Android 平板在 loaded、无 sources/records、目录树已加载且无错误/设备时显示 CTA，打开 `AddSourceDialog(initialType: 'local')`；新增对应回归（`adaptive_desktop_tablet_ui_test.dart` 15 项）。
 - 修复 `prepare_pdfium.ps1` 在 Git Bash 环境下 `tar.exe` 解析到 MSYS tar 导致解压失败的问题：优先使用 `%SystemRoot%\System32	ar.exe`；PDFium 已准备成功，`flutter build windows --debug --no-pub` 构建成功（RCH.exe）。
+
+## 2026-12-21 第四段：平板单栏窄栏
+
+- 按用户选择“先窄栏试试”：`tabletSinglePane`（600–839dp，含竖屏）改用 `WindowsWorkspaceRail` 72dp 窄栏 + 弹出完整导航/书源面板（touchTargets 保持 48dp），`tabletTwoPane` 横屏保留 260dp 常驻触控侧栏。
+- 新增回归：Android tablet 竖屏 667×1067dp 下显示窄栏、无 `NavigationBar`/无常驻 `SourceTreePanel`，点开窄栏可见“阅读统计/设置”。
+- 验证：`adaptive_desktop_tablet_ui_test` 16 项及相关 39 项 Flutter 测试通过；`flutter analyze --no-pub` 无问题。

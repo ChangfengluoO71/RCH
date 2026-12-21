@@ -7,6 +7,7 @@ import 'package:app/ui/adaptive_search_scope.dart';
 import 'package:app/ui/common.dart';
 import 'package:app/ui/desktop_home_task_lane.dart';
 import 'package:app/ui/home_page.dart';
+import 'package:app/ui/source_tree.dart';
 import 'package:app/ui/tablet_home_viewport.dart';
 import 'package:app/ui/tablet_sidebar_presentation.dart';
 import 'package:app/ui/wide_continue_reading.dart';
@@ -352,6 +353,39 @@ void main() {
       expect(find.byTooltip('添加书源'), findsOneWidget);
       expect(find.byTooltip('导入本地漫画'), findsNothing);
       expect(find.text('最近阅读'), findsWidgets);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('Android tablet portrait uses a 72dp rail and flyout sidebar', (
+      tester,
+    ) async {
+      resetViews(tester);
+      final store = LibraryStore.instance;
+      final originalLayout = store.settings.tabletLayout;
+      store.settings.tabletLayout = 'auto';
+      addTearDown(() {
+        store.settings.tabletLayout = originalLayout;
+        store.notifyListeners();
+      });
+      tester.view.physicalSize = const Size(1000, 1600);
+      tester.view.devicePixelRatio = 1.5;
+      tester.view.display.size = const Size(1000, 1600);
+      tester.view.display.devicePixelRatio = 1.5;
+      await tester.pumpWidget(
+        const MaterialApp(home: HomePage.forLayoutTesting(tagNames: [])),
+      );
+      await tester.pump();
+
+      expect(find.byType(TabletHomeViewport), findsOneWidget);
+      expect(find.byType(WindowsWorkspaceRail), findsOneWidget);
+      expect(find.byTooltip('打开书库导航'), findsOneWidget);
+      expect(find.byType(NavigationBar), findsNothing);
+      expect(find.byType(SourceTreePanel), findsNothing);
+
+      await tester.tap(find.byTooltip('打开书库导航'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('阅读统计'), findsOneWidget);
+      expect(find.text('设置'), findsOneWidget);
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   });
 

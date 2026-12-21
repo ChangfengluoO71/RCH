@@ -611,6 +611,23 @@ class _HomePageState extends State<HomePage> {
       usableWindow: usable,
       displayFeaturesKnownSafe: media.displayFeatures.isEmpty,
     );
+    if (shell == AdaptiveLibraryShell.tabletSinglePane) {
+      // Portrait/narrow tablets (600-839dp): a 72dp rail plus a flyout
+      // keeps the content wide instead of dedicating a third of the screen
+      // to a permanent 230dp sidebar.
+      final panelHeight = (usable.height - 48)
+          .clamp(0.0, 600.0)
+          .toDouble();
+      return WindowsWorkspaceRail(
+        panelHeight: panelHeight,
+        sidebarBuilder: (close) => _buildSidebar(
+          beforeBrowse: close,
+          touchTargets: true,
+          scrollHeader: true,
+          restoreSearchFocus: false,
+        ),
+      );
+    }
     final layout = tabletSidebarPresentation(
       shell: shell,
       usableHeight: usable.height,

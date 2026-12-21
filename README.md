@@ -6,14 +6,7 @@
 
 RCH 不只是一个“打开漫画文件”的阅读器，而是希望把**本地漫画、NAS、远程网盘、阅读记录、标签、元数据、缓存和多设备同步**统一到一个 Local-first 的漫画库系统中。
 
-支持 **Windows 与 Android**，核心能力由 Rust 实现，Flutter 负责跨平台 UI。
-
-> 💬 **用户反馈 / 交流**
->
-> - **QQ 用户反馈群：820294784**
-> - **[RCH Telegram 用户反馈群](https://t.me/+xyP4wLIqc5xjMDQ1)**
->
-> 可以反馈 Bug、提出功能建议，也欢迎分享使用体验。
+支持 **Windows 与 Android**，核心能力由 Rust 实现，Flutter 负责跨平台 UI。桌面与平板提供自适应布局；平板竖屏使用手机模板、横屏使用电脑模板，阅读器支持折轴/双页适配与 Windows 全屏。
 
 ---
 
@@ -34,6 +27,55 @@ RCH 不只是一个“打开漫画文件”的阅读器，而是希望把**本�
 * [🗺️ Roadmap](#️-roadmap)
 * [🤝 贡献](#-贡献)
 * [📄 License](#-license)
+
+---
+
+## 🖼️ 界面预览
+
+> 以下均为应用实际界面截图；部分截图来自测试库或早期版本，仅用于展示布局与交互。
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/v0.6.0/library-wall-pdf.jpg" width="320" alt="本地漫画库与封面墙"><br>
+      <sub>本地漫画库 · 封面墙与阅读进度</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/v0.6.0/library-wall-epub.jpg" width="320" alt="EPUB 漫画库"><br>
+      <sub>多格式书架 · EPUB / PDF / CBZ 等</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/v0.6.0/book-detail.jpg" width="300" alt="漫画详情页"><br>
+      <sub>漫画详情 · 元数据、开始阅读与自定义封面</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/v0.7.1/phone-source-settings.jpg" width="300" alt="手机端书源设置"><br>
+      <sub>手机设置 · 书源与采集（卡片分组与精简文案）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/v0.7.1/tablet-portrait-settings.jpg" width="300" alt="平板竖屏设置"><br>
+      <sub>平板竖屏 · 手机模板与设置子页</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/v0.7.1/tablet-landscape.jpg" width="420" alt="平板横屏电脑模板"><br>
+      <sub>平板横屏 · 电脑模板（常驻书库侧栏 + 宽内容区）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/v0.7.1/windows-settings.jpg" width="420" alt="Windows 设置页"><br>
+      <sub>Windows 桌面 · 标题栏跟随主题 + 卡片式设置</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/v0.6.0/settings.jpg" width="300" alt="按类别折叠的设置页"><br>
+      <sub>设置分类 · 八个分类独立子页</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -99,26 +141,27 @@ RCH 不只是一个“打开漫画文件”的阅读器，而是希望把**本�
 
 当前稳定版本：
 
-**v0.7.0**
+**v0.7.1**
 
 > **当前项目状态：** [实现、自动化测试、真实设备/Provider 验收和已发布版本的核验入口](docs/project/CURRENT_STATE.md)。
 
 | 平台                  | 文件                          | 说明                           |
 | ------------------- | --------------------------- | ---------------------------- |
-| Windows 10 / 11 x64 | `RCH-0.7.0-windows-x64.exe` | Windows 桌面版                  |
+| Windows 10 / 11 x64 | `RCH-0.7.1-windows-x64.exe` | Windows 桌面版                  |
 | Android arm64-v8a   | `app-arm64-v8a-release.apk` | Android 64 位（推荐）            |
 | Android armeabi-v7a | `app-armeabi-v7a-release.apk` | Android 32 位                 |
 | Android x86_64      | `app-x86_64-release.apk`    | Android x86 模拟器 / 通用        |
 
-### v0.7.0 更新重点
+### v0.7.1 更新重点
 
-- 新增 SMB、FTP 与 S3 远程书源；SFTP 增加主机密钥指纹确认与私钥认证。
-- 远程书源「自动」模式改为流式优先，失败才回退整本下载。
-- 书源与同步凭据迁移到原生凭据保险箱；备份不再包含明文凭据。
-- 修复 S3 特殊文件名读取、封面预算与「远端书源 0 本漫画」统计。
-- Android 增加可选的每日后台检查，平板/横屏布局与 115 工作流继续增强。
+- **长任务可见性**：双端常驻长任务进度条（可切圆形）、点击查看任务详情、退出前确认受影响任务；远程扫描暂停/取消需等待 worker 实际结束。
+- **阅读器控件与全屏**：点击阅读区域显隐控件、3 秒自动隐藏、滑动不影响显隐、双击缩放优先、模态/失焦/末页提示仲裁；平板折轴 Reader 视口与 Windows Reader F11 全屏/退出/恢复。
+- **桌面与平板 UI v3**：Windows 三档自适应首页（常驻侧栏 / 导航浮层 / 顶部页头）、宽屏续读与 Ctrl+F 搜索；平板竖屏手机模板、横屏电脑模板；窗口标题栏跟随主题配色；设置详情统一卡片分组与精简文案，新增空库“添加本地书源”引导。
+- **手机五页 UI**：最近/统计/标签/书源/设置五页紧凑重构，标签独立搜索与排序，默认手机海报墙 3 栏（2/3/4 可选）。
+- **E 站与 EH / 115**：E 站导入等待反馈；每日订阅遇 E 站无网络/超时直接取消本轮，不再空转或自动重跑；115 批次监控增加退避；Cloud115 Monitor D+ 不包含在本版本。
+- **同步与稳定性**：自动同步默认关闭（手动开启后才后台同步），手动「同步并生成 proposal」可用；修复旧刮削队列与115监控的长时间卡顿；书源刷新失败态与标签 PageStorage 修复。
 
-完整说明见[版本更新说明](docs/releases/release_notes_v0.7.0.md)。
+完整说明见[版本更新说明](docs/releases/release_notes_v0.7.1.md)。
 
 ### Windows
 
@@ -383,10 +426,10 @@ Windows 端支持 Real-ESRGAN 2× 端侧超分。
 
 ### 设置
 
-设置项按类别折叠为六组：**阅读 / 书源与网络 / 缓存与存储 / 同步与备份 / 外观与布局 / 关于与更新**。
+设置分为八个分类子页：**阅读 / 书源与采集 / EH 订阅与自动化 / 网络 / 缓存与存储 / 同步与备份 / 外观与布局 / 关于与更新**。手机端为卡片列表进入子页，桌面/平板横屏为可展开分类；详情统一为卡片分组。
 
 <p align="center">
-  <img src="docs/images/v0.6.0/settings.jpg" width="300" alt="设置页：按类别折叠的六组设置">
+  <img src="docs/images/v0.7.1/tablet-portrait-settings.jpg" width="300" alt="设置详情：卡片分组与对齐控件">
 </p>
 
 常见去处：
@@ -394,9 +437,11 @@ Windows 端支持 Real-ESRGAN 2× 端侧超分。
 | 操作 | 位置 |
 | --- | --- |
 | 调整渲染清晰度或省流量 | 阅读 → **阅读渲染宽度**（省流 1080 / 标准 1600 / 跟随屏幕） |
-| 阅读完成后自动清理整本包 | 缓存与存储 → **阅读完成后自动删除整包** |
-| 查看缓存占用与清理 | 缓存与存储 |
-| 添加或编辑远程书源 | 书源与网络 |
+| 阅读完成后自动清理整本包 | 书源与采集 → 远程书源 → **阅读完成后删除整包（封面缓存保留）** |
+| 查看缓存占用与清理 | 缓存与存储 → **缓存管理** |
+| 添加或编辑远程书源 | 书源与采集 |
+| 配置 EH 网络 / 代理 | 网络 → **EH 网络** |
+| 开启后台自动同步 | 同步与备份 → **自动同步**（默认关闭） |
 | 检查更新 / 下载并安装新版本 | 关于与更新 |
 
 ---
@@ -513,7 +558,7 @@ RCH 的同步目标是同步**漫画库状态**，而不是同步漫画文件本
 * WebDAV 密码
 * 远程目录
 
-然后为每台设备设置不同的设备名称。
+然后为每台设备设置不同的设备名称。自动同步默认关闭；需要后台同步时在 `设置 → 同步与备份` 手动打开「自动同步」。
 
 完整配置与升级注意事项：
 

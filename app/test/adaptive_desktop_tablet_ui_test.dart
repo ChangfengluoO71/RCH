@@ -355,7 +355,7 @@ void main() {
       expect(find.text('最近阅读'), findsWidgets);
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
-    testWidgets('Android tablet portrait uses a 72dp rail and flyout sidebar', (
+    testWidgets('Android tablet portrait uses the phone template', (
       tester,
     ) async {
       resetViews(tester);
@@ -375,17 +375,21 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.byType(TabletHomeViewport), findsOneWidget);
-      expect(find.byType(WindowsWorkspaceRail), findsOneWidget);
-      expect(find.byTooltip('打开书库导航'), findsOneWidget);
-      expect(find.byType(NavigationBar), findsNothing);
+      expect(find.byType(NavigationBar), findsOneWidget);
+      expect(find.byType(TabletHomeViewport), findsNothing);
+      expect(find.byType(WindowsWorkspaceRail), findsNothing);
+      expect(find.byTooltip('打开书库导航'), findsNothing);
       expect(find.byType(SourceTreePanel), findsNothing);
+      expect(find.text('最近'), findsOneWidget);
+      expect(find.text('设置'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('打开书库导航'));
+      await tester.tap(find.text('设置'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('阅读统计'), findsOneWidget);
-      expect(find.text('设置'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('mobile-settings-category-阅读')),
+        findsOneWidget,
+      );
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   });
 

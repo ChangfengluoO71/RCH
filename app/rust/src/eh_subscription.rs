@@ -2894,6 +2894,16 @@ pub fn probe_connectivity(rules: &EhRules) -> EhProbe {
         }
     }
 
+    // 主站网络不可达时不再等 Tracker 的第二个超时；对“无网络”用户来说
+    // 两次串行超时就是干耗着。UI 仍能看到主站的明确失败原因。
+    let host_network_failure = probe.host_detail.starts_with("诊断请求")
+        && (probe.host_detail.contains("连接失败") || probe.host_detail.contains("超时"));
+    if host_network_failure {
+        probe.tracker_detail = "主站网络不可达，未探测".into();
+        probe.checked_at_unix_ms = unix_ms();
+        return probe;
+    }
+
     let started = Instant::now();
     match client.get_probe_response("https://ehtracker.org/") {
         Ok(response) => {

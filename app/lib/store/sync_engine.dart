@@ -99,6 +99,10 @@ String sanitizeSyncError(String raw) {
   return out;
 }
 
+/// 自动同步开关默认关闭：只有显式保存过 `'true'` 才开启。
+@visibleForTesting
+bool autoSyncSettingEnabled(String? value) => value == 'true';
+
 /// 取**最早出现**的白名单标记。
 ///
 /// 按位置而非表序选择：真实错误的类别写在最前，服务端正文里偶巧拼出的词在很后面；
@@ -223,7 +227,7 @@ class SyncEngine {
   Timer? _poll;
   bool _syncing = false;
   bool _automaticTriggerRunning = false;
-  bool _enabled = true;
+  bool _enabled = false;
   bool _managedByCoordinator = false;
   int _retryCount = 0;
   DateTime? _rateLimitUntil;
@@ -250,6 +254,11 @@ class SyncEngine {
   /// * `_debounce` 必须取消并置 null：`_scheduleBackoffRetry()` 会建一个 30s Timer，
   ///   而清除 `_backoffUntil`/`_retryCount` 恰好拆掉了拦住它的守卫，
   ///   不取消就会在用例结束后带着注入的假实现再跑一轮同步。
+  @visibleForTesting
+  void debugSetAutoSyncForTesting(bool value) {
+    _enabled = value;
+  }
+
   @visibleForTesting
   void resetTransientStateForTesting() {
     _debounce?.cancel();
@@ -288,11 +297,11 @@ class SyncEngine {
     _managedByCoordinator = managedByCoordinator;
     try {
       final entries = await dbapi.dbLoadAllSettings();
-      // 默认开启：设置缺失（首次安装）视为开启；显式 'false' 才关闭。
+      // 默认关闭：设置缺失（首次安装）不自动同步；显式 'true' 才开启。
       final auto = entries.where((e) => e.key == _kAutoSync);
-      _enabled = auto.isEmpty ? true : auto.first.value != 'false';
+      _enabled = auto.isEmpty ? false : autoSyncSettingEnabled(auto.first.value);
     } catch (_) {
-      _enabled = true; // 默认开启
+      _enabled = false; // 默认关闭
     }
     if (!managedByCoordinator) {
       LibraryStore.instance.addListener(markDirty);

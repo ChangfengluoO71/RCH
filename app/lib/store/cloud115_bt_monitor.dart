@@ -415,6 +415,7 @@ class Cloud115BtMonitor extends ChangeNotifier {
       }
     }
 
+    var polledAny = false;
     for (final entry in candidatesByAccount.entries) {
       if (_disposed) return;
       BookSource? source;
@@ -428,7 +429,14 @@ class Cloud115BtMonitor extends ChangeNotifier {
         _noSessionWakeAt = _clock().add(_noSessionWake);
         continue;
       }
+      polledAny = true;
       await _pollAccount(entry.key, source);
+    }
+    if (!polledAny) {
+      // Persisted monitor rows may outlive the ledger/source that created
+      // them. Without this backoff the scheduler sees an overdue row and
+      // arms a zero-delay timer forever, re-reading the ledger in a hot loop.
+      _noSessionWakeAt = _clock().add(_noSessionWake);
     }
     await _refreshSummaryAndSchedule();
   }
@@ -553,7 +561,7 @@ class Cloud115BtMonitor extends ChangeNotifier {
     if (_summary.trackedCount == 0) return;
     final now = _clock();
     final due = _summary.nextCheckAt;
-    final Duration wait;
+    Duration wait;
     if (due == null) {
       wait = _noSessionWake;
     } else if (due.isAfter(now)) {
@@ -561,9 +569,10 @@ class Cloud115BtMonitor extends ChangeNotifier {
     } else {
       final deferredWake = _noSessionWakeAt;
       wait = deferredWake == null || !deferredWake.isAfter(now)
-          ? Duration.zero
+          ? const Duration(seconds: 1)
           : deferredWake.difference(now);
     }
+    if (wait <= Duration.zero) wait = const Duration(seconds: 1);
     _timer = _timerFactory(wait, () async {
       await pollDueOnce();
       await _refreshSummaryAndSchedule();

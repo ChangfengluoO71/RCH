@@ -67,7 +67,7 @@ void main() {
       (delegate as SliverGridDelegateWithFixedCrossAxisCount).crossAxisCount,
       4,
     );
-    await build(600, AppSettings.fromJson({'mobilePosterColumns': 2}));
+    await build(800, AppSettings.fromJson({'mobilePosterColumns': 2}));
     expect(delegate, isA<SliverGridDelegateWithMaxCrossAxisExtent>());
     expect(
       (delegate as SliverGridDelegateWithMaxCrossAxisExtent).maxCrossAxisExtent,

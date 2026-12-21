@@ -12,6 +12,16 @@ import 'package:path_provider/path_provider.dart';
 
 typedef EhRulesWriter = Future<void> Function(String rulesJson);
 typedef EhCollectRunner = Future<String> Function(String rulesJson);
+typedef EhProbeRunner = Future<EhProbe> Function(String rulesJson);
+const ehDailyNoNetworkMessage = 'E 站无网络连接，已取消每日任务。';
+
+class _EhDailyNetworkUnavailable implements Exception {
+  const _EhDailyNetworkUnavailable();
+
+  @override
+  String toString() => ehDailyNoNetworkMessage;
+}
+
 typedef EhLiveImportPlanner =
     Future<String> Function({
       required String rulesJson,
@@ -385,6 +395,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
     VoidCallback? onScanRequested,
     EhRulesWriter? rulesWriter,
     EhCollectRunner? collectRunner,
+    EhProbeRunner? probeRunner,
     EhLiveImportPlanner? liveImportPlanner,
     EhProgress progress = const EhProgress(),
     String? rulesPath,
@@ -414,6 +425,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
     store._onScanRequested = onScanRequested;
     store._rulesWriter = rulesWriter;
     store._collectRunner = collectRunner;
+    store._probeRunner = probeRunner;
     store._liveImportPlanner = liveImportPlanner;
     store._dailyCloudStageRunner = dailyCloudStageRunner;
     store.progress = progress;
@@ -489,6 +501,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
   BigInt? _testWorkflowLease;
   static int _nextTestWorkflowLease = 0;
   EhCollectRunner? _collectRunner;
+  EhProbeRunner? _probeRunner;
   EhLiveImportPlanner? _liveImportPlanner;
   bool _cancelRequested = false;
   EhDailyCloudStageRunner? _dailyCloudStageRunner;
@@ -1087,6 +1100,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
     );
     notifyListeners();
     var started = false;
+    var collectStarted = false;
     var outcome = EhRunOutcome.busy;
     var cloudStage = const EhDailyCloudStageResult();
     var manifestRefreshed = false;
@@ -1108,8 +1122,13 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
       await updateDailyRun(activeRun);
       started = true;
       _activeLongTaskLease = longTask;
+      if (source == EhDailyRunSource.dailyAuto) {
+        longTask.update(phase: '检查 E 站连通性');
+        await _ensureDailyNetworkAvailable();
+      }
       longTask.update(phase: '检索 EH 订阅');
       _startPolling();
+      collectStarted = true;
       final runner = _collectRunner;
       final raw = runner == null
           ? await eh_api.ehCollect(
@@ -1124,6 +1143,16 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
       progress = EhProgress.fromJson(
         Map<String, dynamic>.from(jsonDecode(raw) as Map),
       );
+      if (source == EhDailyRunSource.dailyAuto &&
+          progress.error != null &&
+          _isEhNetworkFailure(progress.error!)) {
+        progress = progress.copyWith(
+          running: false,
+          stage: 'cancelled',
+          message: ehDailyNoNetworkMessage,
+          error: ehDailyNoNetworkMessage,
+        );
+      }
       final status = _cancelRequested || progress.stage == 'cancelled'
           ? EhDailyRunStatus.cancelled
           : progress.error == null && progress.stage != 'failed'
@@ -1181,7 +1210,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
       }
     } catch (e) {
       var latest = progress;
-      if (_collectRunner == null) {
+      if (collectStarted && _collectRunner == null) {
         try {
           final rawProgress = await eh_api.ehProgress();
           latest = EhProgress.fromJson(
@@ -1191,16 +1220,23 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
           // Preserve the last polled counters if the final snapshot is unavailable.
         }
       }
-      final safeError = _safeDailyError(e);
+      final networkUnavailable =
+          e is _EhDailyNetworkUnavailable ||
+          (source == EhDailyRunSource.dailyAuto &&
+              _isEhNetworkFailure(_safeDailyError(e)));
+      final cancelled = _cancelRequested || networkUnavailable;
+      final safeError = networkUnavailable
+          ? ehDailyNoNetworkMessage
+          : _safeDailyError(e);
       progress = latest.copyWith(
         running: false,
-        stage: _cancelRequested ? 'cancelled' : 'failed',
+        stage: cancelled ? 'cancelled' : 'failed',
         message: safeError,
         error: safeError,
       );
       outcome = EhRunOutcome(
         started: started,
-        status: _cancelRequested
+        status: cancelled
             ? EhDailyRunStatus.cancelled
             : EhDailyRunStatus.failed,
         saved: progress.saved,
@@ -1264,6 +1300,49 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
         'EH cancellation did not reach a saved checkpoint',
       );
     }
+  }
+
+  Future<void> _ensureDailyNetworkAvailable() async {
+    EhProbe preflight;
+    try {
+      final runner = _probeRunner;
+      if (runner != null) {
+        preflight = await runner(_rulesJson);
+      } else {
+        final raw = await eh_api.ehProbe(rulesJson: _rulesJson);
+        preflight = EhProbe.fromJson(
+          Map<String, dynamic>.from(jsonDecode(raw) as Map),
+        );
+      }
+    } catch (e) {
+      if (_isEhNetworkFailure(e.toString())) {
+        throw const _EhDailyNetworkUnavailable();
+      }
+      return;
+    }
+    if (!preflight.hostOk && _isEhNetworkFailure(preflight.hostDetail)) {
+      throw const _EhDailyNetworkUnavailable();
+    }
+  }
+
+  bool _isEhNetworkFailure(String value) {
+    final lower = value.toLowerCase();
+    if (lower.contains('eh 返回 403') ||
+        lower.contains('eh 返回 503') ||
+        lower.contains('challenge') ||
+        lower.contains('cookie')) {
+      return false;
+    }
+    return lower.contains('连接失败') ||
+        lower.contains('超时') ||
+        lower.contains('timed out') ||
+        lower.contains('timeout') ||
+        lower.contains('connection refused') ||
+        lower.contains('failed host lookup') ||
+        lower.contains('network is unreachable') ||
+        lower.contains('no route to host') ||
+        lower.contains('socketexception') ||
+        lower.contains('无法连接');
   }
 
   String _safeDailyError(Object error) {

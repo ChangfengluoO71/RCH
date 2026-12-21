@@ -387,6 +387,37 @@ void main() {
   );
 
   test(
+    'stale monitor rows without a matching ledger source do not spin at zero delay',
+    () async {
+      final delays = <Duration>[];
+      final monitor = Cloud115BtMonitor(
+        backend: backend,
+        ledgerFactory: () async => ledger,
+        sources: () => [source],
+        sessionReady: (_) => true,
+        // Simulate the source now belonging to a different account so no
+        // candidate survives ledger reconciliation while trackedCount > 0.
+        accountHint: (_) => '99999',
+        readSnapshot: (_) async => throw StateError('must not be called'),
+        clock: () => DateTime.utc(2026, 10, 14),
+        timerFactory: (duration, callback) {
+          delays.add(duration);
+          return Timer(const Duration(days: 1), callback);
+        },
+        owner: 'stale-monitor-test',
+      );
+
+      await monitor.start();
+
+      expect(monitor.summaryValue.trackedCount, 1);
+      expect(delays, isNotEmpty);
+      expect(delays.last, greaterThanOrEqualTo(const Duration(minutes: 1)));
+      await monitor.stopForExit();
+      monitor.dispose();
+    },
+  );
+
+  test(
     'an unexpected snapshot account contributes no remote task fields',
     () async {
       final monitor = Cloud115BtMonitor(

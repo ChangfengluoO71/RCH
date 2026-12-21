@@ -28,19 +28,35 @@ void main() {
     expect(compact, isTrue);
   });
 
-  testWidgets('isCompact：平板宽度（>=600dp）auto/desktop 用桌面布局', (tester) async {
-    LibraryStore.instance.settings.tabletLayout = 'auto';
-    bool compact = true;
-    await tester.pumpWidget(
-      harness(const Size(800, 1280), (c) => compact = isCompact(c)),
-    );
-    expect(compact, isFalse);
+  testWidgets('isCompact：平板竖屏用手机模板，横屏用电脑模板', (tester) async {
+    tester.view.physicalSize = const Size(800, 1280);
+    tester.view.devicePixelRatio = 1;
+    tester.view.display.size = const Size(800, 1280);
+    tester.view.display.devicePixelRatio = 1;
+    try {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      LibraryStore.instance.settings.tabletLayout = 'auto';
+      bool compact = false;
+      await tester.pumpWidget(
+        harness(const Size(800, 1280), (c) => compact = isCompact(c)),
+      );
+      expect(compact, isTrue);
 
-    LibraryStore.instance.settings.tabletLayout = 'desktop';
-    await tester.pumpWidget(
-      harness(const Size(800, 1280), (c) => compact = isCompact(c)),
-    );
-    expect(compact, isFalse);
+      await tester.pumpWidget(
+        harness(const Size(1280, 800), (c) => compact = isCompact(c)),
+      );
+      expect(compact, isFalse);
+
+      LibraryStore.instance.settings.tabletLayout = 'desktop';
+      await tester.pumpWidget(
+        harness(const Size(800, 1280), (c) => compact = isCompact(c)),
+      );
+      expect(compact, isFalse);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+      tester.view.reset();
+      tester.view.display.reset();
+    }
   });
 
   testWidgets('isCompact：平板宽度下 tabletLayout=mobile 用手机布局', (tester) async {

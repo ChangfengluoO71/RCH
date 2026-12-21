@@ -721,7 +721,7 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
         }
         return _Section(
           title: 'EH 订阅与自动化',
-          subtitle: '手动可随时运行 EH 检查与 115 批次；自动工作流仅在 Windows 应用运行期间执行。',
+          subtitle: '手动可随时运行；自动工作流仅在 Windows 运行期间执行。',
           trailing: _StatusPill(progress: store.progress),
           children: [
             _DailyAutomationBlock(
@@ -768,7 +768,7 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
                   const SizedBox(width: 8),
                   const Expanded(
                     child: Text(
-                      '非 115 云下载模式：工作流只扫描、校验并保存 Torrent 到 EH 保存目录，不连接 115。此下载方式与 E 站实时标签刮削无关。',
+                      '非 115 云下载：只扫描并保存种子，不连接 115。',
                     ),
                   ),
                 ],
@@ -889,7 +889,7 @@ class _EhResidentOptionsCard extends StatelessWidget {
       children: [
         Text('EH 种子保存目录', style: theme.textTheme.titleSmall),
         Text(
-          '用于 EH 订阅扫描保存 Torrent 与本地 manifest；不影响 E 站实时标签刮削。',
+          '用于保存 Torrent 和本地清单；不影响实时刮削。',
           style: theme.textTheme.bodySmall,
         ),
         const SizedBox(height: 8),
@@ -1979,7 +1979,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
               Padding(
                 padding: const EdgeInsets.only(top: 10),
                 child: Text(
-                  '当前模式只执行 EH 扫描、本地校验并保存 Torrent；不会向 115 发请求、查询目录、上传文件、创建 BT 任务或清理本地种子。',
+                  '此模式只扫描并保存种子，不向 115 发起任何请求。',
                   style: theme.textTheme.bodyMedium,
                 ),
               )
@@ -1990,7 +1990,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                   Expanded(
                     child: Text(
                       '保存目录实存 Torrent：${entries.length} 个有效，'
-                      '${widget.store.torrentDirectoryReport.entries.length - entries.length} 个未通过校验。批次以此目录为准，不依赖 manifest。',
+                      '${widget.store.torrentDirectoryReport.entries.length - entries.length} 个未通过校验。',
                       style: theme.textTheme.bodySmall,
                     ),
                   ),
@@ -2018,7 +2018,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                 subtitle: const Text('每批需确认；不确定的结果只读核对，不自动重发'),
                 children: const [
                   Text(
-                    '此入口复用已有 Cookie 会话，不新建登录、不扫码、不刷新 Cookie，也不使用 Open API。手动批次开始前需要确认；Daily 自动处理由上方开关控制。每项写入使用持久化幂等账本，结果不确定时先只读核对，不会自动重发。',
+                    '复用已有 Cookie，不新建登录或扫码。手动批次需确认；结果不确定时只读核对，不自动重发。',
                   ),
                 ],
               ),
@@ -2066,7 +2066,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Text(
-                    '从当前账号的已有目录中选择；RCH 不会自动创建云端文件夹。',
+                    '从已有目录中选择，不会自动创建。',
                     style: theme.textTheme.bodySmall,
                   ),
                 ),
@@ -2075,7 +2075,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                 value: _cleanupAfterSubmit,
                 title: const Text('确认远端任务后删除本地 .torrent'),
                 subtitle: const Text(
-                  '默认关闭；只删除已校验的种子文件。115 已接受请求不代表任务已核实；无法只读确认时保留种子。',
+                  '只删除已校验的种子；无法确认时保留。',
                 ),
                 onChanged:
                     !_cleanupPreferenceLoaded ||
@@ -2676,10 +2676,10 @@ class _DailyAutomationBlock extends StatelessWidget {
                 ),
                 Text(
                   Platform.isAndroid
-                      ? 'Android 会在联网时由系统安排后台检查，省电策略或强行停止可能延迟运行。'
+                      ? '由系统安排后台检查，省电模式可能延迟。'
                       : supported
-                      ? 'Windows 运行期间每天自动检查一次；手动工作流可随时运行。'
-                      : '自动每日检查支持 Windows 和 Android。',
+                      ? '运行期间每天自动检查。'
+                      : '仅支持 Windows 和 Android。',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 const SizedBox(height: 12),
@@ -3480,13 +3480,13 @@ class _EhNetworkSettingsPanelState extends State<EhNetworkSettingsPanel> {
               Text('EH 网络', style: theme.textTheme.titleMedium),
               const SizedBox(height: 4),
               Text(
-                '此处只配置 EH 主站与 Tracker 路径。115 书源继续使用原有连接策略，不继承 EH 代理。',
+                '仅配置 EH 主站与 Tracker；115 书源不受影响。',
                 style: theme.textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
               _FieldLabel(
                 'EH 网络模式',
-                'system 使用 Rust 支持的系统/环境代理；direct 显式直连；manual 只使用下方代理，不会静默切换路线。',
+                'system 用系统代理，direct 直连，manual 用下方代理。',
               ),
               DropdownButtonFormField<String>(
                 key: const ValueKey('eh-proxy-mode'),
@@ -3516,7 +3516,7 @@ class _EhNetworkSettingsPanelState extends State<EhNetworkSettingsPanel> {
                 const SizedBox(height: 12),
                 _FieldLabel(
                   '代理地址',
-                  '支持 HTTP(S)、SOCKS5 和 SOCKS5H（代理端 DNS）。地址仅保存在本地设置中，不写入诊断日志。',
+                  '支持 HTTP(S)、SOCKS5、SOCKS5H；仅保存在本地。',
                 ),
                 TextField(
                   key: const ValueKey('eh-proxy-url'),
@@ -3559,7 +3559,7 @@ class _EhNetworkSettingsPanelState extends State<EhNetworkSettingsPanel> {
               ),
               const SizedBox(height: 4),
               Text(
-                'Tracker 检测只请求主机根路径；没有授权测试种子时，不会声称 Torrent 数据已验证。',
+                '仅检测 Tracker 主机连通性。',
                 style: theme.textTheme.bodySmall,
               ),
               if (store.probe != null) ...[

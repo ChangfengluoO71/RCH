@@ -1,5 +1,6 @@
 #include "flutter_window.h"
 
+#include <dwmapi.h>
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -114,6 +115,44 @@ bool FlutterWindow::OnCreate() {
           }
           const auto state = reader_fullscreen_.Request(GetHandle(), *owner, *enabled);
           result->Success(ReaderFullscreenStateValue(state, ++reader_fullscreen_revision_));
+          return;
+        }
+
+        if (call.method_name() == "setCaptionColors") {
+          const auto* arguments =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          auto decode = [&](const char* key, COLORREF& color) -> bool {
+            if (!arguments) return false;
+            const auto entry =
+                arguments->find(flutter::EncodableValue(key));
+            if (entry == arguments->end()) return false;
+            const auto* value64 = std::get_if<int64_t>(&entry->second);
+            const auto* value32 = std::get_if<int32_t>(&entry->second);
+            if (!value64 && !value32) return false;
+            const uint32_t argb = value64
+                ? static_cast<uint32_t>(*value64)
+                : static_cast<uint32_t>(*value32);
+            color = RGB((argb >> 16) & 0xFF, (argb >> 8) & 0xFF,
+                        argb & 0xFF);
+            return true;
+          };
+          COLORREF caption = 0;
+          COLORREF text = 0;
+          COLORREF border = 0;
+          if (!decode("caption", caption) || !decode("text", text) ||
+              !decode("border", border)) {
+            result->Error("bad_arguments");
+            return;
+          }
+          const HWND hwnd = GetHandle();
+          const HRESULT caption_result = DwmSetWindowAttribute(
+              hwnd, static_cast<DWMWINDOWATTRIBUTE>(35), &caption,
+              sizeof(caption));
+          DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(36),
+                                &text, sizeof(text));
+          DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(34),
+                                &border, sizeof(border));
+          result->Success(flutter::EncodableValue(SUCCEEDED(caption_result)));
           return;
         }
 

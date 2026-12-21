@@ -26,3 +26,13 @@
 - 新增回归：Android tablet 竖屏 667×1067dp 下显示窄栏、无 `NavigationBar`/无常驻 `SourceTreePanel`，点开窄栏可见“阅读统计/设置”。
 - 验证：`adaptive_desktop_tablet_ui_test` 16 项及相关 39 项 Flutter 测试通过；`flutter analyze --no-pub` 无问题。
 - 侧栏书源标题限制 2 行并省略，避免长路径在 230dp 侧栏/飞层中占 5 行。
+
+## 2026-12-21 最终段：用户反馈迭代与发布前收口
+
+- 平板模板按用户反馈调整：取消平板专用窄栏/双栏壳层；`resolveLayoutProfile` 对平板竖屏令 `compact=true`（直接使用手机五页模板），横屏 `compact=false`（使用电脑模板：常驻侧栏 + 宽内容区）；Reader 的折轴/双页仍以 `tablet` 标记工作。
+- 桌面窗口标题栏取当前主题 `surface/onSurface/derived border` 颜色，经 Windows runner `DwmSetWindowAttribute` 设置 caption/text/border，主题或系统亮度变化时刷新。
+- 设置详情统一为卡片分组（图标标题 + 副标题 + 对齐控件）；手机远程打开策略改为竖排单选，缓存条目压缩清理按钮；精简设置文案（阅读/书源/外观/缓存/同步/备份/更新/EH 网络与订阅/自动刮削/存储权限）。
+- 额外修复：自动同步默认关闭（`sync_auto` 缺失视为关闭，只有手动开启后生效）；EH 每日任务无网络时预检/运行期均记为取消且不恢复；Cloud115 批次监控无匹配来源时设置 1 分钟退避并加 1 秒调度下限，避免零延迟死循环。
+- 测试更新：`adaptive_desktop_tablet_ui_test.dart`、`tablet_layout_test.dart`、`mobile_poster_columns_test.dart`、`home_source_browser_resize_test.dart` 对应新模板语义；新增 `sync_auto_default_test.dart`、Cloud115 监控退避回归与 EH 每日无网络两项回归。
+- 验证：Flutter 全量 654 通过 / 1 跳过；Rust lib 隔离 600 通过 / 4 忽略；`flutter analyze --no-pub` 无问题；Windows debug 构建、Android x86_64 debug APK 构建通过。
+- 当前仍待人工/环境验收：Windows DWM/细边框/100%-150%/多屏、实体平板与折叠姿态、软键盘/手势区、500/5000 大库性能采样；本分支尚未提交/合并到 `master`。

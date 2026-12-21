@@ -83,6 +83,143 @@ class _SettingsCategorySpec {
   final Widget? Function()? buildSubtitle;
 }
 
+class _SettingsGroup extends StatelessWidget {
+  const _SettingsGroup({
+    required this.title,
+    this.subtitle,
+    this.icon,
+    required this.children,
+    this.childPadding = const EdgeInsets.only(top: 6),
+  });
+
+  final String title;
+  final String? subtitle;
+  final IconData? icon;
+  final List<Widget> children;
+  final EdgeInsetsGeometry childPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(
+          color: theme.colorScheme.outlineVariant.withValues(alpha: 0.45),
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+        child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (icon != null) ...[
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Icon(icon, size: 18, color: theme.colorScheme.primary),
+                ),
+                const SizedBox(width: 8),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.1,
+                      ),
+                    ),
+                    if (subtitle != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          subtitle!,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          Padding(
+            padding: childPadding,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: children,
+            ),
+          ),
+        ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SettingsSurface extends StatelessWidget {
+  const _SettingsSurface({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(
+          color: theme.colorScheme.outlineVariant.withValues(alpha: 0.45),
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(padding: const EdgeInsets.all(16), child: child),
+    );
+  }
+}
+
+class _SettingsField extends StatelessWidget {
+  const _SettingsField({
+    required this.label,
+    required this.child,
+    this.padding = const EdgeInsets.only(top: 12),
+  });
+
+  final String label;
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: padding,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            label,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          child,
+        ],
+      ),
+    );
+  }
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key}) : _layoutFixtureTags = null;
 
@@ -612,20 +749,12 @@ class _HomePageState extends State<HomePage> {
       displayFeaturesKnownSafe: media.displayFeatures.isEmpty,
     );
     if (shell == AdaptiveLibraryShell.tabletSinglePane) {
-      // Portrait/narrow tablets (600-839dp): a 72dp rail plus a flyout
-      // keeps the content wide instead of dedicating a third of the screen
-      // to a permanent 230dp sidebar.
-      final panelHeight = (usable.height - 48)
-          .clamp(0.0, 600.0)
-          .toDouble();
-      return WindowsWorkspaceRail(
-        panelHeight: panelHeight,
-        sidebarBuilder: (close) => _buildSidebar(
-          beforeBrowse: close,
-          touchTargets: true,
-          scrollHeader: true,
-          restoreSearchFocus: false,
-        ),
+      // 平板横屏/不适用双栏时仍使用电脑模板：常驻侧栏，不再退成窄栏浮层。
+      return _buildSidebar(
+        width: 230,
+        touchTargets: true,
+        scrollHeader: true,
+        restoreSearchFocus: false,
       );
     }
     final layout = tabletSidebarPresentation(
@@ -3386,21 +3515,33 @@ class _HomePageState extends State<HomePage> {
     required List<Widget> children,
     bool initiallyExpanded = false,
     Widget? subtitle,
-  }) => ExpansionTile(
-    initiallyExpanded: initiallyExpanded,
-    leading: Icon(icon, size: 20),
-    title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
-    subtitle: subtitle,
-    tilePadding: const EdgeInsets.symmetric(horizontal: 4),
-    childrenPadding: const EdgeInsets.only(left: 4, right: 4, bottom: 8),
-    // ExpansionTile lays out children with loose constraints. Give each setting
-    // the same available width so intrinsic-width controls don't drift toward
-    // the center on wide layouts, and can use the full content width on phones.
-    children: [
-      for (final child in children)
-        SizedBox(width: double.infinity, child: child),
-    ],
-  );
+  }) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: ExpansionTile(
+        initiallyExpanded: initiallyExpanded,
+        leading: Icon(icon, size: 20, color: theme.colorScheme.primary),
+        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+        subtitle: subtitle,
+        iconColor: theme.colorScheme.onSurfaceVariant,
+        collapsedIconColor: theme.colorScheme.onSurfaceVariant,
+        tilePadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+        childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        collapsedShape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        children: [
+          for (final child in children)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: SizedBox(width: double.infinity, child: child),
+            ),
+        ],
+      ),
+    );
+  }
 
   /// 设置页 EH 分类标题下那行读数。折叠时也看得见。
   Widget _ehTorrentSubtitle() => ListenableBuilder(
@@ -3438,8 +3579,8 @@ class _HomePageState extends State<HomePage> {
         _remoteSources(s),
         _localComics(s),
         const ScrapePanel(),
-        const SizedBox(height: 28),
-        const EhAutoScrapePanel(),
+        const SizedBox(height: 20),
+        const _SettingsSurface(child: EhAutoScrapePanel()),
       ],
     ),
     _SettingsCategorySpec(
@@ -3465,14 +3606,17 @@ class _HomePageState extends State<HomePage> {
       title: '缓存与存储',
       icon: Icons.storage_outlined,
       buildChildren: (_) => [
-        const CacheManagerPanel(),
-        const _StoragePermissionTile(),
+        const _SettingsSurface(child: CacheManagerPanel()),
+        const _SettingsSurface(child: _StoragePermissionTile()),
       ],
     ),
     _SettingsCategorySpec(
       title: '同步与备份',
       icon: Icons.sync_outlined,
-      buildChildren: (_) => [const SyncPanel(), const BackupPanel()],
+      buildChildren: (_) => [
+        const _SettingsSurface(child: SyncPanel()),
+        const _SettingsSurface(child: BackupPanel()),
+      ],
     ),
     _SettingsCategorySpec(
       title: '外观与布局',
@@ -3486,15 +3630,22 @@ class _HomePageState extends State<HomePage> {
     _SettingsCategorySpec(
       title: '关于与更新',
       icon: Icons.system_update_alt_outlined,
-      buildChildren: (_) => [const UpdatePanel()],
+      buildChildren: (_) => [const _SettingsSurface(child: UpdatePanel())],
     ),
   ];
 
   void _openSettingsCategory(_SettingsCategorySpec category) {
+    final theme = Theme.of(context);
     Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (_) => Scaffold(
-          appBar: AppBar(title: Text(category.title)),
+          backgroundColor: theme.colorScheme.surface,
+          appBar: AppBar(
+            title: Text(category.title),
+            backgroundColor: theme.colorScheme.surface,
+            surfaceTintColor: Colors.transparent,
+            scrolledUnderElevation: 0,
+          ),
           body: SafeArea(
             child: ListenableBuilder(
               listenable: LibraryStore.instance,
@@ -3502,12 +3653,15 @@ class _HomePageState extends State<HomePage> {
                 key: PageStorageKey<String>(
                   'compact-settings-category-${category.title}',
                 ),
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 28),
                 children: [
                   for (final child in category.buildChildren(
                     LibraryStore.instance.settings,
                   ))
-                    SizedBox(width: double.infinity, child: child),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: SizedBox(width: double.infinity, child: child),
+                    ),
                 ],
               ),
             ),
@@ -3524,32 +3678,36 @@ class _HomePageState extends State<HomePage> {
         final compact = isCompact(c);
         final s = LibraryStore.instance.settings;
         final categories = _settingsCategories();
-        return ListView(
-          key: compact
-              ? const PageStorageKey<String>('compact-settings')
-              : null,
-          padding: EdgeInsets.all(compact ? 16 : 24),
-          children: [
-            if (!compact) ...[
-              const Text(
-                '设置',
-                style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 16),
-            ],
-            if (compact)
+        final theme = Theme.of(c);
+        if (compact) {
+          return ListView(
+            key: const PageStorageKey<String>('compact-settings'),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+            children: [
               for (final category in categories)
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.only(bottom: 10),
                   child: Card(
                     margin: EdgeInsets.zero,
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: BorderSide(
+                        color: theme.colorScheme.outlineVariant.withValues(
+                          alpha: 0.45,
+                        ),
+                      ),
+                    ),
                     clipBehavior: Clip.antiAlias,
                     child: ListTile(
                       key: ValueKey(
                         'mobile-settings-category-${category.title}',
                       ),
                       minTileHeight: 64,
-                      leading: Icon(category.icon),
+                      leading: Icon(
+                        category.icon,
+                        color: theme.colorScheme.primary,
+                      ),
                       title: Text(
                         category.title,
                         style: const TextStyle(fontWeight: FontWeight.w600),
@@ -3559,36 +3717,49 @@ class _HomePageState extends State<HomePage> {
                       onTap: () => _openSettingsCategory(category),
                     ),
                   ),
-                )
-            else
-              // Desktop keeps the current expanded-in-place settings layout.
-              for (final category in categories)
-                _settingsCategory(
-                  title: category.title,
-                  icon: category.icon,
-                  subtitle: category.buildSubtitle?.call(),
-                  children: category.buildChildren(s),
                 ),
-            const SizedBox(height: 24),
+            ],
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(24, 20, 24, 32),
+          children: [
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 960),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      '设置',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    for (final category in categories)
+                      _settingsCategory(
+                        title: category.title,
+                        icon: category.icon,
+                        subtitle: category.buildSubtitle?.call(),
+                        children: category.buildChildren(s),
+                      ),
+                  ],
+                ),
+              ),
+            ),
           ],
         );
       },
     );
   }
 
-  Widget _tabletLayout(AppSettings s) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _tabletLayout(AppSettings s) => _SettingsGroup(
+    title: '平板布局',
+    subtitle: '自动按设备选择；平板风格可旋转。',
+    icon: Icons.tablet_android_outlined,
     children: [
-      const Text(
-        '平板布局',
-        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-      ),
-      const SizedBox(height: 4),
-      Text(
-        '平板风格适合触屏大屏并允许旋转；分屏变窄时自动使用紧凑导航，仍保留平板模式。',
-        style: Theme.of(context).textTheme.bodySmall,
-      ),
-      const SizedBox(height: 10),
       SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: SegmentedButton<String>(
@@ -3609,46 +3780,37 @@ class _HomePageState extends State<HomePage> {
     ],
   );
 
-  Widget _mobilePosterColumns(AppSettings s) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _mobilePosterColumns(AppSettings s) => _SettingsGroup(
+    title: '手机海报墙列数',
+    subtitle: '仅手机布局生效。',
+    icon: Icons.grid_view_outlined,
     children: [
-      const Text(
-        '手机海报墙列数',
-        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+      Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: SegmentedButton<int>(
+          segments: const [
+            ButtonSegment(value: 2, label: Text('2 栏')),
+            ButtonSegment(value: 3, label: Text('3 栏')),
+            ButtonSegment(value: 4, label: Text('4 栏')),
+          ],
+          selected: {s.mobilePosterColumns.clamp(2, 4).toInt()},
+          onSelectionChanged: (columns) {
+            s.mobilePosterColumns = columns.first;
+            LibraryStore.instance.updateSettings(s);
+            setState(() {});
+          },
+        ),
       ),
-      const SizedBox(height: 4),
-      Text('只影响手机布局，桌面端保持原有排列。', style: Theme.of(context).textTheme.bodySmall),
-      const SizedBox(height: 10),
-      SegmentedButton<int>(
-        segments: const [
-          ButtonSegment(value: 2, label: Text('2 栏')),
-          ButtonSegment(value: 3, label: Text('3 栏')),
-          ButtonSegment(value: 4, label: Text('4 栏')),
-        ],
-        selected: {s.mobilePosterColumns.clamp(2, 4).toInt()},
-        onSelectionChanged: (columns) {
-          s.mobilePosterColumns = columns.first;
-          LibraryStore.instance.updateSettings(s);
-          setState(() {});
-        },
-      ),
-      const SizedBox(height: 12),
     ],
   );
 
-  Widget _localComics(AppSettings s) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _localComics(AppSettings s) => _SettingsGroup(
+    title: '本地漫画',
+    icon: Icons.folder_outlined,
     children: [
-      const Text(
-        '本地漫画',
-        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-      ),
-      const SizedBox(height: 4),
       SwitchListTile(
         title: const Text('自动转 CBZ'),
-        subtitle: const Text(
-          '刷新本地 / SMB 书源时，后台将漫画文件夹 / zip 打包为 CBZ（需共享目录有写权限）；转换后与原内容视为同一本漫画（进度/标签保留）',
-        ),
+        subtitle: const Text('刷新时自动转为 CBZ（需可写，进度保留）。'),
         dense: true,
         contentPadding: EdgeInsets.zero,
         value: s.autoConvertCbz,
@@ -3661,33 +3823,100 @@ class _HomePageState extends State<HomePage> {
     ],
   );
 
-  Widget _remoteSources(AppSettings s) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _remoteSources(AppSettings s) => _SettingsGroup(
+    title: '远程书源',
+    subtitle: 'WebDAV / SFTP 打开方式',
+    icon: Icons.cloud_outlined,
     children: [
-      const Text(
-        '远程书源',
-        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-      ),
-      const SizedBox(height: 4),
-      Text(
-        'WebDAV / SFTP 打开漫画时的策略',
-        style: Theme.of(context).textTheme.bodySmall,
-      ),
-      const SizedBox(height: 10),
-      SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: SegmentedButton<BookOpenStrategy>(
-          segments: BookOpenStrategy.values
-              .map((st) => ButtonSegment(value: st, label: Text(st.label)))
-              .toList(),
-          selected: {s.bookOpenStrategy},
-          onSelectionChanged: (vs) {
-            s.bookOpenStrategy = vs.first;
+      LayoutBuilder(
+        builder: (context, constraints) {
+          void select(BookOpenStrategy strategy) {
+            s.bookOpenStrategy = strategy;
             LibraryStore.instance.updateSettings(s);
             setState(() {});
-          },
+          }
+
+          if (constraints.maxWidth < 420) {
+            return Column(
+              children: [
+                for (final st in BookOpenStrategy.values)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Material(
+                      color: s.bookOpenStrategy == st
+                          ? Theme.of(context).colorScheme.primaryContainer
+                          : Theme.of(context).colorScheme.surfaceContainerHighest
+                                .withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(12),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: () => select(st),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                s.bookOpenStrategy == st
+                                    ? Icons.radio_button_checked
+                                    : Icons.radio_button_unchecked,
+                                size: 20,
+                                color: s.bookOpenStrategy == st
+                                    ? Theme.of(context).colorScheme.primary
+                                    : Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  st.label,
+                                  style: Theme.of(context).textTheme.bodyMedium
+                                      ?.copyWith(
+                                        fontWeight: s.bookOpenStrategy == st
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                        color: s.bookOpenStrategy == st
+                                            ? Theme.of(
+                                                context,
+                                              ).colorScheme.onPrimaryContainer
+                                            : null,
+                                      ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          }
+          return SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SegmentedButton<BookOpenStrategy>(
+              segments: BookOpenStrategy.values
+                  .map((st) => ButtonSegment(value: st, label: Text(st.label)))
+                  .toList(),
+              selected: {s.bookOpenStrategy},
+              onSelectionChanged: (vs) => select(vs.first),
+            ),
+          );
+        },
+      ),
+      Padding(
+        padding: const EdgeInsets.only(top: 8, bottom: 2),
+        child: Text(
+          '自动失败会转整本；直接流式即点即读、不占缓存。',
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
         ),
       ),
+      const SizedBox(height: 4),
       SwitchListTile(
         dense: true,
         contentPadding: EdgeInsets.zero,
@@ -3698,16 +3927,12 @@ class _HomePageState extends State<HomePage> {
           setState(() {});
         },
         title: const Text('阅读完成后删除整包（封面缓存保留）'),
-        subtitle: const Text('对"下载整本"与"自动"都有效（自动回退到整本时也算）；只删 raw 包，封面不受影响'),
+        subtitle: const Text('只删除下载包，封面缓存保留。'),
       ),
-      const SizedBox(height: 8),
-      Text(
-        '自动：流式优先，失败才整本下载；下载整本：适合网速快或想离线读（有进度条、之后秒开）；直接流式：即点即读、不占缓存',
-        style: Theme.of(context).textTheme.bodySmall,
-      ),
+      const SizedBox(height: 4),
       SwitchListTile(
         title: const Text('后台扫描远程书源'),
-        subtitle: const Text('授权或打开云端根目录后自动扫描。'),
+        subtitle: const Text('打开云端根目录后自动扫描。'),
         dense: true,
         contentPadding: EdgeInsets.zero,
         value: s.remoteBackgroundScanEnabled,
@@ -3719,7 +3944,7 @@ class _HomePageState extends State<HomePage> {
       ),
       SwitchListTile(
         title: const Text('联网获取远程封面'),
-        subtitle: const Text('关闭后保留已有封面，但不再请求新的远程封面。'),
+        subtitle: const Text('关闭后不再获取新封面。'),
         dense: true,
         contentPadding: EdgeInsets.zero,
         value: s.remoteCoverFetchEnabled,
@@ -3732,16 +3957,11 @@ class _HomePageState extends State<HomePage> {
     ],
   );
 
-  Widget _readingDefaults(AppSettings s) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _readingDefaults(AppSettings s) => _SettingsGroup(
+    title: '阅读默认',
+    subtitle: '新打开漫画的默认值',
+    icon: Icons.menu_book_outlined,
     children: [
-      const Text(
-        '阅读默认',
-        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-      ),
-      const SizedBox(height: 4),
-      Text('新打开的漫画默认使用以下设置', style: Theme.of(context).textTheme.bodySmall),
-      const SizedBox(height: 10),
       SwitchListTile(
         dense: true,
         contentPadding: EdgeInsets.zero,
@@ -3752,18 +3972,15 @@ class _HomePageState extends State<HomePage> {
           setState(() {});
         },
         title: const Text('点击漫画文件不进入详细页'),
-        subtitle: const Text(
-          '开启后点击可阅读的漫画直接阅读；手机长按可选择进入详情，电脑右键菜单提供“进入漫画详细页”选项。',
-        ),
+        subtitle: const Text('开启后点击直接阅读；长按或右键可进详情。'),
       ),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        runSpacing: 4,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          const Text('默认模式: '),
-          DropdownButton<ReadMode>(
+      const Divider(height: 18),
+      _SettingsField(
+        label: '默认模式',
+        padding: const EdgeInsets.only(top: 2),
+        child: Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: DropdownButton<ReadMode>(
             value: s.readMode,
             items: ReadMode.values
                 .map((r) => DropdownMenuItem(value: r, child: Text(r.label)))
@@ -3776,96 +3993,98 @@ class _HomePageState extends State<HomePage> {
               }
             },
           ),
-        ],
-      ),
-      const Text('宽页处理默认为:'),
-      const SizedBox(height: 6),
-      SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: SegmentedButton<WidePageMode>(
-          segments: WidePageMode.values
-              .map(
-                (mode) => ButtonSegment(value: mode, label: Text(mode.label)),
-              )
-              .toList(),
-          selected: {s.widePageMode},
-          onSelectionChanged: (modes) {
-            s.widePageMode = modes.first;
-            LibraryStore.instance.updateSettings(s);
-            setState(() {});
-          },
         ),
       ),
-      const SizedBox(height: 8),
-      const Text('双页拼接默认为:'),
-      const SizedBox(height: 6),
-      SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: SegmentedButton<DualPageMode>(
-          segments: DualPageMode.values
-              .map((d) => ButtonSegment(value: d, label: Text(d.label)))
-              .toList(),
-          selected: {s.dualPageMode},
-          onSelectionChanged: (vs) {
-            s.dualPageMode = vs.first;
-            LibraryStore.instance.updateSettings(s);
-            setState(() {});
-          },
-        ),
-      ),
-      const SizedBox(height: 8),
-      Wrap(
-        spacing: 8,
-        runSpacing: 4,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          const Text('拼接间隙: '),
-          SizedBox(
-            width: 120,
-            child: Slider(
-              value: s.dualPageGap.toDouble(),
-              min: 0,
-              max: 20,
-              divisions: 20,
-              label: '${s.dualPageGap}px',
-              onChanged: (v) {
-                s.dualPageGap = v.toInt();
-                LibraryStore.instance.updateSettings(s);
-                setState(() {});
-              },
-            ),
-          ),
-          Text('${s.dualPageGap}px'),
-        ],
-      ),
-      const SizedBox(height: 8),
-      Row(
-        children: [
-          const Text('首页单独显示'),
-          const Spacer(),
-          Switch(
-            value: s.skipFrontCover,
-            onChanged: (v) {
-              s.skipFrontCover = v;
+      _SettingsField(
+        label: '宽页处理默认',
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SegmentedButton<WidePageMode>(
+            segments: WidePageMode.values
+                .map(
+                  (mode) => ButtonSegment(value: mode, label: Text(mode.label)),
+                )
+                .toList(),
+            selected: {s.widePageMode},
+            onSelectionChanged: (modes) {
+              s.widePageMode = modes.first;
               LibraryStore.instance.updateSettings(s);
               setState(() {});
             },
           ),
-        ],
+        ),
+      ),
+      _SettingsField(
+        label: '双页拼接默认',
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SegmentedButton<DualPageMode>(
+            segments: DualPageMode.values
+                .map((d) => ButtonSegment(value: d, label: Text(d.label)))
+                .toList(),
+            selected: {s.dualPageMode},
+            onSelectionChanged: (vs) {
+              s.dualPageMode = vs.first;
+              LibraryStore.instance.updateSettings(s);
+              setState(() {});
+            },
+          ),
+        ),
+      ),
+      _SettingsField(
+        label: '拼接间隙',
+        child: Row(
+          children: [
+            Expanded(
+              child: Slider(
+                value: s.dualPageGap.toDouble(),
+                min: 0,
+                max: 20,
+                divisions: 20,
+                label: '${s.dualPageGap}px',
+                onChanged: (v) {
+                  s.dualPageGap = v.toInt();
+                  LibraryStore.instance.updateSettings(s);
+                  setState(() {});
+                },
+              ),
+            ),
+            SizedBox(
+              width: 46,
+              child: Text(
+                '${s.dualPageGap}px',
+                textAlign: TextAlign.end,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          ],
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: Row(
+          children: [
+            const Expanded(child: Text('首页单独显示')),
+            Switch(
+              value: s.skipFrontCover,
+              onChanged: (v) {
+                s.skipFrontCover = v;
+                LibraryStore.instance.updateSettings(s);
+                setState(() {});
+              },
+            ),
+          ],
+        ),
       ),
     ],
   );
 
-  Widget _keybinds(AppSettings s) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _keybinds(AppSettings s) => _SettingsGroup(
+    title: '自定义按键',
+    subtitle: '点击按键后按新键更改',
+    icon: Icons.keyboard_outlined,
+    childPadding: const EdgeInsets.only(top: 2),
     children: [
-      const Text(
-        '自定义按键',
-        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-      ),
-      const SizedBox(height: 4),
-      Text('点击右侧按键标签后,按下新按键即可更改', style: Theme.of(context).textTheme.bodySmall),
-      const SizedBox(height: 8),
       _keyRow('前进', s.keys.forwardKey, (k) {
         s.keys.forward = k.keyId;
         LibraryStore.instance.updateSettings(s);
@@ -3899,7 +4118,7 @@ class _HomePageState extends State<HomePage> {
     LogicalKeyboardKey current,
     ValueChanged<LogicalKeyboardKey> fn,
   ) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 3),
+    padding: const EdgeInsets.symmetric(vertical: 4),
     child: Row(
       children: [
         Text(label),
@@ -3913,12 +4132,15 @@ class _HomePageState extends State<HomePage> {
             if (k != null) fn(k);
           },
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            constraints: const BoxConstraints(minWidth: 64, minHeight: 36),
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
               border: Border.all(
                 color: Theme.of(context).colorScheme.outlineVariant,
               ),
-              borderRadius: BorderRadius.circular(6),
+              borderRadius: BorderRadius.circular(9),
             ),
             child: Text(
               current.debugName ?? '?',
@@ -3932,20 +4154,11 @@ class _HomePageState extends State<HomePage> {
 
   /// D7（2026-09-21）：阅读页渲染宽度。一页 1600 宽的渲染结果约 1.9 MB 要经 FRB
   /// 交给 Dart（外加解码/上传），是"翻页重"的主要来源；宽度越小结省越多、清晰度越低。
-  Widget _renderWidth(AppSettings s) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _renderWidth(AppSettings s) => _SettingsGroup(
+    title: '阅读渲染宽度',
+    subtitle: '越小越省流量，清晰度略降；重开漫画生效。',
+    icon: Icons.photo_size_select_large_outlined,
     children: [
-      const Text(
-        '阅读渲染宽度',
-        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-      ),
-      const SizedBox(height: 4),
-      Text(
-        '影响翻页时每页交给界面的数据量（标准 1600 约 1.9 MB/页）。'
-        '「省流」约省一半、翻页更轻，代价是清晰度；换档后重新翻开该书生效。',
-        style: Theme.of(context).textTheme.bodySmall,
-      ),
-      const SizedBox(height: 10),
       SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: SegmentedButton<RenderWidth>(
@@ -3963,16 +4176,11 @@ class _HomePageState extends State<HomePage> {
     ],
   );
 
-  Widget _coverQuality(AppSettings s) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _coverQuality(AppSettings s) => _SettingsGroup(
+    title: '封面质量',
+    subtitle: '影响封面清晰度和加载速度。',
+    icon: Icons.high_quality_outlined,
     children: [
-      const Text(
-        '封面质量',
-        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-      ),
-      const SizedBox(height: 4),
-      Text('影响书架封面的扫描速度与清晰度', style: Theme.of(context).textTheme.bodySmall),
-      const SizedBox(height: 10),
       SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: SegmentedButton<CoverQuality>(
@@ -4041,17 +4249,11 @@ class _HomePageState extends State<HomePage> {
       (AppTheme.zhiMangXing, '钟齐志莽行书'),
     ];
 
-    Widget section(String title, List<Widget> children) => Padding(
-      padding: const EdgeInsets.only(bottom: 22),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(title, style: theme.textTheme.titleSmall),
-          const SizedBox(height: 10),
-          ...children,
-        ],
-      ),
-    );
+    Widget section(String title, List<Widget> children, {IconData? icon}) =>
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: _SettingsGroup(title: title, icon: icon, children: children),
+        );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -4077,10 +4279,10 @@ class _HomePageState extends State<HomePage> {
                 ),
             ],
           ),
-        ]),
+        ], icon: Icons.palette_outlined),
         section('显示', [
           if (dynamicColorsAvailable) ...[
-            Text('配色来源', style: theme.textTheme.bodyMedium),
+            Text('配色来源', style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -4109,7 +4311,7 @@ class _HomePageState extends State<HomePage> {
           ],
           if (defaultTargetPlatform == TargetPlatform.android) ...[
             Text(
-              'Android 12 及以上支持系统动态配色；其他情况使用保存的 RCH 配色。',
+              '仅 Android 12+ 可用。',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
@@ -4117,7 +4319,7 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 12),
           ],
           if (showRchPalettes) ...[
-            Text('配色方案', style: theme.textTheme.bodyMedium),
+            Text('配色方案', style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
             const SizedBox(height: 8),
             LayoutBuilder(
               builder: (context, constraints) {
@@ -4159,7 +4361,7 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
           const SizedBox(height: 18),
-          Text('应用字体', style: theme.textTheme.bodyMedium),
+          Text('应用字体', style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
             initialValue: s.appFont,
@@ -4210,8 +4412,8 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 4),
                 Text(
                   s.appFont == AppTheme.zhiMangXing
-                      ? '行书较有个性，小字号信息的辨认度会降低。字体只影响应用界面。'
-                      : '字体只影响应用界面，不影响漫画图片。',
+                      ? '行书小字较难辨认。仅影响界面文字。'
+                      : '仅影响界面文字。',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                     fontFamily: AppTheme.fontFamilyFor(s.appFont),
@@ -4220,7 +4422,7 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ),
-        ]),
+        ], icon: Icons.display_settings_outlined),
         section('任务进度浮窗', [
           Wrap(
             spacing: 8,
@@ -4236,7 +4438,7 @@ class _HomePageState extends State<HomePage> {
                 ),
             ],
           ),
-        ]),
+        ], icon: Icons.picture_in_picture_alt_outlined),
         if (defaultTargetPlatform == TargetPlatform.windows)
           section('窗口', [
             Text('窗口材质', style: theme.textTheme.bodyMedium),
@@ -4270,8 +4472,8 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 6),
             Text(
               micaSupported
-                  ? '云母用于主窗口背景；卡片和输入控件仍保持清晰的主题表面。'
-                  : '云母需要 Windows 11 22H2（build 22621）或更高版本。',
+                  ? '主窗口使用云母背景。'
+                  : '需要 Windows 11 22H2 或更高版本。',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
@@ -4305,13 +4507,13 @@ class _HomePageState extends State<HomePage> {
               ),
               const SizedBox(height: 6),
               Text(
-                '仅影响应用对话框和模态底部面板。',
+                '仅影响弹窗。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
             ],
-          ]),
+          ], icon: Icons.window_outlined),
         if (isAndroidPlatform && resolveLayoutProfile(context).tablet)
           section('平板弹窗材质', [
             Wrap(
@@ -4355,12 +4557,12 @@ class _HomePageState extends State<HomePage> {
             ),
             const SizedBox(height: 6),
             Text(
-              '磨砂仅作用于应用弹窗。高对比度或减少动画时使用标准材质；如果设备卡顿，可选择标准。',
+              '仅影响弹窗；卡顿时改回标准。',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
-          ]),
+          ], icon: Icons.layers_outlined),
       ],
     );
   }
@@ -6191,7 +6393,7 @@ class _StoragePermissionTileState extends State<_StoragePermissionTile>
           )
         else if (granted)
           Text(
-            '已授予"所有文件访问"，本地书源可直接读取 /sdcard 等外部目录',
+            '已授权，可读取 /sdcard 等外部目录。',
             style: TextStyle(
               fontSize: 12,
               color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -6199,7 +6401,7 @@ class _StoragePermissionTileState extends State<_StoragePermissionTile>
           )
         else ...[
           Text(
-            '未授予"所有文件访问"。如需直接读取外部目录（如 /sdcard/Download），请点击下方按钮授权。',
+            '授权后可读取 /sdcard 等外部目录。',
             style: TextStyle(
               fontSize: 12,
               color: Theme.of(context).colorScheme.onSurfaceVariant,

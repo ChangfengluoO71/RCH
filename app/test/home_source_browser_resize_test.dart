@@ -7,6 +7,7 @@ import 'package:app/src/rust/frb_generated.dart';
 import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/ui/home_page.dart';
+import 'package:app/ui/common.dart';
 import 'package:app/ui/source_browser.dart';
 import 'package:app/ui/source_tree.dart';
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
@@ -209,7 +210,13 @@ void main() {
       expect(Navigator.of(tester.element(browser)), same(navigator));
       expect(insideText(provider.levelTwo), findsOneWidget);
       expect(
-        find.byTooltip(size.width < 600 ? '其他操作' : '更多'),
+        find.byTooltip(
+          resolveLayoutProfile(
+                    tester.element(browser),
+                  ).compact
+              ? '其他操作'
+              : '更多',
+        ),
         findsOneWidget,
       );
       expect(provider.seen, firstTraversal);

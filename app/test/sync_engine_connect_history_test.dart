@@ -55,6 +55,9 @@ void main() {
       isFalse,
       reason: '上一个用例泄漏了 _syncing（生产 finally 未跑完）',
     );
+    // 这些用例验证“自动同步开启时”的退避重试语义；默认关闭由
+    // sync_auto_default_test.dart 单独锁定。
+    engine.debugSetAutoSyncForTesting(true);
     // 清理上一轮可能遗留的定时器与退避/限流瞬时状态。
     engine.resetTransientStateForTesting();
     expect(
@@ -99,6 +102,7 @@ void main() {
     engine.setLastErrorFn = defaultSetLastError;
     engine.syncClearLastErrorFn = defaultClearLastError;
     SyncManager.instance.webdavUrl = '';
+    engine.debugSetAutoSyncForTesting(false);
     // 最后再做生命周期断言：生产 `finally` 必须已经把 `_syncing` 复位。
     // 这里**不**用复位函数把它搏平：如果它没被复位，就该红。
     expect(

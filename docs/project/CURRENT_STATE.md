@@ -1,13 +1,13 @@
 # RCH 当前项目状态
 
-> 当前状态唯一入口。最后核验：2026-10-30 15:05（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。详细证据见 [本轮核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录。
+> 当前状态唯一入口。最后核验：2026-12-21（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.1 收口记录见 [release notes](../releases/release_notes_v0.7.1.md) 与 [发布前审查](../../.trellis/tasks/12-21-desktop-tablet-ui-v3/implement.md)。
 
 ## 版本与代码基线
 
-- 当前候选版本：**v0.7.0**（仓库 `app/pubspec.yaml` 为 `0.7.0+100700`；Release 工作流按 tag 计算 Android versionCode = `100000 + major*10000 + minor*100 + patch`，`0.7.0 → 100700`）。
-- 当前分支：`local-ai/cover-quark-debug`，HEAD `48d3d99`；远程协议、凭据保险箱、S3 封面与远端统计修复尚未提交，v0.7.0 尚未打 tag / 发布。
-- 基线 Release：v0.6.7（2026-10-17）。v0.6.7..HEAD 已包含其他 agent 的 `d6596f0 feat: add 115 workflows, Android daily runs, and tablet mode`（54 files）及本轮的远程协议实现。
-- 本轮已完成 Windows Release 构建与本地 OpenList 只读验收；Android / 平板 / 115 云端仍缺真机或 Provider 验收，见下文。
+- 当前发布版本：**v0.7.1**（仓库 `app/pubspec.yaml` 为 `0.7.1+100701`；Release 工作流按 tag 计算 Android versionCode = `100000 + major*10000 + minor*100 + patch`，`0.7.1 → 110701`）。
+- 当前发布基线：`master` 上的 v0.7.1 发布提交（`ui-v3-desktop-tablet` 合并后）；v0.7.1 包含长任务可见性、手机五页 UI、桌面/平板 UI v3、阅读器控件、EH/115 与设置详情更新。
+- 基线 Release：v0.7.0（2026-10-30）。v0.7.1 已验证：Flutter 全量 654 通过 / 1 跳过；Rust lib 隔离 600 通过 / 4 忽略；`flutter analyze` 无问题；Windows debug 与 Android x86_64 debug APK 构建成功。
+- 仍缺：Windows DWM/DPI/多屏与浅色标题栏实拍、实体平板/折叠姿态、真实 115/E 站账户请求、500/5000 大库性能采样；Android / 115 云端真机验收见下文。
 
 ## 核心功能状态
 

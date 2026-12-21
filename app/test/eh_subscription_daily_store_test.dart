@@ -261,6 +261,108 @@ void main() {
       expect(cloudCalls, 0);
     });
 
+    test(
+      '每日任务在 E 站无网络时直接取消，不扫描也不启动云端阶段',
+      () async {
+        var collectCalls = 0;
+        var cloudCalls = 0;
+        final store = EhSubscriptionStore.forTest(
+          rules: {
+            'out_dir': 'C:/EH output',
+            'automation': {
+              'daily_enabled': true,
+              'last_auto_attempt_date': '2026-10-13',
+              'last_run': {
+                'date': '2026-10-13',
+                'source': 'daily_auto',
+                'status': 'claimed',
+              },
+            },
+          },
+          rulesWriter: (_) async {},
+          probeRunner: (_) async => const EhProbe(
+            host: 'e-hentai.org',
+            hostOk: false,
+            hostDetail: '诊断请求连接失败（DNS、代理、TCP 或 TLS）；5 ms',
+            tracker: 'ehtracker.org',
+            trackerOk: false,
+            trackerDetail: '主站网络不可达，未探测',
+          ),
+          collectRunner: (_) async {
+            collectCalls++;
+            return '{"stage":"done","saved":0}';
+          },
+          checkedManifestLoader: (_) async => '{"status":"empty"}',
+          dailyCloudStageRunner: (_) async {
+            cloudCalls++;
+            return const EhDailyCloudStageResult(
+              status: EhDailyCloudStageStatus.completed,
+            );
+          },
+        );
+
+        final outcome = await store.run(source: EhDailyRunSource.dailyAuto);
+
+        expect(outcome.status, EhDailyRunStatus.cancelled);
+        expect(outcome.error, ehDailyNoNetworkMessage);
+        expect(collectCalls, 0);
+        expect(cloudCalls, 0);
+        expect(store.busy, isFalse);
+        expect(
+          store.dailyAutomation.lastRun?.status,
+          EhDailyRunStatus.cancelled,
+        );
+        expect(store.dailyAutomation.lastRun?.error, ehDailyNoNetworkMessage);
+      },
+    );
+
+    test('每日扫描中途网络断开同样取消，不进入云端阶段', () async {
+      var collectCalls = 0;
+      var cloudCalls = 0;
+      final store = EhSubscriptionStore.forTest(
+        rules: {
+          'out_dir': 'C:/EH output',
+          'automation': {
+            'daily_enabled': true,
+            'last_auto_attempt_date': '2026-10-13',
+            'last_run': {
+              'date': '2026-10-13',
+              'source': 'daily_auto',
+              'status': 'claimed',
+            },
+          },
+        },
+        rulesWriter: (_) async {},
+        probeRunner: (_) async => const EhProbe(
+          host: 'e-hentai.org',
+          hostOk: true,
+          hostDetail: 'HTTP 200; 有效 HTML 页面',
+          tracker: 'ehtracker.org',
+          trackerOk: true,
+          trackerDetail: 'HTTP 200',
+        ),
+        collectRunner: (_) async {
+          collectCalls++;
+          throw StateError('EH 请求连接失败（DNS、代理、TCP 或 TLS）');
+        },
+        checkedManifestLoader: (_) async => '{"status":"empty"}',
+        dailyCloudStageRunner: (_) async {
+          cloudCalls++;
+          return const EhDailyCloudStageResult(
+            status: EhDailyCloudStageStatus.completed,
+          );
+        },
+      );
+
+      final outcome = await store.run(source: EhDailyRunSource.dailyAuto);
+
+      expect(outcome.status, EhDailyRunStatus.cancelled);
+      expect(outcome.error, ehDailyNoNetworkMessage);
+      expect(collectCalls, 1);
+      expect(cloudCalls, 0);
+      expect(store.dailyAutomation.lastRun?.status, EhDailyRunStatus.cancelled);
+    });
+
     testWidgets(
       'Daily UI is off by default and never starts collection itself',
       (tester) async {

@@ -388,6 +388,7 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
   int _materialRequestGeneration = 0;
   String? _lastWindowMaterialSetting;
   String? _lastWindowThemeModeSetting;
+  String? _lastWindowCaptionKey;
   late final AppLifecycleListener _windowLifecycleListener;
   final ExitRequestGate _exitRequestGate = ExitRequestGate();
 
@@ -605,6 +606,7 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
   }
 
   Future<void> _loadWindowMaterialCapability() async {
+    _applyWindowCaptionTheme();
     final supported = await WindowMaterialController.isMicaSupported();
     if (!mounted) return;
     setState(() {
@@ -616,6 +618,7 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
 
   void _onSettingsChanged() {
     if (!_isWindows) return;
+    _applyWindowCaptionTheme();
     final settings = LibraryStore.instance.settings;
     final material = settings.windowMaterial;
     final themeMode = settings.themeMode;
@@ -630,8 +633,43 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
 
   void _onWindowResume() {
     if (_isWindows && _micaCapabilityLoaded) {
+      _applyWindowCaptionTheme();
       unawaited(_applyWindowMaterial());
     }
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    if (_isWindows) _applyWindowCaptionTheme();
+  }
+
+  void _applyWindowCaptionTheme() {
+    if (!_isWindows) return;
+    final settings = LibraryStore.instance.settings;
+    final brightness = switch (settings.themeMode) {
+      'light' => Brightness.light,
+      'dark' => Brightness.dark,
+      _ => WidgetsBinding.instance.platformDispatcher.platformBrightness,
+    };
+    final scheme = AppTheme.build(
+      brightness: brightness,
+      palette: settings.themePalette,
+      font: settings.appFont,
+    ).colorScheme;
+    final caption = scheme.surface;
+    final text = scheme.onSurface;
+    final border = Color.lerp(scheme.surface, scheme.onSurface, 0.18)!;
+    final key =
+        '${caption.toARGB32()}-${text.toARGB32()}-${border.toARGB32()}';
+    if (key == _lastWindowCaptionKey) return;
+    _lastWindowCaptionKey = key;
+    unawaited(
+      WindowMaterialController.setCaptionColors(
+        caption: caption.toARGB32(),
+        text: text.toARGB32(),
+        border: border.toARGB32(),
+      ),
+    );
   }
 
   Future<void> _applyWindowMaterial() async {

@@ -150,7 +150,7 @@ class _SyncPanelState extends State<SyncPanel> {
         ),
         const SizedBox(height: 4),
         Text(
-          '通过 WebDAV 同步文件夹进行多设备同步；浏览使用离线索引，凭据仅保存在本机。',
+          '用 WebDAV 在多设备间同步，凭据仅存本机。',
           style: TextStyle(
             fontSize: 12,
             color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -207,7 +207,7 @@ class _SyncPanelState extends State<SyncPanel> {
           ],
         ),
         Text(
-          '同步间隔 60 秒；启动/回前台/本地变更（防抖 2 秒）自动触发；失败自动重试。',
+          '开启后每 60 秒或本地变更时同步，失败自动重试。',
           style: TextStyle(
             fontSize: 11,
             color: Theme.of(context).colorScheme.onSurfaceVariant,

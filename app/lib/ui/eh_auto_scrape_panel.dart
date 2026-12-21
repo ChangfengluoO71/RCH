@@ -244,9 +244,7 @@ class _EhAutoScrapePanelState extends State<EhAutoScrapePanel> {
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
           const SizedBox(height: 4),
           Text(
-            '选择一个书源的某个文件夹作为 E 站自动刮削目录：对该范围内**已刮削**的书，'
-            '用刮削解析出的作品名实时检索 E 站并导入标签与元数据。'
-            '只有"作品名命中且唯一"会自动写入，其余列出来等你确认。',
+            '选择书源目录，用作品名在 E 站检索并导入标签和元数据；仅唯一命中时自动写入。',
             style: theme.textTheme.bodySmall,
           ),
           const SizedBox(height: 12),

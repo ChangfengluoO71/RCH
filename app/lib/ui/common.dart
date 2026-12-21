@@ -36,7 +36,12 @@ LayoutProfile resolveLayoutProfile(BuildContext context) {
   final androidTablet = isAndroidPlatform && shortSide >= kCompactBreakpoint;
   final tablet =
       selection == 'tablet' || (selection == 'auto' && androidTablet);
-  final compact = window.width < kCompactBreakpoint || selection == 'mobile';
+  // 平板模板不再单独使用窄栏/双栏壳层：竖屏直接套手机模板，横屏套电脑模板。
+  final tabletPortrait = tablet && window.height > window.width;
+  final compact =
+      window.width < kCompactBreakpoint ||
+      selection == 'mobile' ||
+      tabletPortrait;
   final lockPortrait =
       !tablet && (selection == 'auto' && isAndroidPlatform ? true : compact);
   return LayoutProfile(

@@ -110,8 +110,7 @@ class _UpdatePanelState extends State<UpdatePanel> {
         ),
         const SizedBox(height: 4),
         Text(
-          '官方 GitHub 直连在国内可能较慢；镜像为第三方前缀代理。应用会自动从 CDN 拉取最新镜像列表，'
-          '下载失败自动切换下一个通道；也可手动填写自定义镜像前缀。',
+          'GitHub 直连较慢时可使用镜像；应用会自动更新镜像列表。',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 10),

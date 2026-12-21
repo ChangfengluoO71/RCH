@@ -102,6 +102,26 @@ abstract final class WindowMaterialController {
     }
   }
 
+  static Future<bool> setCaptionColors({
+    required int caption,
+    required int text,
+    required int border,
+  }) async {
+    if (!_isWindows || kIsWeb) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setCaptionColors', {
+            'caption': caption,
+            'text': text,
+            'border': border,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
   static Future<bool> setMaterial(
     String material, {
     required String themeMode,

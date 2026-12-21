@@ -424,7 +424,7 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
         ),
         const SizedBox(height: 4),
         Text(
-          '各缓存分类独立清理，清理后可自动重新生成',
+          '各分类独立清理，可自动重建。',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 12),
@@ -449,21 +449,21 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
               Icons.download,
               '页面缓存（page/）',
               _sizes!.page,
-              'L2 磁盘缓存，复用后秒开',
+              '复用后秒开',
               () => _clear('清空页面缓存', clearPageCache),
             ),
             _cacheRow(
               Icons.cloud_download,
               '整本下载（raw/）',
               _sizes!.raw,
-              '远程书源整本下载的原始文件',
+              '整本下载的原始文件',
               () => _clear('清空整本下载缓存', clearRawCache),
             ),
             _cacheRow(
               Icons.image,
               '封面缩略图（cover/）',
               _sizes!.cover,
-              '海报墙封面图片缓存',
+              '封面图片缓存',
               () => _clear('清空封面缓存', clearCoverCache, clearCoverMemory: true),
             ),
             _cacheRow(
@@ -477,7 +477,7 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
               Icons.storage,
               '临时文件（temp/）',
               _sizes!.temp,
-              'AI 超分输入/输出中间文件',
+              'AI 超分中间文件',
               () => _clear('清空临时文件', clearTempCache),
             ),
           ],
@@ -567,6 +567,8 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
       child: ListTile(
         dense: true,
         contentPadding: EdgeInsets.zero,
+        horizontalTitleGap: 8,
+        minLeadingWidth: 24,
         leading: Icon(
           icon,
           size: 20,
@@ -592,9 +594,15 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             OutlinedButton(
               onPressed: onClear,
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(52, 32),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
               child: const Text('清理', style: TextStyle(fontSize: 12)),
             ),
           ],

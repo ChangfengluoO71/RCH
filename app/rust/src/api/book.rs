@@ -150,6 +150,29 @@ pub async fn book_page_prefetch(
     Ok((*bytes).clone())
 }
 
+/// Report the reader's navigation trend (direction/streak) so neighbour
+/// prefetching can prioritize the direction the reader is moving.
+pub async fn book_set_prefetch_plan(
+    handle: u64,
+    anchor: u32,
+    direction: i32,
+    streak: u32,
+    target_width: Option<u32>,
+) -> Result<()> {
+    let reader = {
+        let guard = sessions().lock().unwrap();
+        guard
+            .get(&handle)
+            .map(|session| Arc::clone(&session.reader))
+    };
+    let reader = reader.ok_or_else(|| anyhow::anyhow!("无效的书句柄: {handle}"))?;
+    tokio::task::spawn_blocking(move || {
+        reader.plan_prefetch(anchor, direction, streak, target_width);
+    })
+    .await?;
+    Ok(())
+}
+
 /// Query dimensions without rasterizing the page when the format supports it.
 pub async fn book_page_dimensions(handle: u64, index: u32) -> Result<Option<BookPageDimensions>> {
     let reader = {

@@ -8,6 +8,7 @@ use crate::remote_scan::adapter::{RemoteCapabilities, RemoteProviderAdapter, Rem
 use crate::remote_scan::model::{classify, normalize_path, RemoteEntry};
 use crate::source::baidu::{self as baidu_source, BaiduClient};
 use crate::source::cloud115::{self as cloud115_source, Cloud115Client, Cloud115WebClient};
+use crate::source::mobile139::{self as mobile139_source, Mobile139Client};
 use crate::source::quark::{self as quark_source, QuarkClient};
 use crate::source::ftp::{FtpClient, FtpFile};
 use crate::source::s3::{S3Client, S3File};
@@ -29,6 +30,7 @@ static CLOUD115_SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Cloud115Client>>>> = O
 static CLOUD115_COOKIE_SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Cloud115WebClient>>>> =
     OnceLock::new();
 static QUARK_SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<QuarkClient>>>> = OnceLock::new();
+static MOBILE139_SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Mobile139Client>>>> = OnceLock::new();
 static NEXT: OnceLock<Mutex<u64>> = OnceLock::new();
 
 /// 正在进行的下载进度追踪表(session_id -> DownloadProgress)。
@@ -42,6 +44,7 @@ static CLOUD115_DOWNLOADS: OnceLock<Mutex<HashMap<u64, Arc<DownloadProgress>>>> 
 static CLOUD115_COOKIE_DOWNLOADS: OnceLock<Mutex<HashMap<u64, Arc<DownloadProgress>>>> =
     OnceLock::new();
 static QUARK_DOWNLOADS: OnceLock<Mutex<HashMap<u64, Arc<DownloadProgress>>>> = OnceLock::new();
+static MOBILE139_DOWNLOADS: OnceLock<Mutex<HashMap<u64, Arc<DownloadProgress>>>> = OnceLock::new();
 
 fn downloads() -> &'static Mutex<HashMap<u64, Arc<DownloadProgress>>> {
     DOWNLOADS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -113,6 +116,14 @@ fn quark_sessions() -> &'static Mutex<HashMap<u64, Arc<QuarkClient>>> {
 
 fn quark_downloads() -> &'static Mutex<HashMap<u64, Arc<DownloadProgress>>> {
     QUARK_DOWNLOADS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mobile139_sessions() -> &'static Mutex<HashMap<u64, Arc<Mobile139Client>>> {
+    MOBILE139_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mobile139_downloads() -> &'static Mutex<HashMap<u64, Arc<DownloadProgress>>> {
+    MOBILE139_DOWNLOADS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn next_id() -> u64 {
@@ -192,6 +203,15 @@ pub(crate) fn get_quark_session(id: u64) -> Result<Arc<QuarkClient>> {
         .get(&id)
         .map(Arc::clone)
         .ok_or_else(|| anyhow::anyhow!("无效的夸克网盘会话: {id}"))
+}
+
+pub(crate) fn get_mobile139_session(id: u64) -> Result<Arc<Mobile139Client>> {
+    mobile139_sessions()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(Arc::clone)
+        .ok_or_else(|| anyhow::anyhow!("无效的移动云盘会话: {id}"))
 }
 
 /// 打开策略（全局设置传入）：auto=先下载失败转流式，download=强制整本，stream=直接流式。
@@ -319,7 +339,7 @@ pub fn log_reader_timing(
         _ => return Err("invalid reader timing stage".to_string()),
     };
     let source_type = match source_type.as_str() {
-        "local" | "smb" | "webdav" | "sftp" | "baidu" | "115" | "quark" => source_type,
+        "local" | "smb" | "webdav" | "sftp" | "baidu" | "115" | "quark" | "139" => source_type,
         _ => return Err("invalid reader timing source".to_string()),
     };
     let result = match result.as_str() {
@@ -451,6 +471,7 @@ enum RemoteSessionClient {
     Cloud115(Arc<Cloud115Client>),
     Cloud115Cookie(Arc<Cloud115WebClient>),
     Quark(Arc<QuarkClient>),
+    Mobile139(Arc<Mobile139Client>),
 }
 
 struct SessionRemoteAdapter {
@@ -553,6 +574,7 @@ fn scan_io_error(error: io::Error) -> RemoteScanError {
         RemoteScanError::Unauthorized
     } else if text.contains("403")
         || text.contains("forbidden")
+        || text.contains("直链失效")
         || text.contains("access to the smb share or path was denied")
     {
         RemoteScanError::Forbidden
@@ -603,6 +625,7 @@ impl RemoteProviderAdapter for SessionRemoteAdapter {
             RemoteSessionClient::Cloud115(c) => c.list(&provider_path),
             RemoteSessionClient::Cloud115Cookie(c) => c.list(&provider_path),
             RemoteSessionClient::Quark(c) => c.list(&provider_path),
+            RemoteSessionClient::Mobile139(c) => c.list(&provider_path),
         }
         .map_err(scan_error)?;
         let mapped = entries
@@ -682,6 +705,10 @@ impl RemoteProviderAdapter for SessionRemoteAdapter {
                 let info = c.downlink(&provider_path).map_err(scan_error)?;
                 c.read_range_url(&info.url, offset, &mut bytes)
             }
+            RemoteSessionClient::Mobile139(c) => {
+                let info = c.downlink(&provider_path).map_err(scan_error)?;
+                c.read_range_url(&info.url, offset, &mut bytes)
+            }
         }
         .map_err(scan_io_error)?;
         bytes.truncate(read);
@@ -754,6 +781,10 @@ impl RemoteProviderAdapter for SessionRemoteAdapter {
                 let info = c.downlink(&provider_path).map_err(scan_error)?;
                 c.probe_checked(&info.url)?.supported
             }
+            RemoteSessionClient::Mobile139(c) => {
+                let info = c.downlink(&provider_path).map_err(scan_error)?;
+                c.probe_checked(&info.url)?.supported
+            }
         };
         Ok(RemoteCapabilities {
             range_read,
@@ -776,6 +807,7 @@ fn remote_folder_cache_ns(source_type: &str, session: u64, path: &str) -> Result
             }
         }
         "quark" => get_quark_session(session)?.origin(),
+        "139" => get_mobile139_session(session)?.origin(),
         _ => return Err(anyhow!("unsupported remote folder source type")),
     };
     Ok(format!("{source_type}|{origin}|{}", normalize_path(path)))
@@ -900,6 +932,11 @@ pub(crate) fn remote_provider_adapter(
             let root = client.root().to_string();
             (RemoteSessionClient::Quark(client), root, true)
         }
+        "139" => {
+            let client = get_mobile139_session(session)?;
+            let root = client.root().to_string();
+            (RemoteSessionClient::Mobile139(client), root, true)
+        }
         _ => unreachable!("source type was validated above"),
     };
     let root = if root_path.trim().is_empty() || root_path == "/" {
@@ -919,7 +956,7 @@ pub(crate) fn remote_provider_adapter(
 fn supports_remote_scan(source_type: &str) -> bool {
     matches!(
         source_type,
-        "webdav" | "smb" | "sftp" | "ftp" | "s3" | "baidu" | "115" | "quark"
+        "webdav" | "smb" | "sftp" | "ftp" | "s3" | "baidu" | "115" | "quark" | "139"
     )
 }
 
@@ -965,7 +1002,7 @@ mod remote_scan_adapter_tests {
 
     #[test]
     fn provider_factory_contract_covers_every_remote_source_and_excludes_local_only_sources() {
-        for source_type in ["webdav", "smb", "sftp", "baidu", "115", "quark"] {
+        for source_type in ["webdav", "smb", "sftp", "baidu", "115", "quark", "139"] {
             assert!(supports_remote_scan(source_type), "{source_type}");
         }
         for source_type in ["local", "m8", "unknown"] {
@@ -1063,6 +1100,14 @@ pub async fn open_cached_remote_book(
             (
                 quark_source::raw_cache_path(&origin, &path),
                 format!("quark|{}|{}", origin, path),
+            )
+        }
+        "139" => {
+            let client = get_mobile139_session(session).map_err(|e| e.to_string())?;
+            let origin = client.origin();
+            (
+                mobile139_source::raw_cache_path(&origin, &path),
+                format!("139|{}|{}", origin, path),
             )
         }
         _ => return Err(format!("未知远程书源类型: {kind}")),
@@ -1649,6 +1694,59 @@ pub async fn quark_qr_poll(token: String, request_id: String) -> Result<i32> {
 /// 第三步：扫码确认后换取 Cookie（`k=v; k2=v2`）。
 pub async fn quark_qr_result(token: String, request_id: String) -> Result<String> {
     tokio::task::spawn_blocking(move || quark_source::web_qr_cookie(&token, &request_id)).await?
+}
+
+/// 移动云盘扫码登录二维码。
+pub struct Mobile139QrPayload {
+    pub token: String,
+    pub qrcode: String,
+    pub expires_at_ms: i64,
+}
+
+/// 移动云盘扫码状态：0 等待 / 1 已扫码待确认 / 2 已确认 / 3 过期 / 4 取消 / -1 失败。
+pub struct Mobile139QrPoll {
+    pub status: i32,
+    pub message: String,
+}
+
+/// 移动云盘扫码成功后的登录信息。
+pub struct Mobile139LoginInfo {
+    pub authorization: String,
+    pub account: String,
+}
+
+/// 第一步：获取移动云盘扫码登录二维码（手机「中国移动云盘」App 扫码）。
+pub async fn mobile139_qr_start() -> Result<Mobile139QrPayload> {
+    let payload = tokio::task::spawn_blocking(mobile139_source::qr_start).await??;
+    Ok(Mobile139QrPayload {
+        token: payload.token,
+        qrcode: payload.qrcode,
+        expires_at_ms: payload.expires_at_ms,
+    })
+}
+
+/// 第二步：轮询扫码状态。
+pub async fn mobile139_qr_poll(token: String) -> Result<Mobile139QrPoll> {
+    let poll = tokio::task::spawn_blocking(move || mobile139_source::qr_poll(&token)).await??;
+    Ok(Mobile139QrPoll {
+        status: poll.status,
+        message: poll.message,
+    })
+}
+
+/// 第三步：取出扫码成功后的 Authorization/账号（消费会话）。
+pub async fn mobile139_qr_result(token: String) -> Result<Mobile139LoginInfo> {
+    let login = tokio::task::spawn_blocking(move || mobile139_source::qr_take_login(&token))
+        .await??;
+    Ok(Mobile139LoginInfo {
+        authorization: login.authorization,
+        account: login.account,
+    })
+}
+
+/// 取消扫码并清空内存中的会话密钥。
+pub fn mobile139_qr_cancel(token: String) {
+    mobile139_source::qr_cancel(&token);
 }
 
 /// 连接 115（Cookie 模式）：列表根目录做连通性测试，返回会话。
@@ -2340,6 +2438,295 @@ pub async fn quark_cover(
     })
 }
 
+// ============================================================
+// 移动云盘（139 网盘）书源（personal_new 私有网页 API，扫码登录）
+// ============================================================
+
+/// 移动云盘会话信息。
+pub struct Mobile139SessionInfo {
+    pub id: u64,
+    pub root: String,
+    /// "139"
+    pub capability_label: String,
+    /// 会话内可能已续期/回写的 Authorization；Dart 侧与 DB 不一致时回写。
+    pub authorization: String,
+}
+
+/// 连接移动云盘：校验 Authorization + 根目录连通性测试，返回会话。
+pub async fn mobile139_connect(
+    authorization: String,
+    root_id: String,
+) -> Result<Mobile139SessionInfo> {
+    let (client, root) = tokio::task::spawn_blocking(
+        move || -> Result<(Mobile139Client, String)> {
+            let client = Mobile139Client::new(&authorization, &root_id)?;
+            client.check()?;
+            let root = client.root().to_string();
+            Ok((client, root))
+        },
+    )
+    .await??;
+    let id = next_id();
+    let current_authorization = client.authorization();
+    mobile139_sessions()
+        .lock()
+        .unwrap()
+        .insert(id, Arc::new(client));
+    Ok(Mobile139SessionInfo {
+        id,
+        root,
+        capability_label: "139".to_string(),
+        authorization: current_authorization,
+    })
+}
+
+/// 断开移动云盘会话。
+pub async fn mobile139_disconnect(id: u64) {
+    let client = mobile139_sessions().lock().unwrap().remove(&id);
+    if let Some(client) = client {
+        let _ = tokio::task::spawn_blocking(move || drop(client)).await;
+    }
+}
+
+/// 列出移动云盘目录（path 为文件夹 fileId，根目录 `/`）。
+pub async fn mobile139_list(session: u64, path: String) -> Result<Vec<DirEntry>> {
+    let client = get_mobile139_session(session)?;
+    let entries = tokio::task::spawn_blocking(move || client.list(&path)).await??;
+    Ok(entries
+        .into_iter()
+        .map(|e| DirEntry {
+            name: e.name,
+            path: e.path,
+            is_dir: e.is_dir,
+            size: e.size,
+            mtime: e.mtime,
+        })
+        .collect())
+}
+
+/// 打开移动云盘上的书籍（path 为 fileId，三态策略；格式探测走真实文件名）。
+pub async fn open_mobile139_book(
+    session: u64,
+    path: String,
+    strategy: String,
+) -> Result<BookInfo> {
+    let client = get_mobile139_session(session)?;
+    let origin = client.origin();
+    let cache_ns = format!("139|{}|{}", origin, path);
+    let strat = parse_strategy(&strategy);
+
+    let progress = if strat != OpenStrategy::Stream {
+        let p = Arc::new(DownloadProgress::new(0));
+        mobile139_downloads()
+            .lock()
+            .unwrap()
+            .insert(session, Arc::clone(&p));
+        Some(p)
+    } else {
+        None
+    };
+
+    let book = {
+        let client = Arc::clone(&client);
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || -> Result<Box<dyn document::Document>> {
+            let open_local =
+                |local_path: std::path::PathBuf| -> Result<Box<dyn document::Document>> {
+                    let name = local_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file.cbz".to_string());
+                    let src = crate::source::local::LocalFile::open(&local_path)?;
+                    document::open_document(src, &name)
+                };
+            let started = std::time::Instant::now();
+            let open_stream = |client: Arc<Mobile139Client>| -> Result<Box<dyn document::Document>> {
+                let name = client.resolve_name(&path)?;
+                let info = client.downlink(&path)?;
+                let (supports, size) = client.probe(&info.url);
+                if !supports {
+                    anyhow::bail!("移动云盘直链不支持 Range，请改用整本下载策略");
+                }
+                let src = mobile139_source::Mobile139File::new(
+                    client,
+                    path.clone(),
+                    size,
+                    info.url,
+                );
+                document::open_document(src, &name)
+            };
+            match strat {
+                OpenStrategy::Download => {
+                    let local_path = client.download_to_raw_cache(&path, progress)?;
+                    tracing::info!("移动云盘整本已缓存: {}", local_path.display());
+                    open_local(local_path)
+                }
+                OpenStrategy::Stream => {
+                    match mobile139_source::raw_cache_path(&client.origin(), &path) {
+                        Some(local_path) => {
+                            tracing::info!(
+                                "移动云盘命中缓存，直接本地打开: {}",
+                                local_path.display()
+                            );
+                            open_local(local_path)
+                        }
+                        None => open_stream(Arc::clone(&client)),
+                    }
+                }
+                OpenStrategy::Auto => {
+                    match mobile139_source::raw_cache_path(&client.origin(), &path) {
+                        Some(local_path) => {
+                            tracing::info!(
+                                "移动云盘命中缓存，直接本地打开: {}",
+                                local_path.display()
+                            );
+                            reader_diag(&format!(
+                                "reader_open mode=raw-cache ms={} name={}",
+                                started.elapsed().as_millis(),
+                                file_stem(&path)
+                            ));
+                            open_local(local_path)
+                        }
+                        None => match open_stream(Arc::clone(&client)) {
+                            Ok(book) => {
+                                tracing::info!("移动云盘流式打开成功");
+                                reader_diag(&format!(
+                                    "reader_open mode=stream ms={} name={}",
+                                    started.elapsed().as_millis(),
+                                    file_stem(&path)
+                                ));
+                                Ok(book)
+                            }
+                            Err(e) => {
+                                tracing::warn!("移动云盘流式失败，回退整本下载: {e}");
+                                let stream_ms = started.elapsed().as_millis();
+                                let fallback_started = std::time::Instant::now();
+                                let local_path =
+                                    client.download_to_raw_cache(&path, progress)?;
+                                let download_ms = fallback_started.elapsed().as_millis();
+                                tracing::info!(
+                                    "移动云盘整本已缓存: {}",
+                                    local_path.display()
+                                );
+                                let book = open_local(local_path)?;
+                                reader_diag(&format!(
+                                    "reader_open mode=fallback-download stream_ms={stream_ms} download_ms={download_ms} total_ms={} name={}",
+                                    started.elapsed().as_millis(),
+                                    file_stem(&path)
+                                ));
+                                Ok(book)
+                            }
+                        },
+                    }
+                }
+            }
+        })
+        .await??
+    };
+
+    if strat != OpenStrategy::Stream {
+        mobile139_downloads().lock().unwrap().remove(&session);
+    }
+    Ok(register_book(book, &cache_ns))
+}
+
+/// 移动云盘下载进度（0.0~1.0，非下载中返回 1.0）。
+pub fn mobile139_download_progress(session: u64) -> f64 {
+    mobile139_downloads()
+        .lock()
+        .unwrap()
+        .get(&session)
+        .map(|p| p.fraction())
+        .unwrap_or(1.0)
+}
+
+/// 移动云盘书籍是否已有 raw/ 本地缓存。
+pub fn mobile139_has_raw_cache(session: u64, path: String) -> bool {
+    let client = match get_mobile139_session(session) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    mobile139_source::raw_cache_path(&client.origin(), &path).is_some()
+}
+
+/// 移动云盘书籍封面（cover/ 磁盘缓存 → raw/ 本地缓存 → 流式解码）。
+pub async fn mobile139_cover(
+    session: u64,
+    path: String,
+    page: u32,
+    width: u32,
+    height: u32,
+    crop: Option<CropRect>,
+) -> Result<PageImage> {
+    let client = get_mobile139_session(session)?;
+    let origin = client.origin();
+    let crop_tuple = crop.as_ref().map(|r| (r.x, r.y, r.w, r.h));
+    let cache_lookup_path = mobile139_source::raw_cache_path(&origin, &path)
+        .or_else(|| Some(std::path::PathBuf::from(&path)));
+    if let Some(ref lookup) = cache_lookup_path {
+        let lookup_str = lookup.to_string_lossy();
+        if let Some((rgba, w, h)) =
+            cache::cover_cache_read(&lookup_str, page, width, height, crop_tuple)
+        {
+            return Ok(PageImage {
+                rgba,
+                width: w,
+                height: h,
+            });
+        }
+    }
+    let origin_clone = origin.clone();
+    let path_clone = path.clone();
+    let client_clone = Arc::clone(&client);
+    let img = tokio::task::spawn_blocking(move || -> Result<crate::decode::DecodedImage> {
+        let name = client_clone.resolve_name(&path_clone)?;
+        let governor = crate::reader::blocking_request_governor();
+        let _permit = governor.acquire(crate::reader::RequestPriority::Cover)?;
+        if let Some(local_path) =
+            mobile139_source::raw_cache_path(&origin_clone, &path_clone)
+        {
+            let src = crate::source::local::LocalFile::open(&local_path)?;
+            let book = document::open_document(src, &name)?;
+            let bytes = book.page_bytes(page)?;
+            let crop = crop.map(|r| (r.x, r.y, r.w, r.h));
+            return crate::decode::decode_cover(&bytes, width, height, crop);
+        }
+        let info = client_clone.downlink(&path_clone)?;
+        let (supports, size) = client_clone.probe(&info.url);
+        if !supports {
+            anyhow::bail!("远程封面需要 Range 支持");
+        }
+        let src = mobile139_source::Mobile139File::new(
+            client_clone,
+            path_clone.clone(),
+            size,
+            info.url,
+        );
+        let book = document::open_document(src, &name)?;
+        let bytes = book.page_bytes(page)?;
+        let crop = crop.map(|r| (r.x, r.y, r.w, r.h));
+        crate::decode::decode_cover(&bytes, width, height, crop)
+    })
+    .await??;
+    let cache_write_path = mobile139_source::raw_cache_path(&origin, &path)
+        .or_else(|| Some(std::path::PathBuf::from(&path)));
+    if let Some(ref wp) = cache_write_path {
+        let _ = cache::cover_cache_write(
+            &wp.to_string_lossy(),
+            page,
+            width,
+            height,
+            crop_tuple,
+            &img.rgba,
+        );
+    }
+    Ok(PageImage {
+        rgba: img.rgba,
+        width: img.width,
+        height: img.height,
+    })
+}
+
 /// 生成 WebDAV 书籍封面缩略图(取第 page 页,等比缩放 + 中心裁剪到 w×h)。
 /// 封面结果写入磁盘缓存（cover/）供后续秒开。
 /// 优先走磁盘缓存 → raw/ 本地缓存 → HTTP Range 流式。
@@ -2348,7 +2735,7 @@ pub async fn quark_cover(
 /// Dart 只传它本来就在用的 logical source fields —— **不得**传 origin / endpoint /
 /// raw path / cache key / hash。`kind` 取值与仓库既有的
 /// `open_cached_remote_book(kind, ..)` 保持一致：
-/// `"webdav" | "sftp" | "baidu" | "115" | "115web" | "quark"`。
+/// `"webdav" | "sftp" | "baidu" | "115" | "115web" | "quark" | "139"`。
 pub struct LegacyCoverLocalLookupDto {
     pub kind: String,
     /// WebDAV：书源 URL（authority 由 production 构造函数派生的 origin 决定）。
@@ -2408,6 +2795,7 @@ fn legacy_cover_authority(lookup: &LegacyCoverLocalLookupDto) -> Option<String> 
         "quark" => QuarkClient::new("", &lookup.root)
             .ok()
             .map(|client| client.origin()),
+        "139" => Some(crate::source::mobile139::origin_for_root(&lookup.root)),
         _ => None,
     }
 }
@@ -2443,6 +2831,10 @@ pub fn read_legacy_cover_local(lookup: LegacyCoverLocalLookupDto) -> Option<Page
             None => (logical_path_buf, None),
         },
         "quark" => match crate::source::quark::raw_cache_path(&authority, logical) {
+            Some(raw) => (raw, Some(logical_path_buf)),
+            None => (logical_path_buf, None),
+        },
+        "139" => match crate::source::mobile139::raw_cache_path(&authority, logical) {
             Some(raw) => (raw, Some(logical_path_buf)),
             None => (logical_path_buf, None),
         },

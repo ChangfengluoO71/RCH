@@ -6,6 +6,7 @@ import 'package:app/store/ai_upscale_manager.dart';
 import 'package:app/store/baidu_session.dart';
 import 'package:app/store/cloud115_session.dart';
 import 'package:app/store/library_catalog.dart';
+import 'package:app/store/mobile139_session.dart';
 import 'package:app/store/quark_session.dart';
 import 'package:app/store/ftp_session.dart';
 import 'package:app/store/s3_session.dart';
@@ -206,6 +207,11 @@ class _BookDetailPageState extends State<BookDetailPage> {
                   ),
                   'quark' => await openQuarkBook(
                     session: await quarkSessionFor(s),
+                    path: providerPath,
+                    strategy: strategy,
+                  ),
+                  '139' => await openMobile139Book(
+                    session: await mobile139SessionFor(s),
                     path: providerPath,
                     strategy: strategy,
                   ),

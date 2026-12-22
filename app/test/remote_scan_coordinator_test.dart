@@ -347,6 +347,53 @@ void main() {
     },
   );
 
+  test('recent persisted success suppresses automatic scan across restart window', () async {
+    var now = DateTime.utc(2026, 12, 22, 8, 0);
+    final modes = <String>[];
+    final source = BookSource(
+      id: 'throttle-1',
+      type: 'webdav',
+      name: 'Cloud',
+      path: '/',
+    );
+    final coordinator = RemoteScanCoordinator(
+      debounce: const Duration(minutes: 15),
+      clock: () => now,
+      statusCall: (id) async => RemoteScanStatus(
+        sourceId: id,
+        status: 'complete',
+        mode: 'incremental',
+        generation: 3,
+        lastSuccess: now.subtract(const Duration(minutes: 5)),
+      ),
+      start:
+          ({
+            required source,
+            required session,
+            required rootPath,
+            required mode,
+          }) async {
+            modes.add(mode);
+            return RemoteScanStatus(
+              sourceId: source.id,
+              status: 'complete',
+              mode: mode,
+              generation: 4,
+              lastSuccess: now,
+            );
+          },
+    );
+    addTearDown(coordinator.dispose);
+
+    await coordinator.restoreStatuses([source]);
+    await coordinator.ensureForSession(source, BigInt.one);
+    expect(modes, isEmpty, reason: 'persisted success 5 minutes ago must throttle');
+
+    now = now.add(const Duration(minutes: 16));
+    await coordinator.ensureForSession(source, BigInt.one);
+    expect(modes, ['incremental']);
+  });
+
   test('session triggers coalesce and later trigger is incremental', () async {
     final first = Completer<RemoteScanStatus>();
     final modes = <String>[];

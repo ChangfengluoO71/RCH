@@ -41,6 +41,15 @@ pub trait Document: Send + Sync {
 
     fn page_bytes(&self, index: u32) -> Result<Vec<u8>>;
 
+    /// 该格式是否真正按 `target_width` 渲染不同字节。
+    ///
+    /// 非 PDF 格式的页本身就是现成图片，`page_bytes_for_display` 默认忽略宽度；
+    /// 若缓存仍按宽度分 key，同一页会产生重复远端下载与重复预取（例如宽页检测的
+    /// 512px 预览与正式宽度）。默认 false；只有 PDF 覆盖为 true。
+    fn uses_render_width(&self) -> bool {
+        false
+    }
+
     /// 按**显示尺寸**渲染一页（封面等"只看小图"的场景）。
     ///
     /// 默认实现回退到 [`Document::page_bytes`]：大多数格式的页本身就是一张现成图片，

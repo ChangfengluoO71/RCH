@@ -6,6 +6,8 @@ import 'dart:ui' as ui;
 import 'package:app/src/rust/api/book.dart' show BookInfo;
 import 'package:app/store/book_open_coordinator.dart';
 import 'package:app/store/sftp_session.dart';
+import 'package:app/store/mobile139_session.dart'
+    show isMobile139AuthExpiredError;
 import 'package:app/store/quark_session.dart' show isQuarkCookieExpiredError;
 import 'package:app/store/remote_scan_models.dart';
 import 'package:app/ui/opener.dart';
@@ -14,6 +16,7 @@ import 'package:app/store/reader_display.dart';
 import 'package:app/store/remote_cache_cleanup.dart';
 import 'package:app/ui/reader_page_services.dart';
 import 'package:app/ui/common.dart';
+import 'package:app/ui/mobile139_qr_scan.dart';
 import 'package:app/ui/quark_qr_scan.dart';
 import 'package:app/ui/webtoon_navigation.dart';
 import 'package:app/ui/rch_overlay.dart';
@@ -220,11 +223,14 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   BookInfo? _book;
   int _page = 0;
   int _viewIndex = 0;
+  int _prefetchDirection = 0;
+  int _prefetchStreak = 0;
   String? _error;
   BookOpenStage _openStage = BookOpenStage.openingBook;
   BookOpenStage? _failedAtStage;
   int _openGeneration = 0;
   bool _quarkCookieRecoveryAttempted = false;
+  bool _mobile139RecoveryAttempted = false;
   bool _refreshingQuarkIndex = false;
   int _initialPageIndex = 0;
   bool _firstPageLogged = false;
@@ -1206,6 +1212,8 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     _webtoonProgrammaticScroll = false;
     _webtoonLoadTarget = null;
     _webtoonPendingAttachPage = null;
+    _prefetchDirection = 0;
+    _prefetchStreak = 0;
     final source = widget.source;
     final strategy = _services.settings.bookOpenStrategy;
     final oldBook = _book;
@@ -1340,6 +1348,11 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         isCurrent: isCurrent,
       );
       if (recovered || !isCurrent()) return;
+      final recovered139 = await _tryRecoverMobile139Auth(
+        error,
+        isCurrent: isCurrent,
+      );
+      if (recovered139 || !isCurrent()) return;
       if (!mounted) return;
       if (error is SftpHostKeyTrustRequired &&
           source != null &&
@@ -1422,8 +1435,49 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     return true;
   }
 
+  Future<bool> _tryRecoverMobile139Auth(
+    Object error, {
+    required bool Function() isCurrent,
+  }) async {
+    final source = widget.source;
+    if (source == null ||
+        !source.isMobile139 ||
+        _mobile139RecoveryAttempted ||
+        !isMobile139AuthExpiredError(error)) {
+      return false;
+    }
+    _mobile139RecoveryAttempted = true;
+    final messenger = ScaffoldMessenger.of(context);
+    final auth = await scanMobile139Login(
+      context,
+      onError: (message) {
+        if (!isCurrent()) return;
+        messenger.showSnackBar(SnackBar(content: Text(message)));
+      },
+    );
+    if (!isCurrent() || auth == null || auth.trim().isEmpty) return false;
+    try {
+      source.cookie = auth;
+      await _services.updateSource(source.id, cookie: auth);
+    } catch (saveError) {
+      if (isCurrent()) {
+        messenger.showSnackBar(
+          SnackBar(content: Text('保存移动云盘登录状态失败：$saveError')),
+        );
+      }
+      return false;
+    }
+    try {
+      _services.clearMobile139Session(source.id);
+    } catch (_) {}
+    if (!isCurrent()) return false;
+    await _open();
+    return true;
+  }
+
   void _retryOpen() {
     _quarkCookieRecoveryAttempted = false;
+    _mobile139RecoveryAttempted = false;
     unawaited(_open());
   }
 
@@ -2006,9 +2060,15 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
       : _viewOfPage(page) == _viewIndex;
 
   int _pageLoadQueuePriority(int page) {
-    if (page == _pageLoadFocusPage()) return 0;
+    final focus = _pageLoadFocusPage();
+    if (page == focus) return 0;
     if (_mode != ReadMode.webtoon && _isFocusedPageLoad(page)) return 1;
-    return 2 + (page - _pageLoadFocusPage()).abs();
+    final delta = page - focus;
+    final aligned = _prefetchDirection != 0 &&
+            delta.sign == _prefetchDirection
+        ? 0
+        : 1;
+    return 2 + delta.abs() * 2 + aligned;
   }
 
   void _enqueuePageLoad(_QueuedPageLoad request) {
@@ -2223,7 +2283,17 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         );
         if (recovered || !isCurrent()) return;
       }
-      if (attempt < 3 && !isQuarkAuthFailure) {
+      final isMobile139AuthFailure =
+          widget.source?.isMobile139 == true &&
+          isMobile139AuthExpiredError(error);
+      if (isMobile139AuthFailure) {
+        final recovered = await _tryRecoverMobile139Auth(
+          error,
+          isCurrent: isCurrent,
+        );
+        if (recovered || !isCurrent()) return;
+      }
+      if (attempt < 3 && !isQuarkAuthFailure && !isMobile139AuthFailure) {
         setState(() {
           _pageLoads[page] = _PageLoadState(
             status: _PageLoadStatus.loading,
@@ -2312,6 +2382,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     final state = _pageLoads[page];
     if (book == null || state?.status != _PageLoadStatus.failed) return;
     _quarkCookieRecoveryAttempted = false;
+    _mobile139RecoveryAttempted = false;
     final requestGeneration = (_pageRequestGenerations[page] ?? 0) + 1;
     setState(() {
       _bytes.remove(page);
@@ -2405,6 +2476,37 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   bool _isDual() => pairOf(_page).$2 != null;
 
   // ---- 翻页 ----
+  /// 将用户翻页/跳转趋势报告给 Rust 预取调度；同页重复报告去重。
+  void _reportPrefetchTrend(int oldPage, int newPage, {required bool jump}) {
+    if (oldPage == newPage) return;
+    final dir = newPage > oldPage ? 1 : -1;
+    if (jump) {
+      _prefetchDirection = dir;
+      _prefetchStreak = 0;
+    } else if (dir == _prefetchDirection) {
+      _prefetchStreak = (_prefetchStreak + 1).clamp(0, 5);
+    } else {
+      _prefetchDirection = dir;
+      _prefetchStreak = 1;
+    }
+    final book = _book;
+    if (book == null) return;
+    final width = _renderWidthPixelsForDisplay(
+      split: _isSplitSourcePage(newPage),
+    );
+    unawaited(
+      _services
+          .bookSetPrefetchPlan(
+            handle: book.handle,
+            anchor: newPage,
+            direction: _prefetchDirection,
+            streak: _prefetchStreak,
+            targetWidth: width,
+          )
+          .catchError((_) {}),
+    );
+  }
+
   /// 前进一屏。**在已经到达阅读顺序末端时继续前进**才提示"要不要再随机一本"
   /// （而不是一翻到尾页就弹窗——那会在正常阅读到最后一页时打扰）。
   void _forward() {
@@ -2569,10 +2671,12 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     if (targetView < 0 || targetView >= _viewCount()) return; // 视口边界：原地不动
     final n = _pageOfView(targetView);
     if (targetView == _viewIndex) return;
+    final oldPage = _page;
     setState(() {
       _page = n;
       _viewIndex = targetView;
     });
+    _reportPrefetchTrend(oldPage, n, jump: false);
     _observeCurrentCompletion();
     _photoCtrlOf(n).reset();
     _scaleStateCtrlOf(n).reset();
@@ -2698,6 +2802,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     if (book == null || book.pageCount <= 0) return;
     final page = requestedPage.clamp(0, book.pageCount - 1);
     final waitingForFirstPage = _openStage == BookOpenStage.loadingFirstPage;
+    final oldPage = _page;
     setState(() {
       _page = page;
       _viewIndex = _viewOfPage(page);
@@ -2707,6 +2812,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
       _firstPageLogged = false;
       _firstPageWatch = Stopwatch()..start();
     }
+    _reportPrefetchTrend(oldPage, page, jump: true);
     _observeCurrentCompletion();
     if (_mode == ReadMode.webtoon) {
       _scrollWebtoonToPage(page);
@@ -3409,6 +3515,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         final p = _pageOfView(v);
         if (v == _viewIndex) return;
         _noteReaderActivity();
+        final oldPage = _page;
         setState(() {
           _page = p;
           _viewIndex = v;
@@ -3416,6 +3523,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
           _scaleStateCtrlOf(p).reset();
           _dualZoomCtrl.value = Matrix4.identity();
         });
+        _reportPrefetchTrend(oldPage, p, jump: false);
         _observeCurrentCompletion();
         _disposeDistantPhotoCtrls();
         _ensureVisiblePagedPages(p);
@@ -3597,7 +3705,10 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     var pageChanged = false;
     if (p != _page && mounted) {
       pageChanged = true;
+      final oldPage = _page;
       setState(() => _page = p);
+      _reportPrefetchTrend(oldPage, p, jump: false);
+      _ensureWebtoonWindow(p);
       _disposeDistantPhotoCtrls();
       _completion.observeStablePage(p);
     } else if (forceRebuild && mounted) {

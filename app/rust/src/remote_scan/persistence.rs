@@ -183,6 +183,11 @@ fn source_identity_on(conn: &Connection, source_id: &str) -> Result<(String, Str
             .filter(|value| !value.trim().is_empty())
             .or_else(|| (!path.trim().is_empty()).then_some(path.clone()))
             .unwrap_or_else(|| "0".to_string())
+    } else if source_type == "139" {
+        root_id
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| (!path.trim().is_empty()).then_some(path.clone()))
+            .unwrap_or_else(|| "/".to_string())
     } else {
         path
     };
@@ -459,7 +464,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS remote_scan_state (source_id TEXT PRIMARY KEY,status TEXT NOT NULL,mode TEXT NOT NULL,generation INTEGER NOT NULL,checkpoint TEXT,last_success_at INTEGER,error_code TEXT);
-         CREATE TABLE IF NOT EXISTS remote_listing_state (source_id TEXT NOT NULL,logical_path TEXT NOT NULL,content_fingerprint TEXT,scan_generation INTEGER NOT NULL,listing_complete INTEGER NOT NULL DEFAULT 0,last_checked_at INTEGER,recheck_after INTEGER,PRIMARY KEY(source_id,logical_path));
+         CREATE TABLE IF NOT EXISTS remote_listing_state (source_id TEXT NOT NULL,logical_path TEXT NOT NULL,content_fingerprint TEXT,scan_generation INTEGER NOT NULL,listing_complete INTEGER NOT NULL DEFAULT 0,last_checked_at INTEGER,recheck_after INTEGER,unchanged_streak INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source_id,logical_path));
          CREATE TABLE IF NOT EXISTS remote_cover_dependency (book_key TEXT NOT NULL,dependency_path TEXT NOT NULL,dependency_fingerprint TEXT NOT NULL,profile TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(book_key,dependency_path));
          CREATE TABLE IF NOT EXISTS remote_cover_stage (source_id TEXT NOT NULL,generation INTEGER NOT NULL,book_key TEXT NOT NULL,dependency_path TEXT NOT NULL,dependency_fingerprint TEXT NOT NULL,profile TEXT NOT NULL,session_epoch TEXT NOT NULL DEFAULT '',PRIMARY KEY(source_id,generation,book_key,dependency_path));
          CREATE TABLE IF NOT EXISTS remote_scan_listing_stage (source_id TEXT NOT NULL,generation INTEGER NOT NULL,logical_path TEXT NOT NULL,content_fingerprint TEXT NOT NULL,asset_kind TEXT NOT NULL,entries_json TEXT NOT NULL,incremental INTEGER NOT NULL,session_epoch TEXT NOT NULL DEFAULT '',PRIMARY KEY(source_id,generation,logical_path));
@@ -473,7 +478,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_remote_stage_generation ON remote_scan_listing_stage(source_id,generation);
          CREATE INDEX IF NOT EXISTS idx_remote_pending_generation ON remote_scan_pending(source_id,generation);",
     )?;
-    for (name, ty) in [("last_checked_at", "INTEGER"), ("recheck_after", "INTEGER")] {
+    for (name, ty) in [
+        ("last_checked_at", "INTEGER"),
+        ("recheck_after", "INTEGER"),
+        ("unchanged_streak", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_listing_state') WHERE name=?1)",
             [name],
@@ -817,6 +826,30 @@ fn upsert_listing_on(
         .optional()?
         .unwrap_or_default();
     let now = crate::db::now_ms();
+    let normalized_path = super::model::normalize_path(path);
+    let previous: Option<(Option<String>, bool, i64)> = conn
+        .query_row(
+            "SELECT content_fingerprint,listing_complete,unchanged_streak
+             FROM remote_listing_state WHERE source_id=?1 AND logical_path=?2",
+            params![source_id, &normalized_path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let unchanged = previous
+        .as_ref()
+        .is_some_and(|(prior_fp, prior_complete, _)| {
+            *prior_complete && prior_fp.as_deref() == Some(fingerprint)
+        });
+    let unchanged_streak = if unchanged {
+        previous
+            .as_ref()
+            .map(|(_, _, streak)| streak.saturating_add(1).min(5))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let recheck_after =
+        now + listing_recheck_interval_ms(source_id, &normalized_path, unchanged_streak);
     for entry in entries {
         let logical_path = super::model::normalize_path(&entry.logical_path);
         let id = crate::db::library_index_id(&source_fp, &logical_path);
@@ -852,22 +885,24 @@ fn upsert_listing_on(
         )?;
     }
     conn.execute(
-        "INSERT INTO remote_listing_state(source_id,logical_path,content_fingerprint,scan_generation,listing_complete,last_checked_at,recheck_after)
-         VALUES(?1,?2,?3,?4,?5,?6,?6+?7)
+        "INSERT INTO remote_listing_state(source_id,logical_path,content_fingerprint,scan_generation,listing_complete,last_checked_at,recheck_after,unchanged_streak)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
          ON CONFLICT(source_id,logical_path) DO UPDATE SET
            content_fingerprint=excluded.content_fingerprint,
            scan_generation=excluded.scan_generation,
            listing_complete=excluded.listing_complete,
            last_checked_at=excluded.last_checked_at,
-           recheck_after=excluded.recheck_after",
+           recheck_after=excluded.recheck_after,
+           unchanged_streak=excluded.unchanged_streak",
         params![
             source_id,
-            super::model::normalize_path(path),
+            normalized_path,
             fingerprint,
             generation,
             complete as i64,
             now,
-            15_i64 * 60 * 1000
+            recheck_after,
+            unchanged_streak
         ],
     )?;
     let view_revision =
@@ -998,6 +1033,24 @@ pub fn upsert_complete_listing(
     tx.commit()
 }
 
+/// Adaptive directory TTL: stable directories back off exponentially (15m →
+/// 30m → 1h … 8h, capped 12h) with deterministic ±10% jitter so a large tree
+/// does not expire every directory at the same instant. Manual force_recheck
+/// bypasses TTL in the engine.
+fn listing_recheck_interval_ms(source_id: &str, path: &str, unchanged_streak: i64) -> i64 {
+    const BASE_MS: i64 = 15 * 60 * 1000;
+    const CAP_MS: i64 = 12 * 60 * 60 * 1000;
+    let exp = unchanged_streak.clamp(0, 5) as u32;
+    let interval = (BASE_MS.saturating_mul(1_i64 << exp)).min(CAP_MS);
+    let hash = crate::cache::stable_hash(&format!("{source_id}|{path}"));
+    let bucket = u64::from_str_radix(&hash.chars().take(8).collect::<String>(), 16)
+        .unwrap_or(0)
+        % 21;
+    // bucket ∈ 0..=20 → ±10%
+    let delta = interval.saturating_mul(bucket as i64) / 200 - interval / 20;
+    (interval + delta).clamp(BASE_MS / 2, CAP_MS)
+}
+
 /// Return whether an incremental walk should re-list a directory whose
 /// parent fingerprint did not change.  A missing/incomplete row is always
 /// due; otherwise the durable TTL controls the next check.  The caller may
@@ -1028,6 +1081,7 @@ pub fn directory_recheck_due(
 #[cfg(test)]
 mod directory_recheck_tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -1066,6 +1120,26 @@ mod directory_recheck_tests {
         .unwrap();
         assert!(!directory_recheck_due(&conn, "s", "/fresh", 99).unwrap());
         assert!(directory_recheck_due(&conn, "s", "/fresh", 100).unwrap());
+    }
+
+    #[test]
+    fn adaptive_ttl_grows_by_streak_and_is_jittered_per_path() {
+        let base0 = listing_recheck_interval_ms("s", "/a", 0);
+        let base1 = listing_recheck_interval_ms("s", "/a", 1);
+        let base2 = listing_recheck_interval_ms("s", "/a", 2);
+        let capped = listing_recheck_interval_ms("s", "/a", 9);
+        let base_floor = 15 * 60 * 1000;
+        assert!((base_floor * 9 / 10..=base_floor * 11 / 10).contains(&base0));
+        assert!(base1 > base0);
+        assert!(base2 > base1);
+        assert!(capped <= 12 * 60 * 60 * 1000);
+        // deterministic per source/path
+        assert_eq!(base2, listing_recheck_interval_ms("s", "/a", 2));
+        // jitter varies across paths (avoid synchronized expiry)
+        let variants: HashSet<i64> = (0..20)
+            .map(|index| listing_recheck_interval_ms("s", &format!("/dir-{index}"), 2))
+            .collect();
+        assert!(variants.len() > 1);
     }
 }
 
@@ -1429,6 +1503,24 @@ pub fn publish_staged_generation(
             selection_revision: "default".into(),
             profile: "340x480@1".into(),
         };
+        let existing_state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM remote_cover_job WHERE job_key=?1",
+                [key.encode()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_state.as_deref() == Some("ready") {
+            // 已 ready 的封面：只对齐新 generation/session，不重写状态、时间与 revision。
+            tx.execute(
+                "UPDATE remote_cover_job
+                    SET generation=MAX(generation,?2),
+                        session_epoch=CASE WHEN ?3<>'' THEN ?3 ELSE session_epoch END
+                  WHERE job_key=?1",
+                params![key.encode(), generation, session_epoch],
+            )?;
+            continue;
+        }
         cover_changed_any = true;
         super::cover_store::upsert_job_on(
             &tx,

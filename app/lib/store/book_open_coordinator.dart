@@ -8,6 +8,7 @@ import 'package:app/store/cloud115_session.dart';
 import 'package:app/store/ftp_session.dart';
 import 'package:app/store/library_catalog.dart';
 import 'package:app/store/models.dart';
+import 'package:app/store/mobile139_session.dart';
 import 'package:app/store/quark_session.dart';
 import 'package:app/store/s3_session.dart';
 import 'package:app/store/smb_session.dart';
@@ -167,6 +168,7 @@ class BookOpenCoordinator {
     if (source.isBaidu) return baiduSessionFor(source);
     if (source.is115) return cloud115SessionFor(source);
     if (source.isQuark) return quarkSessionFor(source);
+    if (source.isMobile139) return mobile139SessionFor(source);
     throw UnsupportedError('不支持的远程书源类型：${source.type}');
   }
 
@@ -260,6 +262,13 @@ class BookOpenCoordinator {
         strategy: strategy.name,
       );
       progress = () => frbsource.quarkDownloadProgress(session: session);
+    } else if (source?.isMobile139 == true) {
+      open = () => frbsource.openMobile139Book(
+        session: session,
+        path: providerPath,
+        strategy: strategy.name,
+      );
+      progress = () => frbsource.mobile139DownloadProgress(session: session);
     } else {
       throw UnsupportedError('不支持的书源类型：$sourceType');
     }

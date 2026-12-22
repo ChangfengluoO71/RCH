@@ -248,6 +248,15 @@ pub fn delete_raw_package(
             };
             format!("quark:{root}{path}")
         }
+        "139" => {
+            let root = root_id.unwrap_or_default();
+            let root = if root.trim().is_empty() {
+                "/".to_string()
+            } else {
+                root
+            };
+            format!("139:{root}{path}")
+        }
         _ => return Ok(0),
     };
     delete_raw_cache_for_key(&key).map_err(|e| e.to_string())
@@ -355,6 +364,20 @@ pub fn purge_stale_book_cache(
                 delete_raw_cache_for_key(&format!("{origin}{path}")).map_err(|e| e.to_string())?;
             freed += delete_cover_cache_for_path(&path).map_err(|e| e.to_string())?;
         }
+        "139" => {
+            let root = root_id.unwrap_or_default();
+            let root = if root.trim().is_empty() {
+                "/".to_string()
+            } else {
+                root
+            };
+            let origin = format!("139:{root}");
+            freed += delete_page_cache_for_ns(&format!("139|{origin}|{path}"))
+                .map_err(|e| e.to_string())?;
+            freed +=
+                delete_raw_cache_for_key(&format!("{origin}{path}")).map_err(|e| e.to_string())?;
+            freed += delete_cover_cache_for_path(&path).map_err(|e| e.to_string())?;
+        }
         _ => return Ok(0),
     }
     Ok(freed)
@@ -429,6 +452,16 @@ pub fn purge_remote_book_content_cache(
             let origin = format!("quark:{root}");
             (format!("quark|{origin}|{path}"), format!("{origin}{path}"))
         }
+        "139" => {
+            let root = root_id.unwrap_or_default();
+            let root = if root.trim().is_empty() {
+                "/".to_string()
+            } else {
+                root
+            };
+            let origin = format!("139:{root}");
+            (format!("139|{origin}|{path}"), format!("{origin}{path}"))
+        }
         _ => return Ok(0),
     };
     let mut freed = delete_page_cache_for_ns(&cache_ns).map_err(|e| e.to_string())?;
@@ -501,7 +534,7 @@ pub(crate) fn purge_verified_remote_asset_on(
     };
     if !matches!(
         source.source_type.as_str(),
-        "webdav" | "sftp" | "baidu" | "115" | "quark"
+        "webdav" | "sftp" | "baidu" | "115" | "quark" | "139"
     ) {
         return Err("verified remote cleanup is unavailable for this source type".to_string());
     }

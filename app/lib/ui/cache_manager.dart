@@ -34,8 +34,20 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
 
   Future<void> _refresh() async {
     setState(() => _loading = true);
-    _sizes = await cacheSizes();
+    try {
+      _sizes = await cacheSizes();
+    } catch (_) {
+      _sizes = null;
+    }
     if (mounted) setState(() => _loading = false);
+  }
+
+  Future<String> _loadCacheRootPath() async {
+    try {
+      return await cacheRootPath();
+    } catch (_) {
+      return '';
+    }
   }
 
   Future<void> _clear(
@@ -492,7 +504,7 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
           ),
           const SizedBox(height: 8),
           FutureBuilder<String>(
-            future: cacheRootPath(),
+            future: _loadCacheRootPath(),
             builder: (c, sn) => Column(
               children: [
                 Text(

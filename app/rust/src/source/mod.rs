@@ -11,6 +11,7 @@ pub mod cloud115;
 pub mod ftp;
 pub mod gate;
 pub mod local;
+pub mod mobile139;
 pub mod quark;
 pub mod s3;
 pub mod sftp;

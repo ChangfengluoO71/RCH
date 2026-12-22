@@ -8,7 +8,7 @@ import '../source/cloud115/offline.dart';
 import 'book.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `baidu_downloads`, `baidu_sessions`, `canonical_child_path`, `cloud115_cookie_downloads`, `cloud115_cookie_sessions`, `cloud115_downloads`, `cloud115_sessions`, `downloads`, `file_stem`, `ftp_downloads`, `ftp_sessions`, `get_baidu_session`, `get_cloud115_cookie_session`, `get_cloud115_session`, `get_ftp_session`, `get_quark_session`, `get_s3_session`, `get_session`, `get_sftp_session`, `get_smb_session`, `legacy_cover_authority`, `next_id`, `parse_strategy`, `prime_remote_folder_locator`, `provider_path`, `quark_downloads`, `quark_sessions`, `reader_diag`, `remote_folder_cache_ns`, `remote_provider_adapter`, `retry_after_ms`, `s3_downloads`, `s3_sessions`, `scan_error`, `scan_io_error`, `sessions`, `sftp_downloads`, `sftp_sessions`, `smb_downloads`, `smb_sessions`, `supports_remote_scan`
+// These functions are ignored because they are not marked as `pub`: `baidu_downloads`, `baidu_sessions`, `canonical_child_path`, `cloud115_cookie_downloads`, `cloud115_cookie_sessions`, `cloud115_downloads`, `cloud115_sessions`, `downloads`, `file_stem`, `ftp_downloads`, `ftp_sessions`, `get_baidu_session`, `get_cloud115_cookie_session`, `get_cloud115_session`, `get_ftp_session`, `get_mobile139_session`, `get_quark_session`, `get_s3_session`, `get_session`, `get_sftp_session`, `get_smb_session`, `legacy_cover_authority`, `mobile139_downloads`, `mobile139_sessions`, `next_id`, `parse_strategy`, `prime_remote_folder_locator`, `provider_path`, `quark_downloads`, `quark_sessions`, `reader_diag`, `remote_folder_cache_ns`, `remote_provider_adapter`, `retry_after_ms`, `s3_downloads`, `s3_sessions`, `scan_error`, `scan_io_error`, `sessions`, `sftp_downloads`, `sftp_sessions`, `smb_downloads`, `smb_sessions`, `supports_remote_scan`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `OpenStrategy`, `RemoteSessionClient`, `SessionRemoteAdapter`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `cache_path`, `capabilities`, `file_size`, `list`, `normalize_path`, `read_file_limited`, `read_range`, `register_path`
@@ -339,6 +339,22 @@ Future<String> quarkQrResult({
   requestId: requestId,
 );
 
+/// 第一步：获取移动云盘扫码登录二维码（手机「中国移动云盘」App 扫码）。
+Future<Mobile139QrPayload> mobile139QrStart() =>
+    RustLib.instance.api.crateApiSourceMobile139QrStart();
+
+/// 第二步：轮询扫码状态。
+Future<Mobile139QrPoll> mobile139QrPoll({required String token}) =>
+    RustLib.instance.api.crateApiSourceMobile139QrPoll(token: token);
+
+/// 第三步：取出扫码成功后的 Authorization/账号（消费会话）。
+Future<Mobile139LoginInfo> mobile139QrResult({required String token}) =>
+    RustLib.instance.api.crateApiSourceMobile139QrResult(token: token);
+
+/// 取消扫码并清空内存中的会话密钥。
+Future<void> mobile139QrCancel({required String token}) =>
+    RustLib.instance.api.crateApiSourceMobile139QrCancel(token: token);
+
 /// 连接 115（Cookie 模式）：列表根目录做连通性测试，返回会话。
 Future<Cloud115CookieSessionInfo> cloud115CookieConnect({
   required String cookie,
@@ -576,6 +592,71 @@ Future<PageImage> quarkCover({
   required int height,
   CropRect? crop,
 }) => RustLib.instance.api.crateApiSourceQuarkCover(
+  session: session,
+  path: path,
+  page: page,
+  width: width,
+  height: height,
+  crop: crop,
+);
+
+/// 连接移动云盘：校验 Authorization + 根目录连通性测试，返回会话。
+Future<Mobile139SessionInfo> mobile139Connect({
+  required String authorization,
+  required String rootId,
+}) => RustLib.instance.api.crateApiSourceMobile139Connect(
+  authorization: authorization,
+  rootId: rootId,
+);
+
+/// 断开移动云盘会话。
+Future<void> mobile139Disconnect({required BigInt id}) =>
+    RustLib.instance.api.crateApiSourceMobile139Disconnect(id: id);
+
+/// 列出移动云盘目录（path 为文件夹 fileId，根目录 `/`）。
+Future<List<DirEntry>> mobile139List({
+  required BigInt session,
+  required String path,
+}) => RustLib.instance.api.crateApiSourceMobile139List(
+  session: session,
+  path: path,
+);
+
+/// 打开移动云盘上的书籍（path 为 fileId，三态策略；格式探测走真实文件名）。
+Future<BookInfo> openMobile139Book({
+  required BigInt session,
+  required String path,
+  required String strategy,
+}) => RustLib.instance.api.crateApiSourceOpenMobile139Book(
+  session: session,
+  path: path,
+  strategy: strategy,
+);
+
+/// 移动云盘下载进度（0.0~1.0，非下载中返回 1.0）。
+Future<double> mobile139DownloadProgress({required BigInt session}) => RustLib
+    .instance
+    .api
+    .crateApiSourceMobile139DownloadProgress(session: session);
+
+/// 移动云盘书籍是否已有 raw/ 本地缓存。
+Future<bool> mobile139HasRawCache({
+  required BigInt session,
+  required String path,
+}) => RustLib.instance.api.crateApiSourceMobile139HasRawCache(
+  session: session,
+  path: path,
+);
+
+/// 移动云盘书籍封面（cover/ 磁盘缓存 → raw/ 本地缓存 → 流式解码）。
+Future<PageImage> mobile139Cover({
+  required BigInt session,
+  required String path,
+  required int page,
+  required int width,
+  required int height,
+  CropRect? crop,
+}) => RustLib.instance.api.crateApiSourceMobile139Cover(
   session: session,
   path: path,
   page: page,
@@ -1145,7 +1226,7 @@ class FtpSessionInfo {
 /// Dart 只传它本来就在用的 logical source fields —— **不得**传 origin / endpoint /
 /// raw path / cache key / hash。`kind` 取值与仓库既有的
 /// `open_cached_remote_book(kind, ..)` 保持一致：
-/// `"webdav" | "sftp" | "baidu" | "115" | "115web" | "quark"`。
+/// `"webdav" | "sftp" | "baidu" | "115" | "115web" | "quark" | "139"`。
 class LegacyCoverLocalLookupDto {
   final String kind;
 
@@ -1221,6 +1302,108 @@ class LegacyCoverLocalLookupDto {
           width == other.width &&
           height == other.height &&
           crop == other.crop;
+}
+
+/// 移动云盘扫码成功后的登录信息。
+class Mobile139LoginInfo {
+  final String authorization;
+  final String account;
+
+  const Mobile139LoginInfo({
+    required this.authorization,
+    required this.account,
+  });
+
+  @override
+  int get hashCode => authorization.hashCode ^ account.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Mobile139LoginInfo &&
+          runtimeType == other.runtimeType &&
+          authorization == other.authorization &&
+          account == other.account;
+}
+
+/// 移动云盘扫码登录二维码。
+class Mobile139QrPayload {
+  final String token;
+  final String qrcode;
+  final PlatformInt64 expiresAtMs;
+
+  const Mobile139QrPayload({
+    required this.token,
+    required this.qrcode,
+    required this.expiresAtMs,
+  });
+
+  @override
+  int get hashCode => token.hashCode ^ qrcode.hashCode ^ expiresAtMs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Mobile139QrPayload &&
+          runtimeType == other.runtimeType &&
+          token == other.token &&
+          qrcode == other.qrcode &&
+          expiresAtMs == other.expiresAtMs;
+}
+
+/// 移动云盘扫码状态：0 等待 / 1 已扫码待确认 / 2 已确认 / 3 过期 / 4 取消 / -1 失败。
+class Mobile139QrPoll {
+  final int status;
+  final String message;
+
+  const Mobile139QrPoll({required this.status, required this.message});
+
+  @override
+  int get hashCode => status.hashCode ^ message.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Mobile139QrPoll &&
+          runtimeType == other.runtimeType &&
+          status == other.status &&
+          message == other.message;
+}
+
+/// 移动云盘会话信息。
+class Mobile139SessionInfo {
+  final BigInt id;
+  final String root;
+
+  /// "139"
+  final String capabilityLabel;
+
+  /// 会话内可能已续期/回写的 Authorization；Dart 侧与 DB 不一致时回写。
+  final String authorization;
+
+  const Mobile139SessionInfo({
+    required this.id,
+    required this.root,
+    required this.capabilityLabel,
+    required this.authorization,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      root.hashCode ^
+      capabilityLabel.hashCode ^
+      authorization.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is Mobile139SessionInfo &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          root == other.root &&
+          capabilityLabel == other.capabilityLabel &&
+          authorization == other.authorization;
 }
 
 /// 夸克扫码载荷：`token`/`requestId` 用于轮询，`qrcode` 用于渲染二维码。

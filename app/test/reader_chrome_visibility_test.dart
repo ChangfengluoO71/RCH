@@ -163,6 +163,8 @@ class _FakeReaderPageServices extends ReaderPageServices {
   final List<int?> recordedPages = <int?>[];
   final List<bool> leaseReleaseCandidates = <bool>[];
   final List<String> timingStages = <String>[];
+  final List<({int anchor, int direction, int streak, int? targetWidth})>
+  prefetchPlans = <({int anchor, int direction, int streak, int? targetWidth})>[];
   final Set<int> holdPrefetchPages = <int>{};
   final Set<int> holdPageLoads = <int>{};
   final Map<int, Completer<Uint8List>> pendingPageLoads =
@@ -303,6 +305,25 @@ class _FakeReaderPageServices extends ReaderPageServices {
           .future;
     }
     return Uint8List.fromList(pngBytes);
+  }
+
+  @override
+  Future<void> bookSetPrefetchPlan({
+    required BigInt handle,
+    required int anchor,
+    required int direction,
+    required int streak,
+    int? targetWidth,
+  }) async {
+    _hit('bookSetPrefetchPlan');
+    prefetchPlans.add(
+      (
+        anchor: anchor,
+        direction: direction,
+        streak: streak,
+        targetWidth: targetWidth,
+      ),
+    );
   }
 
   @override
@@ -2576,6 +2597,44 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
     expect(find.byType(AppBar), findsNothing);
   });
+  testWidgets('paged navigation reports direction and streak to native prefetch', (
+    tester,
+  ) async {
+    late Uint8List pngBytes;
+    await tester.runAsync(() async {
+      pngBytes = await _fakePng();
+    });
+    final services = await _mountReaderFixture(
+      tester,
+      pngBytes: pngBytes,
+      fixture: 'prefetch-trend',
+      pageCount: 8,
+      readMode: ReadMode.comic,
+      skipFrontCover: false,
+    );
+    await tester.tap(find.byIcon(Icons.chevron_right));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(services.prefetchPlans, isNotEmpty);
+    expect(services.prefetchPlans.last.anchor, 1);
+    expect(services.prefetchPlans.last.direction, 1);
+    expect(services.prefetchPlans.last.streak, 1);
+
+    await tester.tap(find.byIcon(Icons.chevron_right));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(services.prefetchPlans.last.anchor, 2);
+    expect(services.prefetchPlans.last.direction, 1);
+    expect(services.prefetchPlans.last.streak, 2);
+
+    await tester.tap(find.byIcon(Icons.chevron_left));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    expect(services.prefetchPlans.last.anchor, 1);
+    expect(services.prefetchPlans.last.direction, -1);
+    expect(services.prefetchPlans.last.streak, 1);
+  });
+
   testWidgets('equal end-prompt and chrome deadlines show the prompt first', (
     tester,
   ) async {

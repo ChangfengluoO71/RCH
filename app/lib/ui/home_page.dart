@@ -31,6 +31,7 @@ import 'package:app/ui/backup_panel.dart';
 import 'package:app/ui/cache_manager.dart';
 import 'package:app/ui/cloud115_folder_picker.dart';
 import 'package:app/ui/cloud115_qr_scan.dart';
+import 'package:app/ui/mobile139_qr_scan.dart';
 import 'package:app/ui/quark_qr_scan.dart';
 import 'package:app/ui/comic_cover.dart';
 import 'package:app/ui/common.dart';
@@ -2653,6 +2654,61 @@ class _HomePageState extends State<HomePage> {
                   icon: const Icon(Icons.folder_open, size: 18),
                   label: const Text('选择文件夹（自动填根文件夹 ID）'),
                 ),
+              ] else if (src.isMobile139) ...[
+                _fd('根文件夹 ID（默认 /）', rootIdCtrl),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    try {
+                      final auth = await scanMobile139Login(
+                        ctx,
+                        onError: (message) {
+                          if (ctx.mounted) {
+                            ScaffoldMessenger.of(
+                              ctx,
+                            ).showSnackBar(SnackBar(content: Text(message)));
+                          }
+                        },
+                      );
+                      if (auth != null && ctx.mounted) {
+                        cookieCtrl.text = auth;
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          const SnackBar(content: Text('移动云盘登录成功')),
+                        );
+                      }
+                    } catch (error) {
+                      if (ctx.mounted) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          SnackBar(content: Text('移动云盘扫码失败：$error')),
+                        );
+                      }
+                    }
+                  },
+                  icon: const Icon(Icons.qr_code_2, size: 18),
+                  label: const Text('重新扫码登录（中国移动云盘 App）'),
+                ),
+                const SizedBox(height: 6),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    try {
+                      final choice = await _pickMobile139RootFolder(
+                        context: ctx,
+                        authorization: cookieCtrl.text,
+                        currentRootId: rootIdCtrl.text,
+                      );
+                      if (choice != null && ctx.mounted) {
+                        rootIdCtrl.text = choice.id;
+                      }
+                    } catch (error) {
+                      if (ctx.mounted) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          SnackBar(content: Text('浏览移动云盘文件夹失败：$error')),
+                        );
+                      }
+                    }
+                  },
+                  icon: const Icon(Icons.folder_open, size: 18),
+                  label: const Text('选择文件夹（自动填根文件夹 ID）'),
+                ),
               ] else if (src.isSmb) ...[
                 _fd('服务器地址', urlCtrl),
                 _fd('SMB端口(默认445)', portCtrl),
@@ -2809,9 +2865,12 @@ class _HomePageState extends State<HomePage> {
                   return;
                 }
               }
-              final isRootIdSource = src.is115 || src.isQuark;
+              final isRootIdSource =
+                  src.is115 || src.isQuark || src.isMobile139;
               final root = rootIdCtrl.text.trim();
-              final normalizedRoot = root.isEmpty ? '0' : root;
+              final normalizedRoot = root.isEmpty
+                  ? (src.isMobile139 ? '/' : '0')
+                  : root;
               await LibraryStore.instance.updateSource(
                 src.id,
                 name: nameCtrl.text.trim(),
@@ -2928,7 +2987,10 @@ class _HomePageState extends State<HomePage> {
                   const SizedBox(height: 3),
                   Text(
                     src.needsSession
-                        ? (src.isBaidu || src.is115 || src.isQuark
+                        ? (src.isBaidu ||
+                                  src.is115 ||
+                                  src.isQuark ||
+                                  src.isMobile139
                               ? src.path
                               : (src.url ?? ''))
                         : src.path,
@@ -3068,6 +3130,7 @@ class _HomePageState extends State<HomePage> {
     'baidu' => '百度网盘',
     '115' => '115 网盘',
     'quark' => '夸克网盘',
+    '139' => '移动云盘',
     _ => '本地目录',
   };
 
@@ -4743,6 +4806,37 @@ class _KeyCaptureDialogState extends State<_KeyCaptureDialog> {
 /// 复用 `Cloud115FolderPickerDialog`（它的文档明确写了"接收 listDirectory 回调、
 /// 由调用方掌握会话生命周期，因此可同时服务新增与编辑流程"）——夸克与 115 的
 /// 目录接口形状一致（`listDirectory(path)` → `List<DirEntry>`）。
+Future<Cloud115FolderChoice?> _pickMobile139RootFolder({
+  required BuildContext context,
+  required String authorization,
+  required String currentRootId,
+}) async {
+  final trimmed = authorization.trim();
+  if (trimmed.isEmpty) {
+    throw StateError('先扫码登录移动云盘才能浏览网盘文件夹');
+  }
+  final session = await mobile139Connect(
+    authorization: trimmed,
+    rootId: currentRootId.trim().isEmpty ? '/' : currentRootId.trim(),
+  );
+  try {
+    if (!context.mounted) return null;
+    return await showRchDialog<Cloud115FolderChoice>(
+      context: context,
+      builder: (c) => Cloud115FolderPickerDialog(
+        title: '选择移动云盘漫画文件夹',
+        listDirectory: (path) =>
+            mobile139List(session: session.id, path: path),
+        initialPath: session.root,
+      ),
+    );
+  } finally {
+    try {
+      await mobile139Disconnect(id: session.id);
+    } catch (_) {}
+  }
+}
+
 Future<Cloud115FolderChoice?> _pickQuarkRootFolder({
   required BuildContext context,
   required String cookie,
@@ -4761,6 +4855,7 @@ Future<Cloud115FolderChoice?> _pickQuarkRootFolder({
     return await showRchDialog<Cloud115FolderChoice>(
       context: context,
       builder: (c) => Cloud115FolderPickerDialog(
+        title: '选择夸克漫画文件夹',
         listDirectory: (path) => quarkList(session: session.id, path: path),
         initialPath: session.root,
       ),
@@ -5213,6 +5308,8 @@ class _AddDialogState extends State<AddSourceDialog> {
       await _submit115(n);
     } else if (_type == 'quark') {
       await _submitQuark(n);
+    } else if (_type == '139') {
+      await _submitMobile139(n);
     } else {
       if (_b.text.trim().isEmpty) {
         _setError('请填写目录路径');
@@ -5359,6 +5456,38 @@ class _AddDialogState extends State<AddSourceDialog> {
           path: s.root,
           rootId: s.root,
           cookie: s.cookie,
+        ),
+      );
+      if (mounted) Navigator.of(context).pop();
+    } catch (e) {
+      _setError('连接失败:$e');
+    } finally {
+      _finishBusy(busyRequestId);
+    }
+  }
+
+  Future<void> _submitMobile139(String n) async {
+    final auth = _cookie.text.trim();
+    if (auth.isEmpty) {
+      _setError('请先扫码登录移动云盘（中国移动云盘 App）');
+      return;
+    }
+    final busyRequestId = _startBusy('正在验证移动云盘登录状态并添加书源…');
+    if (busyRequestId == null) return;
+    try {
+      final root = _rootId.text.trim().isEmpty ? '/' : _rootId.text.trim();
+      final s = await withProfileTiming(
+        'cloud_139_connect',
+        () => mobile139Connect(authorization: auth, rootId: root),
+      );
+      await LibraryStore.instance.addSource(
+        BookSource(
+          id: '139_${DateTime.now().millisecondsSinceEpoch}',
+          type: '139',
+          name: n.isEmpty ? '移动云盘' : n,
+          path: s.root,
+          rootId: s.root,
+          cookie: s.authorization,
         ),
       );
       if (mounted) Navigator.of(context).pop();
@@ -5524,6 +5653,53 @@ class _AddDialogState extends State<AddSourceDialog> {
     }
   }
 
+  /// 移动云盘：扫码登录（手机「中国移动云盘」App），成功后保存 Authorization。
+  Future<void> _scanMobile139() async {
+    final busyRequestId = _startBusy('正在获取移动云盘扫码登录二维码…');
+    if (busyRequestId == null) return;
+    try {
+      final auth = await scanMobile139Login(
+        context,
+        onError: (message) {
+          if (mounted) _setError(message);
+        },
+      );
+      if (auth != null && mounted) {
+        setState(() {
+          _cookie.text = auth;
+          _e = null;
+        });
+      }
+    } finally {
+      _finishBusy(busyRequestId);
+    }
+  }
+
+  /// 移动云盘：浏览网盘目录并选中根文件夹（选中的 fileId 自动填进「根文件夹 ID」）。
+  Future<void> _browseMobile139RootFolder() async {
+    final busyRequestId = _startBusy('正在连接移动云盘并读取网盘目录…');
+    if (busyRequestId == null) return;
+    try {
+      final choice = await _pickMobile139RootFolder(
+        context: context,
+        authorization: _cookie.text,
+        currentRootId: _rootId.text,
+      );
+      if (choice != null && mounted) {
+        setState(() {
+          _rootId.text = choice.id;
+          if (_a.text.trim().isEmpty && choice.name.isNotEmpty) {
+            _a.text = choice.name;
+          }
+        });
+      }
+    } catch (error) {
+      if (mounted) _setError('浏览移动云盘文件夹失败：$error');
+    } finally {
+      _finishBusy(busyRequestId);
+    }
+  }
+
   /// 夸克：扫码获取 Cookie（手机夸克 App），成功后自动填入 Cookie 输入框。
   Future<void> _scanQuarkCookie() async {
     final busyRequestId = _startBusy('正在获取夸克扫码登录二维码…');
@@ -5672,6 +5848,11 @@ class _AddDialogState extends State<AddSourceDialog> {
                   value: 'quark',
                   label: '夸克网盘',
                   leadingIcon: Icon(Icons.cloud_done),
+                ),
+                DropdownMenuEntry(
+                  value: '139',
+                  label: '移动云盘',
+                  leadingIcon: Icon(Icons.cloud_queue),
                 ),
               ],
               onSelected: (v) => setState(() {
@@ -6100,6 +6281,35 @@ class _AddDialogState extends State<AddSourceDialog> {
                 icon: const Icon(Icons.folder_open, size: 18),
                 label: const Text('选择文件夹（自动填根文件夹 ID）'),
               ),
+            ] else if (_type == '139') ...[
+              TextField(
+                controller: _rootId,
+                decoration: const InputDecoration(
+                  labelText: '根文件夹 ID（默认 /）',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 6),
+              OutlinedButton.icon(
+                onPressed: _t ? null : _scanMobile139,
+                icon: const Icon(Icons.qr_code_2, size: 18),
+                label: const Text('扫码登录（中国移动云盘 App）'),
+              ),
+              if (_cookie.text.trim().isNotEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    '已登录，可以继续选择文件夹或直接添加',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ),
+              const SizedBox(height: 6),
+              OutlinedButton.icon(
+                onPressed: _t ? null : _browseMobile139RootFolder,
+                icon: const Icon(Icons.folder_open, size: 18),
+                label: const Text('选择文件夹（自动填根文件夹 ID）'),
+              ),
             ] else ...[
               TextField(
                 controller: _rootId,
@@ -6368,7 +6578,12 @@ class _StoragePermissionTileState extends State<_StoragePermissionTile>
   }
 
   Future<void> _check() async {
-    final g = await isAllFilesAccessGranted();
+    bool? g;
+    try {
+      g = await isAllFilesAccessGranted();
+    } catch (_) {
+      g = false;
+    }
     if (mounted) setState(() => _granted = g);
   }
 

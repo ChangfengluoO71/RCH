@@ -459,6 +459,7 @@ impl RemoteScanEngine {
         let mut cursor = None;
         let mut seen_cursors = HashSet::new();
         let mut entries = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
         for _ in 0..MAX_LIST_PAGES {
             let mut attempt = 0;
             let (page, next) = loop {
@@ -480,10 +481,7 @@ impl RemoteScanEngine {
                 }
             };
             for entry in self.normalize_entries(page)? {
-                if entries
-                    .iter()
-                    .any(|existing: &RemoteEntry| existing.logical_path == entry.logical_path)
-                {
+                if !seen_paths.insert(entry.logical_path.clone()) {
                     continue;
                 }
                 entries.push(entry);
@@ -513,16 +511,14 @@ impl RemoteScanEngine {
         entries: Vec<RemoteEntry>,
     ) -> Result<Vec<RemoteEntry>, RemoteScanError> {
         let mut normalized = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for mut entry in entries {
             if is_ignored_name(&entry.name) {
                 continue;
             }
             entry.logical_path = self.adapter.normalize_path(&entry.logical_path);
             entry.asset_kind = classify(&entry.name, entry.is_dir);
-            if normalized
-                .iter()
-                .any(|existing: &RemoteEntry| existing.logical_path == entry.logical_path)
-            {
+            if !seen.insert(entry.logical_path.clone()) {
                 continue;
             }
             normalized.push(entry);

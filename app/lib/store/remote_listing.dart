@@ -13,6 +13,7 @@ import 'package:app/store/ftp_session.dart';
 import 'package:app/store/cloud115_session.dart';
 import 'package:app/store/folder_snapshot_store.dart';
 import 'package:app/store/models.dart';
+import 'package:app/store/mobile139_session.dart';
 import 'package:app/store/quark_session.dart';
 import 'package:app/store/s3_session.dart';
 import 'package:app/store/smb_session.dart';
@@ -59,6 +60,8 @@ void clearRemoteSessionCache(BookSource source) {
       clearCloud115Session(source.id);
     case 'quark':
       clearQuarkSession(source.id);
+    case '139':
+      clearMobile139Session(source.id);
   }
 }
 
@@ -78,6 +81,7 @@ Future<BigInt?> remoteSessionFor(BookSource source) async {
     'baidu' => await baiduSessionFor(source),
     '115' => await cloud115SessionFor(source),
     'quark' => await quarkSessionFor(source),
+    '139' => await mobile139SessionFor(source),
     _ => null,
   };
   if (session != null) _sessionCache[source.id] = session;
@@ -99,6 +103,7 @@ Future<List<FolderSnapshotEntry>> listRemoteDirFor(
     'baidu' => await baiduList(session: session, path: path),
     '115' => await cloud115ListFor(source, session: session, path: path),
     'quark' => await quarkList(session: session, path: path),
+    '139' => await mobile139List(session: session, path: path),
     _ => null,
   };
   if (list == null) return const [];

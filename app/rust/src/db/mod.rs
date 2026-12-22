@@ -1417,6 +1417,17 @@ pub fn compute_source_fingerprint_with_port(
             String::new(),
             root_id.unwrap_or_default().trim().to_string(),
         ),
+        "139" => {
+            let root = root_id.unwrap_or_default().trim();
+            (
+                String::new(),
+                if root.is_empty() {
+                    "/".to_string()
+                } else {
+                    root.to_string()
+                },
+            )
+        }
         _ => (String::new(), normalize_path(path)),
     };
     let mut h = Sha256::new();
@@ -1595,29 +1606,20 @@ fn upsert_source_on(conn: &Connection, s: &BookSourceRow) -> Result<()> {
         }
         _ => computed_fingerprint,
     };
+    // 只有来源身份/根路径变化才失效扫描基线；cookie/password/refresh_token
+    // 等凭据轮换或回写不应把大库强制降级为 full（凭据由 session epoch 重绑处理）。
     let connection_changed: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM book_sources WHERE id=?1 AND (
            type IS NOT ?2 OR path IS NOT ?3 OR url IS NOT ?4 OR username IS NOT ?5 OR
-           password IS NOT ?6 OR port IS NOT ?7 OR refresh_token IS NOT ?8 OR
-           client_id IS NOT ?9 OR client_secret IS NOT ?10 OR root_id IS NOT ?11 OR
-           cookie IS NOT ?12 OR credential_ref IS NOT ?13 OR host_key_fingerprint IS NOT ?14 OR host_key_endpoint IS NOT ?15 OR sftp_auth_method IS NOT ?16))",
+           port IS NOT ?6 OR root_id IS NOT ?7))",
         params![
             s.id,
             s.r#type,
             s.path,
             s.url,
             s.username,
-            s.password,
             s.port,
-            s.refresh_token,
-            s.client_id,
-            s.client_secret,
             s.root_id,
-            s.cookie,
-            s.credential_ref,
-            s.host_key_fingerprint,
-            s.host_key_endpoint,
-            s.sftp_auth_method,
         ],
         |row| row.get(0),
     )?;
@@ -1630,7 +1632,7 @@ fn upsert_source_on(conn: &Connection, s: &BookSourceRow) -> Result<()> {
             username=excluded.username, password=excluded.password, port=excluded.port,
             refresh_token=excluded.refresh_token, client_id=excluded.client_id,
              client_secret=excluded.client_secret, root_id=excluded.root_id, cookie=excluded.cookie,
-             credential_ref=excluded.credential_ref,
+            credential_ref=excluded.credential_ref,
             host_key_fingerprint=CASE WHEN excluded.type = 'sftp' THEN COALESCE(excluded.host_key_fingerprint, book_sources.host_key_fingerprint) ELSE NULL END,
             host_key_endpoint=CASE WHEN excluded.type = 'sftp' THEN COALESCE(excluded.host_key_endpoint, book_sources.host_key_endpoint) ELSE NULL END,
             sftp_auth_method=CASE WHEN excluded.type = 'sftp' THEN COALESCE(excluded.sftp_auth_method, book_sources.sftp_auth_method) ELSE NULL END,
@@ -4199,7 +4201,12 @@ pub(crate) fn replace_library_index_for_source_on(
         .optional()?;
     if source_type
         .as_deref()
-        .is_some_and(|kind| matches!(kind, "webdav" | "sftp" | "baidu" | "115" | "quark"))
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "webdav" | "sftp" | "baidu" | "115" | "quark" | "139"
+            )
+        })
     {
         // Remote deletion belongs exclusively to the proof-carrying scan
         // publication path. This legacy whole-source replacement may refresh
@@ -6838,9 +6845,30 @@ mod tests {
         )
         .unwrap();
 
+        // 凭据轮换（password/cookie/refresh_token 等）必须保留 baseline/epoch。
         source.password = Some("new-secret".into());
+        source.cookie = Some("cookie-rotated".into());
         upsert_source_on(&conn, &source).unwrap();
+        let epoch_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM remote_scan_epoch WHERE source_id=?1",
+                [&source.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let state: (String, Option<String>) = conn
+            .query_row(
+                "SELECT status,error_code FROM remote_scan_state WHERE source_id=?1",
+                [&source.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(epoch_count, 1, "credential rotation must keep scan epoch");
+        assert_eq!(state, ("Succeeded".into(), None));
 
+        // 来源身份/根路径变化才失效证明。
+        source.url = Some("https://dav.example.com/other".into());
+        upsert_source_on(&conn, &source).unwrap();
         let epoch_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM remote_scan_epoch WHERE source_id=?1",

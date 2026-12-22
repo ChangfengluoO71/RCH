@@ -16,6 +16,7 @@ import 'library_catalog.dart';
 import 'library_store.dart';
 import 'long_task_registry.dart';
 import 'models.dart';
+import 'mobile139_session.dart';
 import 'quark_session.dart';
 import 'ftp_session.dart';
 import 's3_session.dart';
@@ -374,6 +375,11 @@ class AiUpscaleManager extends ChangeNotifier {
         ),
         'quark' => openQuarkBook(
           session: await quarkSessionFor(source),
+          path: providerPath,
+          strategy: strategy,
+        ),
+        '139' => openMobile139Book(
+          session: await mobile139SessionFor(source),
           path: providerPath,
           strategy: strategy,
         ),

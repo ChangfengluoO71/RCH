@@ -41,6 +41,22 @@ Future<Uint8List> bookPagePrefetch({
   targetWidth: targetWidth,
 );
 
+/// Report the reader's navigation trend (direction/streak) so neighbour
+/// prefetching can prioritize the direction the reader is moving.
+Future<void> bookSetPrefetchPlan({
+  required BigInt handle,
+  required int anchor,
+  required int direction,
+  required int streak,
+  int? targetWidth,
+}) => RustLib.instance.api.crateApiBookBookSetPrefetchPlan(
+  handle: handle,
+  anchor: anchor,
+  direction: direction,
+  streak: streak,
+  targetWidth: targetWidth,
+);
+
 /// Query dimensions without rasterizing the page when the format supports it.
 Future<BookPageDimensions?> bookPageDimensions({
   required BigInt handle,

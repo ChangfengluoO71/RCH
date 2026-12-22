@@ -37,6 +37,7 @@ bool _hasStoredCredentials(BookSource source) {
       return (source.cookie ?? '').isNotEmpty ||
           (source.refreshToken ?? '').isNotEmpty;
     case 'quark':
+    case '139':
       return (source.cookie ?? '').isNotEmpty;
     case 'webdav':
     case 'sftp':
@@ -175,7 +176,7 @@ class RemoteScanCoordinator {
     bool Function()? automaticEnabled,
     bool Function()? coverFetchEnabled,
     Listenable? settingsListenable,
-    this._debounce = const Duration(seconds: 2),
+    this._debounce = const Duration(minutes: 15),
     this.progressPollInterval = const Duration(milliseconds: 500),
     DateTime Function()? clock,
     LongTaskRegistry? taskRegistry,
@@ -389,6 +390,11 @@ class RemoteScanCoordinator {
       _setStatus(source.id, status);
       if (_isSuccessfulTerminalStatus(status.status)) {
         _observedSources.add(source.id);
+        _lastCompleted[source.id] = status;
+        final lastSuccess = status.lastSuccess;
+        if (lastSuccess != null) {
+          _completedAt[source.id] = lastSuccess;
+        }
       } else if (status.status == 'running' || status.status == 'paused') {
         _recoveringSources.add(source.id);
       }

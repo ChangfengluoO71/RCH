@@ -412,6 +412,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MaterializeResult dco_decode_materialize_result(dynamic raw);
 
   @protected
+  Mobile139LoginInfo dco_decode_mobile_139_login_info(dynamic raw);
+
+  @protected
+  Mobile139QrPayload dco_decode_mobile_139_qr_payload(dynamic raw);
+
+  @protected
+  Mobile139QrPoll dco_decode_mobile_139_qr_poll(dynamic raw);
+
+  @protected
+  Mobile139SessionInfo dco_decode_mobile_139_session_info(dynamic raw);
+
+  @protected
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
@@ -1068,6 +1080,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MaterializeResult sse_decode_materialize_result(SseDeserializer deserializer);
+
+  @protected
+  Mobile139LoginInfo sse_decode_mobile_139_login_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  Mobile139QrPayload sse_decode_mobile_139_qr_payload(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  Mobile139QrPoll sse_decode_mobile_139_qr_poll(SseDeserializer deserializer);
+
+  @protected
+  Mobile139SessionInfo sse_decode_mobile_139_session_info(
+    SseDeserializer deserializer,
+  );
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
@@ -1895,6 +1925,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_materialize_result(
     MaterializeResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_mobile_139_login_info(
+    Mobile139LoginInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_mobile_139_qr_payload(
+    Mobile139QrPayload self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_mobile_139_qr_poll(
+    Mobile139QrPoll self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_mobile_139_session_info(
+    Mobile139SessionInfo self,
     SseSerializer serializer,
   );
 

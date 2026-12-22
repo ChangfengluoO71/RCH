@@ -11,6 +11,7 @@ import 'package:app/store/foreground_work_coordinator.dart';
 import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/models.dart';
+import 'package:app/store/mobile139_session.dart' as mobile139_session;
 import 'package:app/store/quark_session.dart' as quark_session;
 import 'package:app/store/random_read_selector.dart';
 import 'package:app/store/remote_cache_cleanup.dart';
@@ -98,6 +99,12 @@ class ReaderPageServices {
   Future<RemoteScanStatus> rescanQuarkFull(BookSource source, BigInt session) =>
       _missing('rescanQuarkFull');
 
+  Future<BigInt> mobile139SessionFor(BookSource source) =>
+      _missing('mobile139SessionFor');
+
+  void clearMobile139Session(String sourceId) =>
+      _missing('clearMobile139Session');
+
   Future<void> loadCatalogTree() => _missing('loadCatalogTree');
 
   Future<void> logReaderTiming({
@@ -132,6 +139,16 @@ class ReaderPageServices {
     required int index,
     int? targetWidth,
   }) => _missing('bookPagePrefetch');
+
+  /// Report navigation direction/streak to native prefetch scheduling.
+  /// Default no-op keeps lightweight test fakes working.
+  Future<void> bookSetPrefetchPlan({
+    required BigInt handle,
+    required int anchor,
+    required int direction,
+    required int streak,
+    int? targetWidth,
+  }) async {}
 
   Future<RandomReadCandidate?> pickRandomBook({
     BookSource? excludeSource,
@@ -314,6 +331,14 @@ class ProductionReaderPageServices extends ReaderPageServices {
       RemoteScanCoordinator.instance.rescanFull(source, session);
 
   @override
+  Future<BigInt> mobile139SessionFor(BookSource source) =>
+      mobile139_session.mobile139SessionFor(source);
+
+  @override
+  void clearMobile139Session(String sourceId) =>
+      mobile139_session.clearMobile139Session(sourceId);
+
+  @override
   Future<void> loadCatalogTree() => LibraryCatalogStore.instance.loadTree();
 
   @override
@@ -369,6 +394,21 @@ class ProductionReaderPageServices extends ReaderPageServices {
   }) => rust_book.bookPagePrefetch(
     handle: handle,
     index: index,
+    targetWidth: targetWidth,
+  );
+
+  @override
+  Future<void> bookSetPrefetchPlan({
+    required BigInt handle,
+    required int anchor,
+    required int direction,
+    required int streak,
+    int? targetWidth,
+  }) => rust_book.bookSetPrefetchPlan(
+    handle: handle,
+    anchor: anchor,
+    direction: direction,
+    streak: streak,
     targetWidth: targetWidth,
   );
 

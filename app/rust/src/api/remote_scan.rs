@@ -265,8 +265,10 @@ fn source_has_cover_worker(workers: &HashMap<String, bool>, source_id: &str) -> 
     })
 }
 
-fn visible_scan_status(status: &str, scan_confirmed: bool, cover_active: bool) -> &str {
-    if scan_confirmed && !cover_active {
+fn visible_scan_status(status: &str, scan_confirmed: bool, _cover_active: bool) -> &str {
+    // 目录扫描 worker 结束后就暴露终态；封面补齐是独立阶段（进度/状态单独查询），
+    // 不再把 complete/degraded/failed 伪装成 running，避免自动扫描被封面队列长期占住。
+    if scan_confirmed {
         return status;
     }
     match status {
@@ -1340,18 +1342,31 @@ impl ScanCommitSink for SqliteScanSink {
             selection_revision: "default".into(),
             profile: cover_quality_profile_on(&conn),
         };
-        crate::remote_scan::cover_store::upsert_job_on(
-            &conn,
-            &key,
-            crate::remote_scan::cover_model::CoverJobState::Pending,
-            "background",
-            10,
-            task.generation,
-            &task.session_epoch,
-            crate::db::now_ms(),
-            CoverJobUpsertCause::Demand,
-        )
-        .map_err(|_| RemoteScanError::Io("cover_queue_commit_failed".into()))?;
+        // 同一资产、同一 revision/profile 的封面已经 ready 时，重扫无需再
+        // upsert/revision bump；仅保留 stage 供发布阶段对齐 generation。
+        let existing_state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM remote_cover_job WHERE job_key=?1",
+                [key.encode()],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if existing_state.as_deref() != Some("ready") {
+            crate::remote_scan::cover_store::upsert_job_on(
+                &conn,
+                &key,
+                crate::remote_scan::cover_model::CoverJobState::Pending,
+                "background",
+                10,
+                task.generation,
+                &task.session_epoch,
+                crate::db::now_ms(),
+                CoverJobUpsertCause::Demand,
+            )
+            .map_err(|_| RemoteScanError::Io("cover_queue_commit_failed".into()))?;
+        }
         self.wake_cover_worker(&task.source_id);
         Ok(())
     }
@@ -2513,13 +2528,20 @@ fn refresh_status_counts(
     // Staged pages are already discovered and are safe to expose as
     // progress, but only published rows can establish deletion proof.
     status.directories_checked = published_directories.max(staged_directories);
+    // 自适应 TTL/增量扫描可能只重查根目录而跳过子目录；终态统计应展示该源
+    // 当前可见的全部漫画与封面（全量重扫期间仍按当前 generation 展示进度）。
+    let source_wide = !matches!(
+        status.status.as_str(),
+        "running" | "queued" | "pausing" | "cancelling"
+    );
+    let count_generation = if source_wide { 0 } else { generation };
     let indexed_books = conn
         .query_row(
             "SELECT COUNT(DISTINCT id) FROM library_index
-             WHERE source_id=?1 AND scan_generation=?2 AND deleted=0
+             WHERE source_id=?1 AND (?2=0 OR scan_generation=?2) AND deleted=0
                AND ((entry_type='file' AND asset_kind='ArchiveFile')
                     OR (entry_type='dir' AND asset_kind='ImageFolder'))",
-            params![source_id, generation],
+            params![source_id, count_generation],
             |row| row.get::<_, i64>(0),
         )
         .unwrap_or(0)
@@ -2533,9 +2555,9 @@ fn refresh_status_counts(
         "SELECT asset_id,state,updated_at,content_revision,selection_revision,profile,
                 COALESCE(error_code,'')
            FROM remote_cover_job
-          WHERE source_id=?1 AND generation=?2",
+          WHERE source_id=?1 AND (?2=0 OR generation=?2)",
     ) {
-        if let Ok(rows) = stmt.query_map(params![source_id, generation], |row| {
+        if let Ok(rows) = stmt.query_map(params![source_id, count_generation], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2750,11 +2772,13 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             .ok()
             .and_then(|state| *state);
         panicked_worker_exited = completion == Some(false);
-        let confirmed = completion.is_some()
-            && cover_workers()
-                .lock()
-                .map(|state| !source_has_cover_worker(&state.workers, &config.source_id))
-                .unwrap_or(false);
+        // 正常结束的目录扫描允许在新一轮开始时与封面 worker 并存；
+        // 只有 worker panic 时才继续等待其封面 worker 退出，避免遗留脏代际。
+        let cover_clear = cover_workers()
+            .lock()
+            .map(|state| !source_has_cover_worker(&state.workers, &config.source_id))
+            .unwrap_or(false);
+        let confirmed = completion.is_some() && (!panicked_worker_exited || cover_clear);
         let start_blocked = {
             let status = existing
                 .status
@@ -2847,22 +2871,22 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             }
         }
     }
-    let stored: Option<(i64, Option<String>, String)> = conn
+    let stored: Option<(i64, Option<String>, String, String)> = conn
         .query_row(
-            "SELECT generation,checkpoint,status FROM remote_scan_state WHERE source_id=?1",
+            "SELECT generation,checkpoint,status,mode FROM remote_scan_state WHERE source_id=?1",
             [&config.source_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(|_| "scan state unavailable".to_string())?;
-    let generation = stored
-        .as_ref()
-        .map_or(1, |(generation, _, _)| generation.saturating_add(1));
-    let persisted_status = stored.as_ref().map(|(_, _, status)| status.as_str());
+    let old_generation = stored.as_ref().map(|(generation, _, _, _)| *generation);
+    let generation = old_generation.map_or(1, |generation| generation.saturating_add(1));
+    let persisted_status = stored.as_ref().map(|(_, _, status, _)| status.clone());
+    let persisted_mode = stored.as_ref().map(|(_, _, _, mode)| mode.clone());
     let has_full_baseline = persistence::has_full_scan_baseline(&conn, &config.source_id)
         .map_err(|_| "scan baseline unavailable".to_string())?;
-    let mode = effective_scan_mode(&config.mode, persisted_status, has_full_baseline, resume);
-    let checkpoint = stored.and_then(|(_, checkpoint, _)| checkpoint);
+    let mode = effective_scan_mode(&config.mode, persisted_status.as_deref(), has_full_baseline, resume);
+    let checkpoint = stored.and_then(|(_, checkpoint, _, _)| checkpoint);
     let session_epoch = persistence::bind_scan_epoch(
         &conn,
         &config.source_id,
@@ -2871,6 +2895,124 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
         config.session,
     )
     .map_err(|_| "scan session proof unavailable".to_string())?;
+    // 全量扫描中断后的断点续扫：若上次状态是 interrupted 的 Snapshot，复制其
+    // 已完成的 staged 目录/封面到新 generation，并只把尚未 staged 的子目录
+    // 重新入队（从已完成 listing 重建 BFS 前沿），避免大库每次关闭都从头开始。
+    let mut resume_tasks: Vec<ScanDirectoryTask> = Vec::new();
+    let mut resume_partial = false;
+    if !resume
+        && mode == "full"
+        && persisted_status.as_deref() == Some("interrupted")
+        && persisted_mode.as_deref() == Some("Snapshot")
+    {
+        if let Some(old_gen) = old_generation {
+            let staged_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2",
+                    params![&config.source_id, old_gen],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if staged_count > 0 {
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(|_| "scan resume unavailable".to_string())?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO remote_scan_listing_stage
+                     (source_id,generation,logical_path,content_fingerprint,asset_kind,entries_json,incremental,session_epoch)
+                     SELECT source_id,?3,logical_path,content_fingerprint,asset_kind,entries_json,0,?4
+                       FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2",
+                    params![&config.source_id, old_gen, generation, &session_epoch],
+                )
+                .map_err(|_| "scan resume unavailable".to_string())?;
+                let _ = tx.execute(
+                    "INSERT OR REPLACE INTO remote_cover_stage
+                     (source_id,generation,book_key,dependency_path,dependency_fingerprint,profile,session_epoch)
+                     SELECT source_id,?3,book_key,dependency_path,dependency_fingerprint,profile,?4
+                       FROM remote_cover_stage WHERE source_id=?1 AND generation=?2",
+                    params![&config.source_id, old_gen, generation, &session_epoch],
+                );
+                let mut staged_paths: HashSet<String> = HashSet::new();
+                let mut staged_entries: Vec<(String, String)> = Vec::new();
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT logical_path,entries_json FROM remote_scan_listing_stage
+                             WHERE source_id=?1 AND generation=?2",
+                        )
+                        .map_err(|_| "scan resume unavailable".to_string())?;
+                    let rows = stmt
+                        .query_map(params![&config.source_id, old_gen], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|_| "scan resume unavailable".to_string())?;
+                    for row in rows.flatten() {
+                        staged_paths.insert(normalize_path(&row.0));
+                        staged_entries.push(row);
+                    }
+                }
+                let mut pending_tasks: Vec<String> = Vec::new();
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT logical_path FROM remote_scan_pending
+                             WHERE source_id=?1 AND generation=?2",
+                        )
+                        .map_err(|_| "scan resume unavailable".to_string())?;
+                    let rows = stmt
+                        .query_map(params![&config.source_id, old_gen], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .map_err(|_| "scan resume unavailable".to_string())?;
+                    for row in rows.flatten() {
+                        pending_tasks.push(normalize_path(&row));
+                    }
+                }
+                let _ = tx.execute(
+                    "DELETE FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2",
+                    params![&config.source_id, old_gen],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM remote_cover_stage WHERE source_id=?1 AND generation=?2",
+                    params![&config.source_id, old_gen],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM remote_scan_pending WHERE source_id=?1 AND generation=?2",
+                    params![&config.source_id, old_gen],
+                );
+                tx.commit()
+                    .map_err(|_| "scan resume unavailable".to_string())?;
+                let mut queued: HashSet<String> = HashSet::new();
+                for path in pending_tasks {
+                    if staged_paths.contains(&path) || !queued.insert(path.clone()) {
+                        continue;
+                    }
+                    resume_tasks.push(
+                        ScanDirectoryTask::new(&config.source_id, path, generation)
+                            .with_session_epoch(session_epoch.clone()),
+                    );
+                }
+                for (_, json) in staged_entries {
+                    if let Ok(entries) = serde_json::from_str::<Vec<RemoteEntry>>(&json) {
+                        for entry in entries {
+                            if !entry.is_dir {
+                                continue;
+                            }
+                            let child = normalize_path(&entry.logical_path);
+                            if staged_paths.contains(&child) || !queued.insert(child.clone()) {
+                                continue;
+                            }
+                            resume_tasks.push(
+                                ScanDirectoryTask::new(&config.source_id, child, generation)
+                                    .with_session_epoch(session_epoch.clone()),
+                            );
+                        }
+                    }
+                }
+                resume_partial = true;
+            }
+        }
+    }
     drop(conn);
     let token = CancellationToken::new();
     let status = RemoteScanStatusDto {
@@ -2954,7 +3096,16 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             initial
         };
         let mut seeded_listing = initial_listing;
-        let mut outcome =
+        let mut outcome: std::result::Result<(), RemoteScanError> = if resume_partial {
+            let mut result = Ok(());
+            for task in resume_tasks {
+                if let Err(error) = engine.enqueue_directory(task) {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        } else {
             engine
                 .enqueue_directory(initial)
                 .and_then(|_| match seeded_listing.take() {
@@ -2964,7 +3115,8 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
                         )
                         .map(|_| ()),
                     None => engine.run_next().map(|_| ()),
-                });
+                })
+        };
         if outcome.is_ok() {
             let mut status = job.status.lock().unwrap();
             refresh_cover_progress(&mut status, generation);
@@ -3334,8 +3486,9 @@ pub fn remote_scan_status(source_id: String) -> Option<RemoteScanStatusDto> {
             .lock()
             .map(|state| source_has_cover_worker(&state.workers, &source_id))
             .unwrap_or(true);
-        status.status =
-            visible_scan_status(&status.status, completion.is_some(), cover_active).into();
+        let scan_confirmed =
+            completion.is_some() && (completion != Some(false) || !cover_active);
+        status.status = visible_scan_status(&status.status, scan_confirmed, cover_active).into();
         if matches!(status.status.as_str(), "pausing" | "cancelling") {
             status.error_code = None;
         }
@@ -3723,7 +3876,7 @@ mod tests {
             ("failed", "running"),
         ] {
             assert_eq!(visible_scan_status(terminal, false, false), pending);
-            assert_eq!(visible_scan_status(terminal, true, true), pending);
+            assert_eq!(visible_scan_status(terminal, true, true), terminal);
             assert_eq!(visible_scan_status(terminal, true, false), terminal);
         }
     }

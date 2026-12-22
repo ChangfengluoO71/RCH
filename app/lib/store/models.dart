@@ -31,7 +31,7 @@ class BatchTagTarget {
 class BookSource {
   final String id;
   final String
-  type; // 'local' | 'webdav' | 'smb' | 'sftp' | 'ftp' | 's3' | 'baidu' | '115' | 'quark'
+  type; // 'local' | 'webdav' | 'smb' | 'sftp' | 'ftp' | 's3' | 'baidu' | '115' | 'quark' | '139'
   String name;
   String path; // local: 目录路径;webdav: 初始浏览路径
   String? url;
@@ -100,6 +100,7 @@ class BookSource {
   bool get isBaidu => type == 'baidu';
   bool get is115 => type == '115';
   bool get isQuark => type == 'quark';
+  bool get isMobile139 => type == '139';
 
   /// Effective starting directory used by remote catalog/browser operations.
   ///
@@ -129,11 +130,12 @@ class BookSource {
       }
       return segments.join('/');
     }
-    if (is115 || isQuark) {
+    if (is115 || isQuark || isMobile139) {
       final configured = rootId?.trim();
-      if (configured != null) return configured.isEmpty ? '0' : configured;
+      final fallback = isMobile139 ? '/' : '0';
+      if (configured != null) return configured.isEmpty ? fallback : configured;
       final legacy = path.trim();
-      return legacy.isEmpty ? '0' : legacy;
+      return legacy.isEmpty ? fallback : legacy;
     }
     return path;
   }
@@ -154,7 +156,8 @@ class BookSource {
       type == 's3' ||
       type == 'baidu' ||
       type == '115' ||
-      type == 'quark';
+      type == 'quark' ||
+      type == '139';
 
   /// 能力标记的显示颜色。
   /// 🟢 本地/NAS  🟡 WebDAV(Range)  🔴 WebDAV(无Range)
@@ -167,6 +170,7 @@ class BookSource {
     if (type == 'baidu') return (emoji: '\u{1F7E2}', label: '百度网盘');
     if (type == '115') return (emoji: '\u{1F7E1}', label: '115 网盘');
     if (type == 'quark') return (emoji: '\u{1F7E1}', label: '夸克网盘');
+    if (type == '139') return (emoji: '\u{1F7E1}', label: '移动云盘');
     if (capabilityLabel == 'local') {
       return (emoji: '\u{1F7E2}', label: 'WebDAV 高速');
     }

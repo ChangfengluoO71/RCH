@@ -377,6 +377,10 @@ impl Document for PdfBook {
         self.render_page(index, PDF_RENDER_TARGET_WIDTH)
     }
 
+    fn uses_render_width(&self) -> bool {
+        true
+    }
+
     /// 第 79 轮：封面等"只看小图"的场景按目标宽度渲染（阅读仍走 1600px 的 `page_bytes`）。
     fn page_bytes_for_display(&self, index: u32, target_width: u32) -> Result<Vec<u8>> {
         self.render_page(index, target_width as f64)

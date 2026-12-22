@@ -29,6 +29,7 @@ bool needsRemoteScanStatusFor(frb.SourceAvailabilityDto source) =>
       'baidu',
       '115',
       'quark',
+      '139',
     }.contains(source.type);
 
 String remoteScanIdleMessageFor(

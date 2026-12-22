@@ -1,13 +1,13 @@
 # RCH 当前项目状态
 
-> 当前状态唯一入口。最后核验：2026-12-21（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.1 收口记录见 [release notes](../releases/release_notes_v0.7.1.md) 与 [发布前审查](../../.trellis/tasks/12-21-desktop-tablet-ui-v3/implement.md)。
+> 当前状态唯一入口。最后核验：2026-12-22（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.2 收口记录见 [release notes](../releases/release_notes_v0.7.2.md)、[远程扫描与阅读优化任务](../../.trellis/tasks/12-22-remote-scan-reader-prefetch/implement.md) 与 [移动云盘书源任务](../../.trellis/tasks/12-22-mobile139-book-source/implement.md)。
 
 ## 版本与代码基线
 
-- 当前发布版本：**v0.7.1**（仓库 `app/pubspec.yaml` 为 `0.7.1+100701`；Release 工作流按 tag 计算 Android versionCode = `100000 + major*10000 + minor*100 + patch`，`0.7.1 → 110701`）。
-- 当前发布基线：`master` 上的 v0.7.1 发布提交（`ui-v3-desktop-tablet` 合并后）；v0.7.1 包含长任务可见性、手机五页 UI、桌面/平板 UI v3、阅读器控件、EH/115 与设置详情更新。
-- 基线 Release：v0.7.0（2026-10-30）。v0.7.1 已验证：Flutter 全量 654 通过 / 1 跳过；Rust lib 隔离 600 通过 / 4 忽略；`flutter analyze` 无问题；Windows debug 与 Android x86_64 debug APK 构建成功。
-- 仍缺：Windows DWM/DPI/多屏与浅色标题栏实拍、实体平板/折叠姿态、真实 115/E 站账户请求、500/5000 大库性能采样；Android / 115 云端真机验收见下文。
+- 当前发布版本：**v0.7.2**（仓库 `app/pubspec.yaml` 为 `0.7.2+100702`；Release 工作流按 tag 计算 Android versionCode = `100000 + major*10000 + minor*100 + patch`，`0.7.2 → 100702`）。
+- 当前发布基线：`master` 上的 v0.7.2 发布提交；v0.7.2 新增移动云盘（139）只读书源（扫码登录/保存二维码/选文件夹/扫描/封面/阅读），并包含云端扫描自适应 TTL/断点续扫、阅读方向趋势预取/非 PDF 宽度缓存归一、手机设置溢出与文件夹选择器修复。
+- 上一发布：v0.7.1（2026-12-21）。v0.7.2 已验证：Flutter 全量 661 通过 / 1 跳过；Rust lib 隔离 610 通过 / 6 忽略（2 个移动云盘 live 冒烟已手动跑通）；`flutter analyze` 无问题；Windows debug 与 Android x86_64 debug APK 构建成功；移动云盘真实账号在 MuMu 完成扫码/保存二维码/选择「漫画」文件夹/扫描 1 本 zip/封面/阅读首页。
+- 仍缺：Windows DWM/DPI/多屏与浅色标题栏实拍、实体平板/折叠姿态、真实 115/E 站本轮请求、500/5000 大库性能采样；移动云盘仅验证个人云只读、未做大量目录/多书压力测试，PDF 翻页性能仍待单独优化。
 
 ## 核心功能状态
 
@@ -15,6 +15,7 @@
 |---|---|---|---|---|---|
 | 本地与远程漫画阅读 | 已实现：统一 Document 与 ByteSource，远程按需读取 | Rust 文档/来源测试及 Flutter Reader 测试通过 | 2026-10-30 本地 OpenList 4.2.4 只读打开 SMB/SFTP/WebDAV/FTP/S3 多本漫画；未逐格式验收 | v0.7.0 候选 | `app/rust/src/document/`、`app/rust/src/source/`、`app/rust/src/reader.rs` |
 | SMB / SFTP / FTP / S3 书源 | 已实现：SMB2/3 只读、SFTP 主机密钥与私钥、FTP REST/RETR、S3 SigV4 + Range | 对应 provider 测试、S3 单元测试与远端扫描契约通过 | 本地 OpenList 4.2.4：五协议均能列目录并打开多本漫画；S3 封面 240/240 | v0.7.0 候选 | `app/rust/src/source/smb.rs`、`sftp.rs`、`ftp.rs`、`s3.rs`、`app/lib/store/*_session.dart` |
+| 移动云盘（139）书源 | 已实现只读个人云 `personal_new`：二维码扫码登录、登录态自动续期、选择文件夹、目录/扫描/封面/Range 流式阅读与 raw 回退 | Rust 610 通过/6 忽略；Flutter 661 通过/1 跳过；live 扫码公钥/等待态冒烟通过 | 2026-12-22 MuMu 真实账号：扫码登录→保存二维码→选「漫画」文件夹→添加源→扫描 1 本 128.6MB zip→封面→阅读首页 | v0.7.2 | `app/rust/src/source/mobile139.rs`、`app/lib/ui/mobile139_qr_scan.dart` |
 | 远程阅读「自动」策略 | 已实现：缓存 → 流式 → 失败回退下载；显式「优先下载整本」保留进度 | 历史 Reader/策略测试通过 | 本轮 `cache\raw` 不增长，确认五协议流式 | v0.6.0 起；v0.7.0 覆盖 FTP/S3 | `app/lib/store/reader_source_policy.dart`、`reader_page.dart` |
 | 凭据保险箱与主机指纹 | 已实现：Android Keystore AES-GCM、其他平台 secure storage；SFTP 指纹确认/固定/变更拒绝 | 保险箱与 host-key 测试通过 | Windows 实测指纹确认；Android Keystore 未真机验收 | v0.7.0 候选 | `app/lib/store/credential_vault.dart`、`app/lib/ui/sftp_host_key_dialog.dart` |
 | 远程扫描、封面和远程文件夹 | 已实现主体：Engine、持久化、FRB、Dart Coordinator、文件夹阅读、封面处理 | Engine、Coordinator、Provider contract 和 UI 回归测试通过 | 本地 OpenList 五协议各 239 本漫画；失败扫描/取消/恢复未做完整 GUI 矩阵 | v0.7.0 候选 | `app/rust/src/remote_scan/`、`app/lib/store/remote_scan_coordinator.dart` |
@@ -28,6 +29,14 @@
 | Windows / Android 更新器 | 已实现下载、SHA-256 校验、重试和安装交接 | 更新器、下载交接测试通过 | Android MuMu 0.6.1→0.6.2 有历史安装验证；Windows UAC/安装 GUI 尚未完成 | v0.6.7 | `app/lib/store/update_manager.dart`、`app/test/update_manager_test.dart` |
 
 **标记规则：**用户亲自报告只记作 `USER_REPORTED`，不替代独立测试、GUI 录像或 Provider 证据。历史 CI 结果不是本轮重跑结果。
+
+## v0.7.2 验证记录（2026-12-22）
+
+- Flutter：`flutter test --no-pub` 661 通过 / 1 跳过 / 0 失败；`flutter analyze --no-pub` 无问题。
+- Rust：`cargo test --lib --target x86_64-pc-windows-msvc -- --test-threads=1`（隔离 APPDATA）610 通过 / 6 忽略 / 0 失败；`mobile139::tests::live_qr_start_returns_qrcode` 与 `live_qr_poll_waits_before_scan` 手动 `--ignored` 跑通。
+- 构建：Windows debug 构建成功；Android x86_64 debug APK 构建成功。
+- 移动云盘真实账号：MuMu Android 扫码登录、保存二维码 PNG 到 `/sdcard/Pictures/RCH`、选择「漫画」文件夹（根 ID 回填）、添加书源、全量扫描发现 1 本 128.6MB zip、封面加载、打开阅读首页成功。
+- 夸克实测：EPUB 1/2/3 清缓存后跳中间页首屏 0.53–0.92 秒，300–350ms 节奏翻 10 页后 0.07–0.45 秒全部出图；自动扫描 8 目录 10–13 秒，仅根目录复查 0–1 秒完成。
 
 ## 本周 0.7.0 验证记录
 

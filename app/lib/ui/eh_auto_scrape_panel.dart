@@ -298,7 +298,10 @@ class _EhAutoScrapePanelState extends State<EhAutoScrapePanel> {
             ],
           ),
           const SizedBox(height: 12),
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               FilledButton.icon(
                 onPressed: _running ? null : _run,
@@ -308,14 +311,12 @@ class _EhAutoScrapePanelState extends State<EhAutoScrapePanel> {
                     : const Icon(Icons.travel_explore),
                 label: Text(_running ? '识别中 $_done/$_total' : '开始识别'),
               ),
-              const SizedBox(width: 8),
               if (_running)
                 OutlinedButton.icon(
                   onPressed: () => setState(() => _cancel = true),
                   icon: const Icon(Icons.stop, size: 18),
                   label: const Text('停止'),
                 ),
-              const Spacer(),
               if (_rows.isNotEmpty)
                 Text('自动写入 $_autoWritten 本 · 共 ${_rows.length} 本',
                     style: theme.textTheme.bodySmall),

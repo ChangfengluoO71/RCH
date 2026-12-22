@@ -17,6 +17,7 @@ import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_index_service.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/models.dart';
+import 'package:app/store/mobile139_session.dart';
 import 'package:app/store/quark_session.dart';
 import 'package:app/store/remote_listing.dart';
 import 'package:app/store/remote_scan_coordinator.dart';
@@ -26,6 +27,7 @@ import 'package:app/store/storage_access.dart';
 import 'package:app/store/smb_session.dart';
 import 'package:app/store/sftp_session.dart';
 import 'package:app/ui/cloud115_qr_scan.dart';
+import 'package:app/ui/mobile139_qr_scan.dart';
 import 'package:app/ui/quark_qr_scan.dart';
 import 'package:app/ui/book_detail_page.dart';
 import 'package:app/ui/book_navigation.dart';
@@ -338,7 +340,10 @@ class _SourceBrowserState extends State<SourceBrowser>
       !e.isDir && _comicExts.any((ext) => e.name.toLowerCase().endsWith(ext));
 
   bool get _usesOpaqueProviderPaths =>
-      widget.source.isBaidu || widget.source.is115 || widget.source.isQuark;
+      widget.source.isBaidu ||
+      widget.source.is115 ||
+      widget.source.isQuark ||
+      widget.source.isMobile139;
 
   static String _normalizeRemoteLogicalPath(String path) {
     var value = path.trim().replaceAll('\\', '/');
@@ -519,6 +524,8 @@ class _SourceBrowserState extends State<SourceBrowser>
           ? await baiduSessionFor(widget.source)
           : widget.source.isQuark
           ? await quarkSessionFor(widget.source)
+          : widget.source.isMobile139
+          ? await mobile139SessionFor(widget.source)
           : await cloud115SessionFor(widget.source);
       // 浏览器自己建立的会话也写回缓存 ⇒ 之后再进这个源直接就命中，不再重复登录 ✓。
       final created = _session;
@@ -661,6 +668,23 @@ class _SourceBrowserState extends State<SourceBrowser>
         }
         src.cookie = cookie;
         await LibraryStore.instance.updateSource(src.id, cookie: cookie);
+      } else if (src.isMobile139 &&
+          previousFailure != null &&
+          isMobile139AuthExpiredError(previousFailure)) {
+        String? scanError;
+        final auth = await scanMobile139Login(
+          context,
+          onError: (message) => scanError = message,
+        );
+        if (!mounted) return;
+        if (auth == null || auth.trim().isEmpty) {
+          _safeSetState(
+            () => _error = scanError ?? '移动云盘扫码已取消，未更换登录信息。',
+          );
+          return;
+        }
+        src.cookie = auth;
+        await LibraryStore.instance.updateSource(src.id, cookie: auth);
       }
 
       if (src.isBaidu) {
@@ -863,6 +887,7 @@ class _SourceBrowserState extends State<SourceBrowser>
           path: path,
         ),
         'quark' => await quarkList(session: _session!, path: path),
+        '139' => await mobile139List(session: _session!, path: path),
         _ => await listLocalDir(path: path),
       };
       if (!mounted) return;
@@ -1649,6 +1674,7 @@ class _SourceBrowserState extends State<SourceBrowser>
         path: path,
       ),
       'quark' => await quarkList(session: _session!, path: path),
+      '139' => await mobile139List(session: _session!, path: path),
       _ => await listLocalDir(path: path),
     };
   }

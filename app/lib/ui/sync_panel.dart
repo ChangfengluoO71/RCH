@@ -183,7 +183,10 @@ class _SyncPanelState extends State<SyncPanel> {
           onChanged: (_) => _saveDeviceName(),
         ),
         const SizedBox(height: 8),
-        Row(
+        Wrap(
+          spacing: 4,
+          runSpacing: 2,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             TextButton.icon(
               onPressed: _testWebdav,
@@ -195,14 +198,18 @@ class _SyncPanelState extends State<SyncPanel> {
               icon: const Icon(Icons.sync, size: 18),
               label: const Text('同步并生成 proposal'),
             ),
-            const Spacer(),
-            const Text('自动同步', style: TextStyle(fontSize: 12)),
-            Switch(
-              value: AutomationCoordinator.instance.autoRun,
-              onChanged: (v) async {
-                await AutomationCoordinator.instance.setAutoRun(v);
-                if (mounted) setState(() {});
-              },
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text('自动同步', style: TextStyle(fontSize: 12)),
+                Switch(
+                  value: AutomationCoordinator.instance.autoRun,
+                  onChanged: (v) async {
+                    await AutomationCoordinator.instance.setAutoRun(v);
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
             ),
           ],
         ),

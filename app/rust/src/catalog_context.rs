@@ -206,10 +206,20 @@ fn is_catalog_bucket(value: &str, source_type: &str) -> bool {
         return true;
     }
     // Provider roots are category nodes, not release/provider attribution.
-    matches!(source_type, "115" | "quark")
+    matches!(source_type, "115" | "quark" | "139")
         && matches!(
             normalized.as_str(),
-            "115" | "115网盘" | "夸克" | "夸克网盘" | "quark" | "cloud" | "云盘"
+            "115"
+                | "115网盘"
+                | "夸克"
+                | "夸克网盘"
+                | "quark"
+                | "移动云盘"
+                | "中国移动云盘"
+                | "139"
+                | "139网盘"
+                | "cloud"
+                | "云盘"
         )
 }
 

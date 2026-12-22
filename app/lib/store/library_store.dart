@@ -753,10 +753,14 @@ class LibraryStore extends ChangeNotifier {
     String? note,
   }) async {
     final current = sourceById(id);
-    final isRootIdSource = current?.is115 == true || current?.isQuark == true;
-    final rootCandidate = rootId ?? path ?? current?.effectiveRootPath ?? '0';
+    final isMobile139 = current?.isMobile139 == true;
+    final isRootIdSource =
+        current?.is115 == true || current?.isQuark == true || isMobile139;
+    final defaultRoot = isMobile139 ? '/' : '0';
+    final rootCandidate =
+        rootId ?? path ?? current?.effectiveRootPath ?? defaultRoot;
     final normalizedRoot = isRootIdSource
-        ? (rootCandidate.trim().isEmpty ? '0' : rootCandidate.trim())
+        ? (rootCandidate.trim().isEmpty ? defaultRoot : rootCandidate.trim())
         : rootId;
     final normalizedPath = isRootIdSource ? normalizedRoot : path;
     _books.updateSource(

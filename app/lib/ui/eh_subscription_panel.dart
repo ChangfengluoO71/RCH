@@ -3792,15 +3792,16 @@ class _ManifestBlockState extends State<_ManifestBlock> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 2,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             const Text(
               '已保存种子',
               style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
             ),
-            const SizedBox(width: 8),
             Text('共 ${entries.length} 个', style: theme.textTheme.bodySmall),
-            const Spacer(),
             TextButton.icon(
               key: const ValueKey('eh-manifest-refresh'),
               onPressed: widget.store.refreshingManifest

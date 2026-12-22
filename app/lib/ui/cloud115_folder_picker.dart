@@ -26,12 +26,14 @@ class Cloud115FolderPickerDialog extends StatefulWidget {
   final Future<List<DirEntry>> Function(String path) listDirectory;
   final String initialPath;
   final String? initialName;
+  final String title;
 
   const Cloud115FolderPickerDialog({
     super.key,
     required this.listDirectory,
     this.initialPath = '0',
     this.initialName,
+    this.title = '选择 115 漫画文件夹',
   });
 
   @override
@@ -131,7 +133,7 @@ class _Cloud115FolderPickerDialogState
     final dialogHeight = (screen.height * 0.55).clamp(220.0, 420.0).toDouble();
     return AlertDialog(
       scrollable: true,
-      title: const Text('选择 115 漫画文件夹'),
+      title: Text(widget.title),
       content: SizedBox(
         width: dialogWidth,
         height: dialogHeight,

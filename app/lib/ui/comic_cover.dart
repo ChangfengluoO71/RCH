@@ -10,6 +10,7 @@ import 'package:app/store/ftp_session.dart';
 import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/models.dart';
+import 'package:app/store/mobile139_session.dart';
 import 'package:app/store/quark_session.dart';
 import 'package:app/store/remote_cover_repository.dart';
 import 'package:app/store/remote_scan_coordinator.dart';
@@ -224,6 +225,7 @@ String? legacyCoverKindOf(BookSource source) {
     return (source.clientId ?? '').trim().isEmpty ? '115web' : '115';
   }
   if (source.isQuark) return 'quark';
+  if (source.isMobile139) return '139';
   return null;
 }
 
@@ -765,6 +767,8 @@ class _ComicCoverState extends State<ComicCover> {
       case '115web':
       case 'quark':
         root = widget.source.rootId ?? '0';
+      case '139':
+        root = widget.source.rootId ?? '/';
       default:
         root = '';
     }
@@ -896,6 +900,21 @@ class _ComicCoverState extends State<ComicCover> {
       final session = await _guardRemoteCoverIo(() => quarkSessionFor(source));
       final p = await _guardRemoteCoverIo(
         () => quarkCover(
+          session: session,
+          path: providerPath,
+          page: page,
+          width: width,
+          height: height,
+          crop: crop,
+        ),
+      );
+      return await rgbaToImage(p.rgba, p.width, p.height);
+    } else if (source.isMobile139) {
+      final session = await _guardRemoteCoverIo(
+        () => mobile139SessionFor(source),
+      );
+      final p = await _guardRemoteCoverIo(
+        () => mobile139Cover(
           session: session,
           path: providerPath,
           page: page,
@@ -1117,6 +1136,7 @@ class _ComicCoverState extends State<ComicCover> {
     if (widget.source.isBaidu) return baiduSessionFor(widget.source);
     if (widget.source.is115) return cloud115SessionFor(widget.source);
     if (widget.source.isQuark) return quarkSessionFor(widget.source);
+    if (widget.source.isMobile139) return mobile139SessionFor(widget.source);
     throw StateError('远程书源会话不可用');
   }
 

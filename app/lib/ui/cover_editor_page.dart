@@ -7,6 +7,7 @@ import 'package:app/store/cloud115_session.dart';
 import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/models.dart';
+import 'package:app/store/mobile139_session.dart';
 import 'package:app/store/quark_session.dart';
 import 'package:app/store/ftp_session.dart';
 import 'package:app/store/s3_session.dart';
@@ -88,6 +89,10 @@ class _CoverEditorPageState extends State<CoverEditorPage> {
                 session: await quarkSessionFor(s),
                 path: providerPath,
                 strategy: strategy),
+            '139' => await openMobile139Book(
+                session: await mobile139SessionFor(s),
+                path: providerPath,
+                strategy: strategy),
             _ => await openLocalBook(path: providerPath),
           };
       if (!mounted) return;
@@ -109,6 +114,7 @@ class _CoverEditorPageState extends State<CoverEditorPage> {
         'baidu' => await baiduSessionFor(s),
         '115' => await cloud115SessionFor(s),
         'quark' => await quarkSessionFor(s),
+        '139' => await mobile139SessionFor(s),
         _ => null,
       };
       if (session == null) return null;

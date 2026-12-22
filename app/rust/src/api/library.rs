@@ -183,7 +183,7 @@ fn cloud_has_credentials(
                 .unwrap_or(false)
                 || has_vault_credentials
         }
-        "115" | "quark" => {
+        "115" | "quark" | "139" => {
             cookie.as_deref().map(|c| !c.is_empty()).unwrap_or(false) || has_vault_credentials
         }
         _ => false,
@@ -519,7 +519,7 @@ pub fn db_resolve_remote_provider_path(
     let Some((source_type, fingerprint)) = source else {
         return Ok(None);
     };
-    if !matches!(source_type.as_str(), "baidu" | "115" | "quark") {
+    if !matches!(source_type.as_str(), "baidu" | "115" | "quark" | "139") {
         return Ok(None);
     }
 

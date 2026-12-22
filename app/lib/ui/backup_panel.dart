@@ -101,19 +101,22 @@ class BackupPanel extends StatelessWidget {
         ),
       ),
       const SizedBox(height: 8),
-      Row(children: [
-        TextButton.icon(
-          onPressed: () => _export(context),
-          icon: const Icon(Icons.save_alt, size: 18),
-          label: const Text('导出备份'),
-        ),
-        const SizedBox(width: 8),
-        TextButton.icon(
-          onPressed: () => _import(context),
-          icon: const Icon(Icons.restore, size: 18),
-          label: const Text('导入备份'),
-        ),
-      ]),
+      Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          TextButton.icon(
+            onPressed: () => _export(context),
+            icon: const Icon(Icons.save_alt, size: 18),
+            label: const Text('导出备份'),
+          ),
+          TextButton.icon(
+            onPressed: () => _import(context),
+            icon: const Icon(Icons.restore, size: 18),
+            label: const Text('导入备份'),
+          ),
+        ],
+      ),
     ]);
   }
 }

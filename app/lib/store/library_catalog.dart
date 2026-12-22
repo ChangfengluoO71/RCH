@@ -81,7 +81,7 @@ class LibraryCatalogStore extends ChangeNotifier {
     required String path,
   }) async {
     if (!source.needsSession ||
-        !(source.isBaidu || source.is115 || source.isQuark)) {
+        !(source.isBaidu || source.is115 || source.isQuark || source.isMobile139)) {
       return path;
     }
     final providerPath = await frb.dbResolveRemoteProviderPath(

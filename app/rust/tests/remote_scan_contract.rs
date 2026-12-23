@@ -219,6 +219,7 @@ fn remote_cover_dependency_is_consumed_into_partial_cache() {
         profile: "default".into(),
         generation: 4,
         session_epoch: String::new(),
+        queue_order: 0,
     };
     let sibling_dependency = CoverTask {
         source_id: "source".into(),
@@ -227,6 +228,7 @@ fn remote_cover_dependency_is_consumed_into_partial_cache() {
         profile: "default".into(),
         generation: 4,
         session_epoch: String::new(),
+        queue_order: 0,
     };
     persistence::stage_cover_task(&conn, 4, "shared-cover-key", &task).unwrap();
     persistence::stage_cover_task(&conn, 4, "shared-cover-key", &sibling_dependency).unwrap();

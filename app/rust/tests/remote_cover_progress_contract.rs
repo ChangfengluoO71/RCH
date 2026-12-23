@@ -19,7 +19,7 @@ use rust_lib_app::remote_scan::{cover_store, persistence};
 use rust_lib_app::{cache, db};
 
 const SELECTION: &str = "page:2|crop:|asset:";
-const PROFILE: &str = "170x240@1";
+const PROFILE: &str = "340x480@1";
 const GENERATION: i64 = 1;
 
 struct Guard;

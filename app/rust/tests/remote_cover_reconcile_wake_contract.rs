@@ -19,7 +19,7 @@ use rust_lib_app::{cache, db};
 
 // `selection_key` 的真实格式：page:{page}|crop:{crop}|asset:{explicit}
 const SELECTION: &str = "page:2|crop:|asset:";
-const PROFILE: &str = "170x240@1";
+const PROFILE: &str = "340x480@1";
 
 fn prepare(source_id: &str) {
     let root = std::env::temp_dir().join(format!("rch_p1b_reconcile_{source_id}"));
@@ -122,8 +122,8 @@ fn a_byte_less_ready_cover_is_reconciled_to_pending_and_then_actually_consumed()
             revision: String::new(),
         },
         CoverProfileDto {
-            width: 170,
-            height: 240,
+            width: 340,
+            height: 480,
             decoder_version: 1,
         },
     ));

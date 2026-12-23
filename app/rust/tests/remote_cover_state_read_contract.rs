@@ -85,7 +85,7 @@ fn seed_running(source: &str, asset: &str) {
     .unwrap();
     // pending → running（真实 claim）
     let claimed =
-        cover_store::claim_next_job_for_source_session_on(&conn, source, "worker", 100, 60_000, 42)
+        cover_store::claim_next_job_for_source_session_on(&conn, source, "worker", 100, 60_000, 42, "340x480@1")
             .unwrap();
     assert!(claimed.is_some(), "the seeded job must be claimable");
 }

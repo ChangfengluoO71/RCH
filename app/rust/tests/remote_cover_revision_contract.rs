@@ -154,6 +154,7 @@ fn rev2_claim_bumps_revision_once() {
 
     let claimed = cover_store::claim_next_job_for_source_session_on(
         &conn, "source", "worker", 1_000, 60_000, 42,
+        "340x480@1",
     )
     .unwrap();
     assert!(claimed.is_some(), "the pending job must be claimable");
@@ -171,7 +172,7 @@ fn rev3_ready_bumps_revision_once() {
     bind_epoch(&conn, "source", 1, "e1", 42);
     let key = job_key("source", "asset");
     seed_job(&conn, &key, CoverJobState::Pending, 1, "e1", 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     let before = revision(&conn, "source");
 
@@ -194,7 +195,7 @@ fn rev4_retry_wait_bumps_revision_once() {
     bind_epoch(&conn, "source", 1, "e1", 42);
     let key = job_key("source", "asset");
     seed_job(&conn, &key, CoverJobState::Pending, 1, "e1", 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     let before = revision(&conn, "source");
 
@@ -223,7 +224,7 @@ fn rev5_failed_bumps_revision_once() {
     bind_epoch(&conn, "source", 1, "e1", 42);
     let key = job_key("source", "asset");
     seed_job(&conn, &key, CoverJobState::Pending, 1, "e1", 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     let before = revision(&conn, "source");
 
@@ -254,7 +255,7 @@ fn rev6_unsupported_and_blocked_bump_revision_once_each() {
     // unsupported
     let a = job_key("source", "asset-a");
     seed_job(&conn, &a, CoverJobState::Pending, 1, "e1", 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     let before_a = revision(&conn, "source");
     let ok = cover_store::mark_job_state_owned_on(
@@ -273,7 +274,7 @@ fn rev6_unsupported_and_blocked_bump_revision_once_each() {
     // blocked
     let b = job_key("source", "asset-b");
     seed_job(&conn, &b, CoverJobState::Pending, 1, "e1", 3_000);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 4_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 4_000, 60_000, 42, "340x480@1")
         .unwrap();
     let before_b = revision(&conn, "source");
     let ok = cover_store::mark_job_state_owned_on(
@@ -485,7 +486,7 @@ fn rev9_mutations_without_durable_effect_do_not_bump_revision() {
     bind_epoch(&conn, "source", 1, "e1", 42);
     let key = job_key("source", "asset");
     seed_job(&conn, &key, CoverJobState::Pending, 1, "e1", 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     let before = revision(&conn, "source");
 
@@ -512,6 +513,7 @@ fn rev9_mutations_without_durable_effect_do_not_bump_revision() {
     // (b) claim 竞争失败（没有可 claim 的 job）
     let none = cover_store::claim_next_job_for_source_session_on(
         &conn, "source", "worker", 3_000, 60_000, 42,
+        "340x480@1",
     )
     .unwrap();
     assert!(none.is_none(), "there is no claimable job left");
@@ -547,7 +549,7 @@ fn rev_no_transition_ever_bumps_more_than_once() {
     assert_eq!(current - previous, 1, "create must bump exactly once");
     previous = current;
 
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     current = revision(&conn, "source");
     assert_eq!(current - previous, 1, "claim must bump exactly once");
@@ -573,7 +575,7 @@ fn rev_bump_uses_the_jobs_own_generation() {
     bind_epoch(&conn, "source", 1, "e1", 42);
     let key = job_key("source", "asset");
     seed_job(&conn, &key, CoverJobState::Pending, 1, "e1", 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     cover_store::mark_job_ready_owned_on(&conn, &key, "worker", 2_000, 340, 480, 4_096, "checksum")
         .unwrap();

@@ -171,6 +171,7 @@ fn stream_1b_claim_to_running_wakes_once() {
 
     let claimed = cover_store::claim_next_job_for_source_session_on(
         &conn, "source", "worker", 1_000, 60_000, 42,
+        "340x480@1",
     )
     .unwrap();
     assert!(claimed.is_some());
@@ -190,7 +191,7 @@ fn stream_1c_ready_wakes_once() {
     bind_epoch(&conn, "source", 1, "e1", 42);
     let key = job_key("source", "a");
     seed(&conn, &key, CoverJobState::Pending, 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     reset_wake_decided_count();
     let before_rev = revision(&conn, "source");
@@ -220,7 +221,7 @@ fn stream_1d_failure_and_state_transitions_wake_once() {
 
     let a = job_key("source", "a");
     seed(&conn, &a, CoverJobState::Pending, 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     reset_wake_decided_count();
     let mut rev = revision(&conn, "source");
@@ -243,7 +244,7 @@ fn stream_1d_failure_and_state_transitions_wake_once() {
         "STREAM-1D running -> retry_wait",
     );
 
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 3_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 3_000, 60_000, 42, "340x480@1")
         .unwrap();
     rev = revision(&conn, "source");
     wake = woken();
@@ -262,7 +263,7 @@ fn stream_1d_failure_and_state_transitions_wake_once() {
 
     let b = job_key("source", "b");
     seed(&conn, &b, CoverJobState::Pending, 5_000);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 6_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 6_000, 60_000, 42, "340x480@1")
         .unwrap();
     rev = revision(&conn, "source");
     wake = woken();
@@ -331,7 +332,7 @@ fn stream_2_no_durable_change_means_no_wake() {
     bind_epoch(&conn, "source", 1, "e1", 42);
     let key = job_key("source", "a");
     seed(&conn, &key, CoverJobState::Pending, 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     reset_wake_decided_count();
     let rev = revision(&conn, "source");
@@ -340,6 +341,7 @@ fn stream_2_no_durable_change_means_no_wake() {
     // (a) claim 竞争失败：没有可 claim 的 job
     let none = cover_store::claim_next_job_for_source_session_on(
         &conn, "source", "worker", 2_000, 60_000, 42,
+        "340x480@1",
     )
     .unwrap();
     assert!(none.is_none());
@@ -487,7 +489,7 @@ fn stream_3_rollback_leaves_state_revision_and_wake_untouched() {
     bind_epoch(&conn, "source", 1, "e1", 42);
     let key = job_key("source", "a");
     seed(&conn, &key, CoverJobState::Pending, 0);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 1_000, 60_000, 42, "340x480@1")
         .unwrap();
     reset_wake_decided_count();
     let rev = revision(&conn, "source");

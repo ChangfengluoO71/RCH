@@ -167,7 +167,7 @@ fn nw3_outer_commit_without_durable_change_does_not_wake() {
     // 先建立一个 running 的 job（autocommit 路径，自身会 wake；之后归零计数）。
     let key = job_key("source", "a");
     seed_inside(&conn, &key, CoverJobState::Pending, 1, 50);
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 60, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 60, 60_000, 42, "340x480@1")
         .unwrap();
 
     reset_wake_decided_count();

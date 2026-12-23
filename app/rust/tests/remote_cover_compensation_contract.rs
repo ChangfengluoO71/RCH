@@ -239,6 +239,7 @@ fn a_crash_between_reconcile_and_claim_preserves_the_compensation_opportunity() 
         SIX_HOURS_MS + 10,
         60_000,
         42,
+        "340x480@1",
     )
     .unwrap()
     .expect("a compensation-pending job must still be claimable after a restart");
@@ -273,6 +274,7 @@ fn the_claim_is_what_consumes_the_long_retry_budget() {
         SIX_HOURS_MS + 10,
         60_000,
         42,
+        "340x480@1",
     )
     .unwrap()
     .unwrap();
@@ -316,6 +318,7 @@ fn a_failed_compensation_does_not_start_another_six_hour_cycle() {
         SIX_HOURS_MS + 10,
         60_000,
         42,
+        "340x480@1",
     )
     .unwrap()
     .unwrap();
@@ -385,7 +388,7 @@ fn a_new_failure_episode_after_ready_regains_one_compensation() {
         CoverJobUpsertCause::ManualRetry,
     )
     .unwrap();
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 110, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 110, 60_000, 42, "340x480@1")
         .unwrap()
         .unwrap();
     assert!(cover_store::mark_job_ready_owned_on(
@@ -416,7 +419,7 @@ fn a_new_failure_episode_after_ready_regains_one_compensation() {
         [key.encode()],
     )
     .unwrap();
-    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 310, 60_000, 42)
+    cover_store::claim_next_job_for_source_session_on(&conn, "source", "worker", 310, 60_000, 42, "340x480@1")
         .unwrap()
         .unwrap();
     cover_store::mark_job_failure_owned_on(
@@ -486,6 +489,7 @@ fn a_manual_retry_does_not_refresh_the_long_retry_budget() {
         SIX_HOURS_MS + 60,
         60_000,
         42,
+        "340x480@1",
     )
     .unwrap()
     .unwrap();

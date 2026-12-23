@@ -317,7 +317,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('书源列表按 DTO 显示可读、需连接、离线索引与未知状态', (tester) async {
+  testWidgets('书源小卡片只显示漫画数，详细状态收进书源详情', (tester) async {
     await _pumpSourceTree(tester, [
       _sourceDto(
         sourceId: 'p1-readable',
@@ -354,10 +354,11 @@ void main() {
       ),
     ]);
 
-    expect(find.text('本机可读 · 可离线浏览'), findsOneWidget);
-    expect(find.text('需网络 · 凭据已配置（连接未验证）'), findsOneWidget);
-    expect(find.text('仅离线索引 · 可离线浏览 4 项'), findsOneWidget);
-    expect(find.text('状态未知'), findsOneWidget);
+    expect(find.text('2 本漫画'), findsNWidgets(4));
+    expect(find.textContaining('本机可读'), findsNothing);
+    expect(find.textContaining('需网络'), findsNothing);
+    expect(find.textContaining('仅离线索引'), findsNothing);
+    expect(find.text('状态未知'), findsNothing);
   });
 
   testWidgets('无书源列表时显示空态并保留添加与次级操作入口', (tester) async {
@@ -380,7 +381,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('书源扫描状态来自 RemoteScanCoordinator，未知态不伪装成可用', (tester) async {
+  testWidgets('书源小卡片不显示扫描进度，只保留漫画数', (tester) async {
     final scanState =
         RemoteScanCoordinator.instance.viewStateFor(_fixtureScanSourceId)
             as ValueNotifier<RemoteScanViewState?>;
@@ -402,13 +403,14 @@ void main() {
       ),
     ]);
 
-    expect(find.textContaining('扫描中（全量扫描）'), findsOneWidget);
-    expect(find.textContaining('已完成 2 本 / 已发现 5 本'), findsOneWidget);
-    expect(find.text('需网络/授权'), findsOneWidget);
+    expect(find.text('2 本漫画'), findsOneWidget);
+    expect(find.textContaining('扫描中'), findsNothing);
+    expect(find.textContaining('已完成'), findsNothing);
+    expect(find.textContaining('需网络'), findsNothing);
 
     scanState.value = null;
     await tester.pump();
-    expect(find.textContaining('等待授权或打开根目录后开始扫描'), findsOneWidget);
+    expect(find.textContaining('等待授权'), findsNothing);
 
     scanState.value = const RemoteScanViewState(
       sourceId: _fixtureScanSourceId,
@@ -417,8 +419,8 @@ void main() {
       errorCode: 'transient',
     );
     await tester.pump();
-    expect(find.textContaining('失败（全量扫描）'), findsOneWidget);
-    expect(find.textContaining('网络暂时不可用'), findsOneWidget);
+    expect(find.textContaining('失败（全量扫描）'), findsNothing);
+    expect(find.textContaining('网络暂时不可用'), findsNothing);
 
     scanState.value = const RemoteScanViewState(
       sourceId: _fixtureScanSourceId,
@@ -427,8 +429,8 @@ void main() {
       errorCode: 'native_unknown',
     );
     await tester.pump();
-    expect(find.textContaining('未知状态（未知模式）'), findsOneWidget);
-    expect(find.textContaining('远程扫描失败'), findsOneWidget);
+    expect(find.textContaining('未知状态'), findsNothing);
+    expect(find.textContaining('远程扫描失败'), findsNothing);
   });
   testWidgets('标签分组展开与滚动跨页返回不触发 PageStorage 类型异常', (tester) async {
     final first = _record('group-a.cbz', 'P1 group A', 300);
@@ -477,5 +479,4 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.textContaining('作者甲'), findsOneWidget);
   });
-
 }

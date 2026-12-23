@@ -465,6 +465,35 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
     };
   }
 
+  @visibleForTesting
+  static Map<String, dynamic> migrateScanPolicyRules({
+    required Map<String, dynamic> oldRules,
+    required Map<String, dynamic> defaultRules,
+  }) {
+    final version = (oldRules['scan_policy_version'] as num?)?.toInt() ?? 0;
+    if (version >= 1) return oldRules;
+    final savedPages = oldRules['pages'];
+    final defaultPages = defaultRules['pages'];
+    // The previous default was 10 pages; only replace that legacy default,
+    // keeping any explicit non-10 choice the user made.
+    final pages = savedPages is num && savedPages.toInt() != 10
+        ? savedPages
+        : defaultPages ?? 50;
+    return {
+      ...oldRules,
+      'scan_policy_version': 1,
+      'pages': pages,
+      'incremental_scan':
+          oldRules['incremental_scan'] ??
+          defaultRules['incremental_scan'] ??
+          true,
+      'full_scan_interval_days':
+          oldRules['full_scan_interval_days'] ??
+          defaultRules['full_scan_interval_days'] ??
+          7,
+    };
+  }
+
   static const _pollInterval = Duration(milliseconds: 600);
 
   String? _rulesPath;
@@ -537,7 +566,7 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
           .toList() ??
       const [];
   String get outDir => _str('out_dir');
-  int get pages => _num('pages', 2).toInt();
+  int get pages => _num('pages', 50).toInt();
   String get host => officialHost;
   double get intervalSecs => _num('request_interval_secs', 2.5).toDouble();
   Map<String, dynamic> get networkSettings =>
@@ -612,14 +641,24 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
         var needsSave = false;
         final policyVersion =
             (_rules['filter_policy_version'] as num?)?.toInt() ?? 0;
-        if (policyVersion < 1) {
+        final scanPolicyVersion =
+            (_rules['scan_policy_version'] as num?)?.toInt() ?? 0;
+        if (policyVersion < 1 || scanPolicyVersion < 1) {
           final defaults = Map<String, dynamic>.from(
             jsonDecode(await eh_api.ehDefaultRules()) as Map,
           );
-          _rules = migrateFilterPolicyRules(
-            oldRules: _rules,
-            defaultRules: defaults,
-          );
+          if (policyVersion < 1) {
+            _rules = migrateFilterPolicyRules(
+              oldRules: _rules,
+              defaultRules: defaults,
+            );
+          }
+          if (scanPolicyVersion < 1) {
+            _rules = migrateScanPolicyRules(
+              oldRules: _rules,
+              defaultRules: defaults,
+            );
+          }
           _encodeRules();
           needsSave = true;
         }
@@ -1200,11 +1239,15 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
         }
         if (cloudStage.status != EhDailyCloudStageStatus.completed &&
             cloudStage.status != EhDailyCloudStageStatus.notRun) {
+          final hasBlockingFailure =
+              cloudStage.failed > 0 ||
+              cloudStage.status == EhDailyCloudStageStatus.failed ||
+              (cloudStage.message?.contains('按安全门禁暂停') ?? false);
           outcome = EhRunOutcome(
             started: true,
             status: EhDailyRunStatus.partial,
             saved: progress.saved,
-            error: cloudStage.message,
+            error: hasBlockingFailure ? cloudStage.message : null,
           );
         }
       }

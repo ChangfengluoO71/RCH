@@ -207,13 +207,16 @@ pub struct EhRules {
     pub age_tiers: Vec<AgeTier>,
     /// 种子保存目录。
     pub out_dir: String,
-    /// 每轮扫描的搜索页数（每页 25 条；跟随 `nexturl` 翻页）。
+    /// 迁移标记：旧规则缺少增量扫描字段时，由前端把旧的默认 10 页升级到 50 页。
+    pub scan_policy_version: u32,
+    /// 全量扫描的搜索页数（每页 25 条；跟随 `nexturl` 翻页）。
     ///
-    /// 上限只受站点与时间成本约束：单查询总量约 1.1 万条 ≈ 440 页。
-    /// 每页成本 ≈ 1 次搜索 + 1 次 gdata 批量 + 每个通过者 1 次种子页，按默认间隔 2.5s，
-    /// **每页约 40~60 秒**，因此页数是"覆盖面 ↔ 耗时"的直接权衡。
-    /// 代码侧仅做安全上限（[`MAX_PAGES`]），不设人为的小上限。
+    /// 增量扫描会提前结束；到期全量时才扫满这个页数。默认 50，可在界面修改。
     pub pages: usize,
+    /// 是否启用增量扫描：连续若干页没有新画廊时提前结束，定期做一次全量。
+    pub incremental_scan: bool,
+    /// 全量扫描间隔天数（默认 7 天）。
+    pub full_scan_interval_days: u32,
     /// 主站域名。默认 `e-hentai.org`；某些网络环境下需要配合代理或改用可访问的镜像域名。
     /// 注意：种子直链固定在 `ehtracker.org`，改这里不影响种子下载。
     pub host: String,
@@ -268,7 +271,10 @@ impl Default for EhRules {
                 },
             ],
             out_dir: String::new(),
-            pages: 10,
+            scan_policy_version: 1,
+            pages: 50,
+            incremental_scan: true,
+            full_scan_interval_days: 7,
             host: DEFAULT_HOST.into(),
             request_interval_secs: 2.5,
             now_offset_days: 0,
@@ -434,7 +440,26 @@ impl Client {
         })
     }
 
-    fn get(&self, url: &str) -> Result<String, String> {
+    fn retryable_error(error: &str) -> bool {
+        error.contains("超时")
+            || error.contains("连接失败")
+            || error.contains("读取失败")
+            || error.contains("EH 请求失败")
+            || error.contains("响应失败")
+            || error.contains("EH 返回 429")
+            || error.contains("EH 返回 502")
+            || error.contains("EH 返回 503")
+            || error.contains("EH 返回 504")
+            || error.contains("下载返回 429")
+            || error.contains("下载返回 502")
+            || error.contains("下载返回 503")
+            || error.contains("下载返回 504")
+    }
+
+    /// 长任务（扫描页数 30+）会发出数百次请求，单次瞬时超时/503 不该把整轮
+    /// 结果全部作废：网络类错误按请求间隔重试两次；403/挑战等明确的访问
+    /// 限制不在这里重试。
+    fn get_once(&self, url: &str) -> Result<String, String> {
         let resp = self
             .http
             .get(url)
@@ -454,7 +479,27 @@ impl Client {
         Ok(body)
     }
 
-    fn get_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+    fn get(&self, url: &str) -> Result<String, String> {
+        let mut last_error = String::new();
+        for attempt in 0..3 {
+            match self.get_once(url) {
+                Ok(body) => return Ok(body),
+                Err(error) => {
+                    last_error = error;
+                    if attempt < 2 && Self::retryable_error(&last_error) {
+                        if !self.interval.is_zero() {
+                            std::thread::sleep(self.interval);
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    fn get_bytes_once(&self, url: &str) -> Result<Vec<u8>, String> {
         let resp = self
             .http
             .get(url)
@@ -468,6 +513,26 @@ impl Client {
         resp.bytes()
             .map(|b| b.to_vec())
             .map_err(|e| safe_network_error("Torrent 响应读取", &e))
+    }
+
+    fn get_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        let mut last_error = String::new();
+        for attempt in 0..3 {
+            match self.get_bytes_once(url) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => {
+                    last_error = error;
+                    if attempt < 2 && Self::retryable_error(&last_error) {
+                        if !self.interval.is_zero() {
+                            std::thread::sleep(self.interval);
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        Err(last_error)
     }
 
     fn get_probe_response(&self, url: &str) -> Result<ProbeResponse, String> {
@@ -499,6 +564,37 @@ impl Client {
     }
 
     /// 实测契约：POST JSON，`gidlist` 为 `[[gid, token], ...]`，一次最多 25 项。
+    fn gdata_once(&self, payload: &str) -> Result<Vec<serde_json::Value>, String> {
+        let resp = self
+            .http
+            .post(format!("https://{}/api.php", self.host))
+            .header("User-Agent", UA)
+            .header("Content-Type", "application/json")
+            .body(payload.to_string())
+            .send()
+            .map_err(|e| safe_network_error("gdata 请求", &e))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .map_err(|e| safe_network_error("gdata 响应读取", &e))?;
+        if status == 403 || status == 503 || is_challenge(&body) {
+            return Err(format!("gdata 返回 {status}（可能被限流或需要 Cookie）"));
+        }
+        if status >= 400 {
+            return Err(format!("gdata 返回 {status}"));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("gdata 非 JSON：{e}"))?;
+        if let Some(err) = value.get("error").and_then(|e| e.as_str()) {
+            return Err(format!("gdata 返回错误：{err}"));
+        }
+        Ok(value
+            .get("gmetadata")
+            .and_then(|m| m.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
     fn gdata(&self, pairs: &[(String, String)]) -> Result<Vec<serde_json::Value>, String> {
         if pairs.is_empty() {
             return Ok(Vec::new());
@@ -513,27 +609,25 @@ impl Client {
             "namespace": 1,
         })
         .to_string();
-        let resp = self
-            .http
-            .post(format!("https://{}/api.php", self.host))
-            .header("User-Agent", UA)
-            .header("Content-Type", "application/json")
-            .body(payload)
-            .send()
-            .map_err(|e| safe_network_error("gdata 请求", &e))?;
-        let body = resp
-            .text()
-            .map_err(|e| safe_network_error("gdata 响应读取", &e))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("gdata 非 JSON：{e}"))?;
-        if let Some(err) = value.get("error").and_then(|e| e.as_str()) {
-            return Err(format!("gdata 返回错误：{err}"));
+        let mut last_error = String::new();
+        for attempt in 0..3 {
+            match self.gdata_once(&payload) {
+                Ok(items) => return Ok(items),
+                Err(error) => {
+                    let retryable =
+                        Self::retryable_error(&error) || error.contains("gdata 非 JSON");
+                    last_error = error;
+                    if attempt < 2 && retryable {
+                        if !self.interval.is_zero() {
+                            std::thread::sleep(self.interval);
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
         }
-        Ok(value
-            .get("gmetadata")
-            .and_then(|m| m.as_array())
-            .cloned()
-            .unwrap_or_default())
+        Err(last_error)
     }
 }
 
@@ -709,6 +803,16 @@ pub fn parse_gid_token(url: &str) -> Option<(String, String)> {
 }
 
 /// 种子页统计：实测文本形如 `Seeds: 124 Peers: 4 Downloads: 924`。
+fn torrents_all_known(torrents: &[serde_json::Value], known: &HashSet<String>) -> bool {
+    !torrents.is_empty()
+        && torrents.iter().all(|torrent| {
+            let hash = text_field(torrent, "hash").to_ascii_lowercase();
+            hash.len() == 40
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && known.contains(&hash)
+        })
+}
+
 pub fn parse_torrent_stats(html: &str) -> Vec<Option<(i64, i64, i64)>> {
     let flat = strip_tags(html);
     let mut out = Vec::new();
@@ -1358,10 +1462,23 @@ where
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+fn directory_sync_error_is_ignorable(error: &std::io::Error) -> bool {
+    // Android shared storage (FUSE/sdcardfs) rejects fsync on a directory fd
+    // with EINVAL/EOPNOTSUPP even though the file contents were already
+    // fsynced and the same-directory rename is atomic. The rename has already
+    // succeeded at this point, so only those directory-sync errors are ignored.
+    matches!(error.raw_os_error(), Some(22) | Some(95))
+}
+
 #[cfg(unix)]
 fn sync_manifest_parent(target: &Path) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::File::open(parent)?.sync_all()
+    match std::fs::File::open(parent)?.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if directory_sync_error_is_ignorable(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(not(unix))]
@@ -2932,10 +3049,82 @@ pub fn probe_connectivity(rules: &EhRules) -> EhProbe {
     probe
 }
 
+const INCREMENTAL_CONSECUTIVE_KNOWN_PAGES: usize = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+struct EhScanState {
+    signature: String,
+    known_gids: Vec<String>,
+    last_full_scan_at: i64,
+    updated_at: i64,
+}
+
+fn scan_signature(rules: &EhRules, host: &str) -> String {
+    serde_json::to_string(&(
+        host,
+        &rules.search,
+        &rules.out_dir,
+        rules.min_rating,
+        &rules.title_markers,
+        &rules.exclude_markers,
+        &rules.age_tiers,
+        rules.pages,
+        rules.incremental_scan,
+        rules.full_scan_interval_days,
+    ))
+    .unwrap_or_default()
+}
+
+fn full_scan_required(
+    rules: &EhRules,
+    state: Option<&EhScanState>,
+    signature: &str,
+    now_secs: i64,
+) -> bool {
+    if !rules.incremental_scan {
+        return true;
+    }
+    let Some(state) = state else {
+        return true;
+    };
+    if state.signature != signature || state.last_full_scan_at <= 0 {
+        return true;
+    }
+    let interval_days = i64::from(rules.full_scan_interval_days.clamp(1, 365));
+    now_secs.saturating_sub(state.last_full_scan_at) >= interval_days * 86_400
+}
+
+fn load_scan_state(path: &Path) -> Option<EhScanState> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<EhScanState>(&text).ok()
+}
+
+fn save_scan_state(path: &Path, state: &EhScanState) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建扫描状态目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string_pretty(state).map_err(|e| format!("序列化扫描状态失败：{e}"))?;
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&temp, text).map_err(|e| format!("写入扫描状态失败：{e}"))?;
+    std::fs::rename(&temp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        format!("替换扫描状态失败：{e}")
+    })
+}
+
 /// 执行一轮订阅扫描：搜索 → 元数据 → 本地筛选 → 查下载数 → 映射确认 → 保存。
 ///
 /// `terminal` 为 true 时把进度打到 stderr（CLI 用）；UI 通过 [`progress`] 轮询。
 pub fn collect(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> {
+    collect_with_state(rules, terminal, None)
+}
+
+pub fn collect_with_state(
+    rules: &EhRules,
+    terminal: bool,
+    state_path: Option<&Path>,
+) -> Result<EhProgress, String> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("已有一次扫描正在进行".into());
     }
@@ -2946,7 +3135,7 @@ pub fn collect(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> {
         activity_started_at_unix_ms: unix_ms(),
         ..Default::default()
     });
-    let result = collect_inner(rules, terminal);
+    let result = collect_inner(rules, terminal, state_path);
     RUNNING.store(false, Ordering::SeqCst);
     match &result {
         Ok(p) => set_progress(p.clone()),
@@ -2973,7 +3162,11 @@ fn emit(terminal: bool, stage: &str, message: String, p: &EhProgress) {
     set_progress(snapshot);
 }
 
-fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> {
+fn collect_inner(
+    rules: &EhRules,
+    terminal: bool,
+    state_path: Option<&Path>,
+) -> Result<EhProgress, String> {
     if rules.out_dir.trim().is_empty() {
         return Err("请先选择保存目录".into());
     }
@@ -2992,14 +3185,44 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
         rules.host.trim().to_string()
     };
     let client = Client::new(&host, rules.interval(), &rules.network)?;
+    let full_pages = rules.pages.clamp(1, MAX_PAGES);
+    let state_signature = scan_signature(rules, &client.host);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let loaded_scan_state = state_path.and_then(load_scan_state);
+    let matching_state = loaded_scan_state
+        .as_ref()
+        .filter(|state| state.signature == state_signature);
+    let is_full_scan = full_scan_required(
+        rules,
+        loaded_scan_state.as_ref(),
+        &state_signature,
+        now_secs,
+    );
+    let known_gids: HashSet<String> = matching_state
+        .map(|state| state.known_gids.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut scanned_gids: HashSet<String> = HashSet::new();
+    let mut consecutive_known_pages = 0usize;
+    let mut stopped_early_incremental = false;
+    let mut search_failed_or_cut = false;
+    let interval_days = rules.full_scan_interval_days.clamp(1, 365);
     let mut progress = EhProgress {
         running: true,
         stage: "searching".into(),
-        pages: rules.pages.clamp(1, MAX_PAGES),
+        pages: full_pages,
+        message: if is_full_scan {
+            "全量扫描：准备搜索".into()
+        } else {
+            format!("增量扫描：准备搜索（每 {interval_days} 天全量一次）")
+        },
         activity_started_at_unix_ms: unix_ms(),
         ..Default::default()
     };
     set_progress(progress.clone());
+    let mut partial_notes: Vec<String> = Vec::new();
 
     // 1) 候选：跟随 nexturl 翻页（实测 ?page=N 无效）
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -3008,7 +3231,7 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
         client.host,
         urlencode(&rules.search)
     );
-    for page in 1..=rules.pages.clamp(1, MAX_PAGES) {
+    for page in 1..=full_pages {
         if !RUNNING.load(Ordering::SeqCst) {
             return Err("已取消".into());
         }
@@ -3027,8 +3250,34 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
             format!("正在请求搜索第 {page}/{} 页", progress.pages),
             &progress,
         );
-        let html = client.get(&url)?;
-        for p in parse_gallery_pairs(&html, &client.host) {
+        let html = match client.get(&url) {
+            Ok(html) => html,
+            Err(error) => {
+                if pairs.is_empty() {
+                    return Err(error);
+                }
+                let note = format!(
+                    "第 {page}/{} 页搜索失败，使用前 {} 页已发现候选继续：{error}",
+                    progress.pages,
+                    page.saturating_sub(1)
+                );
+                emit(terminal, "searching", note.clone(), &progress);
+                partial_notes.push(note);
+                search_failed_or_cut = true;
+                break;
+            }
+        };
+        let page_pairs = parse_gallery_pairs(&html, &client.host);
+        let mut page_has_new_gid = false;
+        for p in &page_pairs {
+            if let Some((gid, _)) = parse_gid_token(&p.0) {
+                if scanned_gids.insert(gid.clone()) && !known_gids.contains(&gid) {
+                    page_has_new_gid = true;
+                }
+            }
+        }
+        let page_pair_count = page_pairs.len();
+        for p in page_pairs {
             if !pairs.iter().any(|(u, _)| u == &p.0) {
                 pairs.push(p);
             }
@@ -3041,6 +3290,27 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
             format!("搜索第 {page} 页：累计候选 {} 条", pairs.len()),
             &progress,
         );
+        if !is_full_scan {
+            if page_pair_count > 0 {
+                if page_has_new_gid {
+                    consecutive_known_pages = 0;
+                } else {
+                    consecutive_known_pages += 1;
+                }
+            }
+            if consecutive_known_pages >= INCREMENTAL_CONSECUTIVE_KNOWN_PAGES {
+                stopped_early_incremental = true;
+                emit(
+                    terminal,
+                    "searching",
+                    format!(
+                        "增量扫描：连续 {INCREMENTAL_CONSECUTIVE_KNOWN_PAGES} 页没有新画廊，第 {page}/{full_pages} 页提前结束（每 {interval_days} 天全量一次）"
+                    ),
+                    &progress,
+                );
+                break;
+            }
+        }
         match parse_next_page(&html, &client.host) {
             Some(next) => url = next,
             None => break,
@@ -3062,6 +3332,7 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
         &progress,
     );
     let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut metadata_failed_batches = 0usize;
     let metadata_batches = pairs.chunks(25).len();
     for (batch_index, chunk) in pairs.chunks(25).enumerate() {
         if !RUNNING.load(Ordering::SeqCst) {
@@ -3082,7 +3353,21 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
             .iter()
             .filter_map(|(u, _)| parse_gid_token(u))
             .collect();
-        items.extend(client.gdata(&reqs)?);
+        match client.gdata(&reqs) {
+            Ok(batch_items) => items.extend(batch_items),
+            Err(error) => {
+                metadata_failed_batches += 1;
+                let note = format!(
+                    "元数据第 {}/{} 批失败，跳过这 {} 条并继续：{error}",
+                    batch_index + 1,
+                    metadata_batches,
+                    chunk.len()
+                );
+                emit(terminal, "metadata", note.clone(), &progress);
+                partial_notes.push(note);
+                continue;
+            }
+        }
         progress.work_total = items.len();
         emit(
             terminal,
@@ -3104,6 +3389,8 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
         .unwrap_or(0)
         + rules.now_offset_days * 86400;
     let mut saved = 0usize;
+    let mut probe_failures = 0usize;
+    let mut torrent_download_failures = 0usize;
     progress.work_total = items.len();
 
     for item in items.iter() {
@@ -3177,6 +3464,16 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
         };
         let age_years = age_seconds.map(|age| age as f64 / 365.25 / 86400.0);
 
+        if torrents_all_known(&torrents, &known) {
+            emit(
+                terminal,
+                "filtering",
+                format!("画廊内全部种子已在本地清单，跳过下载数查询：{title_jpn}"),
+                &progress,
+            );
+            continue;
+        }
+
         // 4) 下载数（每画廊一次种子页请求）；三天内作品已在上方排除。
         progress.stage = "probing".into();
         progress.checked += 1;
@@ -3187,10 +3484,22 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
             &progress,
         );
         std::thread::sleep(client.interval);
-        let stats_html = client.get(&format!(
+        let stats_html = match client.get(&format!(
             "https://{}/gallerytorrents.php?gid={}&t={}",
             client.host, gid, token
-        ))?;
+        )) {
+            Ok(html) => html,
+            Err(error) => {
+                probe_failures += 1;
+                emit(
+                    terminal,
+                    "filtering",
+                    format!("查询下载数失败，跳过该画廊全部种子并继续：{title_jpn}（{error}）"),
+                    &progress,
+                );
+                continue;
+            }
+        };
         let stats = parse_torrent_stats(&stats_html);
 
         // The stats page and gdata list are paired by row order. Never compact
@@ -3298,9 +3607,21 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
                     &progress,
                 );
                 std::thread::sleep(client.interval);
-                let bytes = client
+                let bytes = match client
                     .get_bytes(&format!("https://ehtracker.org/get/{gid}/{hash}.torrent"))
-                    .map_err(|e| format!("下载种子失败：{e}"))?;
+                {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        torrent_download_failures += 1;
+                        emit(
+                            terminal,
+                            "filtering",
+                            format!("下载种子失败，跳过该 Torrent 并继续：{file_name}（{error}）"),
+                            &progress,
+                        );
+                        continue;
+                    }
+                };
                 if !torrent_v1_infohash(&bytes)
                     .is_some_and(|actual| actual.eq_ignore_ascii_case(&hash))
                 {
@@ -3370,7 +3691,7 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
 
     progress.running = false;
     progress.stage = "done".into();
-    progress.message = format!(
+    let mut summary = format!(
         "本轮新增 {saved} 个；评分不足 {}｜标记排除 {}｜无种子 {}｜3 天内跳过 {}｜下载数不达标 {}｜映射未确认 {}",
         progress.no_rating,
         progress.no_marker,
@@ -3379,6 +3700,54 @@ fn collect_inner(rules: &EhRules, terminal: bool) -> Result<EhProgress, String> 
         progress.no_downloads,
         progress.unmapped
     );
+    if metadata_failed_batches > 0 {
+        summary.push_str(&format!("｜元数据批失败跳过 {metadata_failed_batches} 批"));
+    }
+    if probe_failures > 0 {
+        summary.push_str(&format!("｜下载数查询失败跳过 {probe_failures} 个"));
+    }
+    if torrent_download_failures > 0 {
+        summary.push_str(&format!(
+            "｜种子下载失败跳过 {torrent_download_failures} 个"
+        ));
+    }
+    if !partial_notes.is_empty() {
+        summary.push_str(&format!(
+            "｜部分请求失败已继续：{}",
+            partial_notes.join("；")
+        ));
+    }
+    if stopped_early_incremental {
+        summary.push_str(&format!(
+            "｜本轮增量扫描 {}/{} 页（每 {interval_days} 天全量一次）",
+            progress.page, full_pages
+        ));
+    } else if is_full_scan {
+        summary.push_str(&format!("｜本轮全量扫描 {}/{} 页", progress.page, full_pages));
+    }
+    progress.message = summary;
+    if let Some(path) = state_path {
+        let mut merged_gids = known_gids;
+        merged_gids.extend(scanned_gids);
+        let mut known_gids_sorted: Vec<String> = merged_gids.into_iter().collect();
+        known_gids_sorted.sort();
+        let search_completed_all = !search_failed_or_cut && !stopped_early_incremental;
+        let previous_full = matching_state
+            .map(|state| state.last_full_scan_at)
+            .unwrap_or(0);
+        let last_full_scan_at = if is_full_scan && search_completed_all {
+            now_secs
+        } else {
+            previous_full
+        };
+        let state = EhScanState {
+            signature: state_signature,
+            known_gids: known_gids_sorted,
+            last_full_scan_at,
+            updated_at: now_secs,
+        };
+        let _ = save_scan_state(path, &state);
+    }
     Ok(progress)
 }
 
@@ -3397,6 +3766,61 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn rules_default_to_fifty_page_full_scan_with_incremental_policy() {
+        let rules = EhRules::default();
+        assert_eq!(rules.pages, 50);
+        assert!(rules.incremental_scan);
+        assert_eq!(rules.full_scan_interval_days, 7);
+        assert_eq!(rules.scan_policy_version, 1);
+    }
+
+    #[test]
+    fn full_scan_policy_respects_interval_and_signature_changes() {
+        let mut rules = EhRules::default();
+        let signature = scan_signature(&rules, DEFAULT_HOST);
+        let now = 1_800_000_000_i64;
+        let day = 86_400_i64;
+        assert!(full_scan_required(&rules, None, &signature, now));
+        let fresh = EhScanState {
+            signature: signature.clone(),
+            known_gids: vec!["1".into()],
+            last_full_scan_at: now - day,
+            updated_at: now,
+        };
+        assert!(!full_scan_required(&rules, Some(&fresh), &signature, now));
+        let old = EhScanState {
+            last_full_scan_at: now - 7 * day,
+            ..fresh.clone()
+        };
+        assert!(full_scan_required(&rules, Some(&old), &signature, now));
+        rules.pages = 20;
+        let changed = scan_signature(&rules, DEFAULT_HOST);
+        assert_ne!(changed, signature);
+        assert!(full_scan_required(&rules, Some(&fresh), &changed, now));
+        rules.incremental_scan = false;
+        assert!(full_scan_required(&rules, Some(&fresh), &changed, now));
+    }
+
+    #[test]
+    fn scan_state_file_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "rch-eh-scan-state-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let path = dir.join("eh_scan_state.json");
+        let state = EhScanState {
+            signature: "sig".into(),
+            known_gids: vec!["123".into(), "456".into()],
+            last_full_scan_at: 100,
+            updated_at: 200,
+        };
+        save_scan_state(&path, &state).unwrap();
+        assert_eq!(load_scan_state(&path), Some(state));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn legacy_rules_round_trip_with_system_proxy_mode() {
@@ -3447,6 +3871,22 @@ mod tests {
             Ok(_) => panic!("manual proxy URLs without a host must be rejected"),
         };
         assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn transient_network_and_gateway_errors_are_retryable_but_forbidden_is_not() {
+        assert!(Client::retryable_error("EH 请求超时"));
+        assert!(Client::retryable_error(
+            "EH 请求连接失败（DNS、代理、TCP 或 TLS）"
+        ));
+        assert!(Client::retryable_error(
+            "EH 返回 503（可能被限流或需要 Cookie）"
+        ));
+        assert!(Client::retryable_error("下载返回 429"));
+        assert!(!Client::retryable_error(
+            "EH 返回 403（可能被限流或需要 Cookie）"
+        ));
+        assert!(!Client::retryable_error("EH 返回 404"));
     }
 
     #[test]
@@ -3968,7 +4408,7 @@ mod tests {
         rules.network.mode = EhProxyMode::Manual;
         rules.network.proxy_url = "not a proxy URL".into();
 
-        let error = collect_inner(&rules, false).unwrap_err();
+        let error = collect_inner(&rules, false, None).unwrap_err();
         assert!(
             error.contains("manifest damaged"),
             "unexpected error: {error}"
@@ -4407,4 +4847,34 @@ mod tests {
             EhManifestReadStatus::Damaged
         );
     }
+    #[test]
+    fn directory_sync_error_is_ignorable_only_for_einval_and_eopnotsupp() {
+        assert!(directory_sync_error_is_ignorable(
+            &std::io::Error::from_raw_os_error(22)
+        ));
+        assert!(directory_sync_error_is_ignorable(
+            &std::io::Error::from_raw_os_error(95)
+        ));
+        assert!(!directory_sync_error_is_ignorable(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(!directory_sync_error_is_ignorable(
+            &std::io::Error::from_raw_os_error(13)
+        ));
+    }
+
+    #[test]
+    fn torrents_all_known_skips_only_when_every_valid_hash_is_known() {
+        let hash_a = "a".repeat(40);
+        let hash_b = "b".repeat(40);
+        let known: HashSet<String> = [hash_a.clone()].into_iter().collect();
+        let one = serde_json::json!([{ "hash": hash_a }]);
+        let mixed = serde_json::json!([{ "hash": hash_a }, { "hash": hash_b }]);
+        let invalid = serde_json::json!([{ "hash": "not-a-hash" }]);
+        assert!(torrents_all_known(one.as_array().unwrap(), &known));
+        assert!(!torrents_all_known(mixed.as_array().unwrap(), &known));
+        assert!(!torrents_all_known(invalid.as_array().unwrap(), &known));
+        assert!(!torrents_all_known(&[], &known));
+    }
+
 }

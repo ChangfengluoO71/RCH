@@ -5124,13 +5124,14 @@ fn monitorable_ledger_state(state: &str) -> bool {
         state,
         "submit_started"
             | "submitted"
-            | "local_torrent_removed"
-            | "duplicate_found"
             | "duplicate_found_delete_failed"
             | "unknown_remote_state"
             | "duplicate_lookup_unknown"
     )
 }
+
+const MONITORABLE_LEDGER_SQL: &str =
+    "('submit_started','submitted','duplicate_found_delete_failed','unknown_remote_state','duplicate_lookup_unknown')";
 
 fn valid_info_hash(hash: &str) -> bool {
     hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -5143,17 +5144,50 @@ pub fn reconcile_cloud115_bt_monitor_entries(
 ) -> Result<usize> {
     let tx = conn.unchecked_transaction()?;
     let mut inserted = 0usize;
+    let active_keys: Vec<(String, String, String)> = entries
+        .iter()
+        .filter(|entry| {
+            monitorable_ledger_state(&entry.ledger_state)
+                && !entry.account_id.trim().is_empty()
+                && !entry.source_id.trim().is_empty()
+                && !entry.target_folder_id.trim().is_empty()
+                && valid_info_hash(&entry.info_hash)
+                && !entry.relative_file.trim().is_empty()
+        })
+        .map(|entry| {
+            (
+                entry.account_id.clone(),
+                entry.info_hash.to_ascii_lowercase(),
+                entry.target_folder_id.clone(),
+            )
+        })
+        .collect();
     for entry in entries {
-        if !monitorable_ledger_state(&entry.ledger_state)
-            || entry.account_id.trim().is_empty()
-            || entry.source_id.trim().is_empty()
+        if entry.account_id.trim().is_empty()
             || entry.target_folder_id.trim().is_empty()
             || !valid_info_hash(&entry.info_hash)
-            || entry.relative_file.trim().is_empty()
         {
             continue;
         }
         let hash = entry.info_hash.to_ascii_lowercase();
+        if !monitorable_ledger_state(&entry.ledger_state) {
+            let key = (
+                entry.account_id.clone(),
+                hash.clone(),
+                entry.target_folder_id.clone(),
+            );
+            if !active_keys.iter().any(|active| active == &key) {
+                tx.execute(
+                    "DELETE FROM cloud115_bt_task_monitor
+                     WHERE account_id=?1 AND info_hash=?2 AND target_folder_id=?3",
+                    params![entry.account_id, hash, entry.target_folder_id],
+                )?;
+            }
+            continue;
+        }
+        if entry.source_id.trim().is_empty() || entry.relative_file.trim().is_empty() {
+            continue;
+        }
         let existed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM cloud115_bt_task_monitor
              WHERE account_id=?1 AND info_hash=?2 AND target_folder_id=?3)",
@@ -5217,12 +5251,14 @@ pub fn claim_cloud115_bt_monitor_due(
          WHERE account_id=?2 AND status='running' AND lease_expires_at<=?1",
         params![now, account_id],
     )?;
-    let due: bool = tx.query_row(
+    let due_sql = format!(
         "SELECT EXISTS(SELECT 1 FROM cloud115_bt_task_monitor
-         WHERE account_id=?1 AND (source_id=?2 OR ?2='*') AND next_check_at<=?3)",
-        params![account_id, source_id, now],
-        |row| row.get(0),
-    )?;
+         WHERE account_id=?1 AND (source_id=?2 OR ?2='*') AND next_check_at<=?3
+           AND ledger_state IN {MONITORABLE_LEDGER_SQL})"
+    );
+    let due: bool = tx.query_row(&due_sql, params![account_id, source_id, now], |row| {
+        row.get(0)
+    })?;
     if !due {
         tx.commit()?;
         return Ok(None);
@@ -5243,10 +5279,14 @@ pub fn claim_cloud115_bt_monitor_due(
         |row| row.get(0),
     )?;
     let run_id = format!("monitor:{account_id}:{now}:{sequence}");
-    let target_folder_id: String = tx.query_row(
+    let target_sql = format!(
         "SELECT target_folder_id FROM cloud115_bt_task_monitor
          WHERE account_id=?1 AND (source_id=?2 OR ?2='*') AND next_check_at<=?3
-         ORDER BY next_check_at, info_hash LIMIT 1",
+           AND ledger_state IN {MONITORABLE_LEDGER_SQL}
+         ORDER BY next_check_at, info_hash LIMIT 1"
+    );
+    let target_folder_id: String = tx.query_row(
+        &target_sql,
         params![account_id, source_id, now],
         |row| row.get(0),
     )?;
@@ -5266,13 +5306,15 @@ pub fn claim_cloud115_bt_monitor_due(
         ],
     )?;
     let tasks = {
-        let mut statement = tx.prepare(
+        let tasks_sql = format!(
             "SELECT account_id, source_id, target_folder_id, info_hash, relative_file,
                     ledger_state, batch_id, attempt_count
              FROM cloud115_bt_task_monitor
              WHERE account_id=?1 AND (source_id=?2 OR ?2='*') AND next_check_at<=?3
-             ORDER BY next_check_at, info_hash LIMIT ?4",
-        )?;
+               AND ledger_state IN {MONITORABLE_LEDGER_SQL}
+             ORDER BY next_check_at, info_hash LIMIT ?4"
+        );
+        let mut statement = tx.prepare(&tasks_sql)?;
         let rows = statement.query_map(
             params![account_id, source_id, now, i64::from(limit.min(300))],
             |row| {
@@ -5413,15 +5455,17 @@ pub fn cloud115_bt_monitor_summary(
     source_id: Option<&str>,
     now: i64,
 ) -> Result<Cloud115BtMonitorSummary> {
-    let mut statement = conn.prepare(
+    let summary_sql = format!(
         "SELECT COUNT(*),
             SUM(CASE WHEN remote_state='found' THEN 1 ELSE 0 END),
             SUM(CASE WHEN remote_state!='found' THEN 1 ELSE 0 END),
             SUM(CASE WHEN next_check_at<=?1 THEN 1 ELSE 0 END),
             MAX(last_checked_at), MIN(next_check_at)
          FROM cloud115_bt_task_monitor
-         WHERE (?2 IS NULL OR source_id=?2)",
-    )?;
+         WHERE (?2 IS NULL OR source_id=?2)
+           AND ledger_state IN {MONITORABLE_LEDGER_SQL}"
+    );
+    let mut statement = conn.prepare(&summary_sql)?;
     let (tracked, found, unknown, due, last_checked, next_check): (
         i64,
         Option<i64>,
@@ -5439,14 +5483,14 @@ pub fn cloud115_bt_monitor_summary(
             row.get(5)?,
         ))
     })?;
+    let error_sql = format!(
+        "SELECT last_error_class FROM cloud115_bt_task_monitor
+         WHERE (?1 IS NULL OR source_id=?1) AND last_error_class IS NOT NULL
+           AND ledger_state IN {MONITORABLE_LEDGER_SQL}
+         ORDER BY updated_at DESC LIMIT 1"
+    );
     let last_error_class = conn
-        .query_row(
-            "SELECT last_error_class FROM cloud115_bt_task_monitor
-             WHERE (?1 IS NULL OR source_id=?1) AND last_error_class IS NOT NULL
-             ORDER BY updated_at DESC LIMIT 1",
-            [source_id],
-            |row| row.get(0),
-        )
+        .query_row(&error_sql, [source_id], |row| row.get(0))
         .optional()?;
     Ok(Cloud115BtMonitorSummary {
         tracked_count: tracked.max(0) as u32,
@@ -5727,6 +5771,30 @@ mod tests {
             })
             .unwrap();
         assert_eq!(events, 1);
+    }
+
+    #[test]
+    fn cloud115_monitor_reconcile_prunes_rows_that_became_terminal() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_tables(&conn).unwrap();
+        let submitted = monitor_entry("submitted");
+        assert_eq!(
+            reconcile_cloud115_bt_monitor_entries(&conn, &[submitted], 100).unwrap(),
+            1
+        );
+        let archived = monitor_entry("duplicate_elsewhere");
+        assert_eq!(
+            reconcile_cloud115_bt_monitor_entries(&conn, &[archived], 101).unwrap(),
+            0
+        );
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cloud115_bt_task_monitor", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+        let summary = cloud115_bt_monitor_summary(&conn, Some("source-1"), 102).unwrap();
+        assert_eq!(summary.tracked_count, 0);
     }
 
     #[test]

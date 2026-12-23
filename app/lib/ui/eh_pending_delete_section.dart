@@ -193,6 +193,7 @@ class _EhPendingDeleteSectionState extends State<EhPendingDeleteSection> {
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 160),
             child: ListView.builder(
+              key: const PageStorageKey<String>('eh-pending-delete-list'),
               shrinkWrap: true,
               itemCount: widget.entries.length,
               itemBuilder: (context, index) {

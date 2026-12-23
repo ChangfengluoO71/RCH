@@ -10,6 +10,41 @@ All notable changes to RCH will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.3] — 2026-12-23
+
+### Added
+
+- EH 订阅增量扫描：`eh_scan_state.json` 记录已见 gid、规则签名与上次全量时间；连续 2 页没有新画廊时提前结束，每 7 天做一次全量。全量页数默认 50（可修改，旧默认 10 自动迁移），搜索语法/过滤规则/保存目录/页数变化会重新全量。
+- 115 自动清理已归档种子开关（默认开启）：自动清理已被 115 受理或确认同哈希的本地 `.torrent`（`submitted` / `duplicate_found` / `duplicate_elsewhere`），保留未确认/失败/拒绝项和 manifest 历史；手动开启时立即清理一次，批次后/每日工作流/无候选工作流结束时自动执行。
+- 115 归档终态 `duplicate_elsewhere`：同哈希任务在其它目录或缺目标目录信息时归档为已存在并写明原因，不再重复提交或核对；`submitted` / `duplicate_found` / `duplicate_elsewhere` / `local_torrent_removed` / `rejected` 不再进入每日批次。
+- 115 任务监视器清理已归档条目的旧监视行，只统计/认领当前可监视状态。
+- 115 保存目录移入「常驻选项」：不展开高级选项也能查看并选择 115 保存目录；自动每日完整工作流保持默认关闭。
+
+### Changed
+
+- 云端扫描快路径：启动预热期间不自动触发扫描；自动增量只做根目录浅扫，手动刷新/全量深扫，另有 12 小时深扫兜底；目录指纹忽略目录 size/mtime。
+- 未变化目录只更新 listing_state 与路由对齐，跳过 library_index/目录封面重写和 `bump_view_revision`；已 ready 封面请求和 enqueue 直接跳过重复 stage/upsert；封面可用数 memo 缓存键加入 ready 集合签名。
+- 封面队列优先级分层：可见请求 `COVER_PRIORITY_VISIBLE` 压过所有后台请求；后台按海报墙自然序（`queue_order`）从前往后抓取；每源封面 worker 并发从 1 提到 2（仍受各网盘限速约束）；封面任务档位统一按当前 `coverQuality` 过滤 worker/统计/发布。
+- ZIP/EPUB 首图快通道改用 local header + 数据合并一次 Range 读取。
+- EH 长任务：请求对超时/连接失败/429/502/503/504 自动重试两次；中间搜索页、元数据批、下载数查询、种子下载单点失败改为跳过并继续，并在摘要中列出失败计数与原因。
+- 115 批量核对改为共用一次完整任务列表快照（`cloud115SnapshotBackedTaskQuery`）；任务列表读取改为每页 100 项、安全预算 50 页（最多 5000 项），兼容 `state` 的 bool/数字/字符串、`count`/`page_count` 字符串与 `tasks:null`。
+- 书源小卡片精简为「名称 + 漫画数」，详细状态收进「书源详情」。
+
+### Fixed
+
+- Android 共享存储（FUSE）上 manifest 原子写入后目录 `sync_all()` 返回 EINVAL 被误判为 `manifest write failed`：仅忽略目录同步的 EINVAL/EOPNOTSUPP，其它错误仍失败关闭；新增回归测试。
+- 115 批次结束/长任务完成后设置页 PageStorage 桶内滚动偏移（double）被新挂载 ExpansionTile 当 bool? 读取导致红屏：EH 面板各 ExpansionTile 与待清理列表使用独立 `PageStorageKey`，并补滚动后展开批次结果回归测试。
+- 修复 115 任务查询 `not_found` 被误判为“任务状态与目标目录不一致”；未知状态文案补充具体目录 ID/缺少目标目录信息。
+- 修复 EH 归档过滤把已归档/已清理种子误显示为“未通过校验”：有效、未通过校验、已清理/不存在分别统计，预检和待清理仍可操作全部有效种子。
+- 修复 115 长任务超过旧 300 项安全查询上限导致查询/监视持续报错；修复封面质量档位不一致导致 pending 覆盖终态与 worker 认领非当前档。
+- 修复“待核对”在最后一次运行里被显示为红色“最近错误”，只有真正失败或安全门禁暂停才写入错误提示。
+- 修复移动端窄屏设置页长任务报告/说明文案溢出和展开状态互相干扰。
+
+### Tests
+
+- Rust lib 隔离套件 624 通过 / 6 忽略；Flutter 全量 668 通过 / 1 跳过；`flutter analyze --no-pub` 无问题。
+- 新增覆盖：增量状态签名/全量间隔/状态文件往返、全已知画廊探测跳过、自动清理范围/默认开启/显式关闭持久化、115 快照单次查询与异目录归档、监视器归档行清理、目录同步 EINVAL 忽略、PageStorage 回归等。
+
 ## [0.7.2] — 2026-12-22
 
 ### Added

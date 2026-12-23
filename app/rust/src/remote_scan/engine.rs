@@ -65,6 +65,8 @@ pub struct CoverTask {
     pub profile: String,
     pub generation: i64,
     pub session_epoch: String,
+    /// 海报墙从上往下的位置（同一目录内自然序，0 最靠前）。
+    pub queue_order: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -386,19 +388,12 @@ impl RemoteScanEngine {
             return Err(RemoteScanError::Cancelled);
         }
 
-        for entry in &entries {
+        for (queue_order, entry) in entries.iter().enumerate() {
+            // 自动增量浅扫：父目录指纹没变时不主动下钻（只有 manual / 12h 深扫
+            // 会带 force_recheck）。只有目录自身内容变化（changed）才继续向下，
+            // 这样打开书源不再因为整树 TTL 到期而重列所有子目录。
             let child_due = if task.incremental && !changed && entry.is_dir {
-                if task.force_recheck {
-                    true
-                } else {
-                    self.sink
-                        .should_recheck_directory(&task.source_id, &entry.logical_path)?
-                        // 自愈（2026-09-22）：子目录里存在"大小未知"的文件时也重新列一次。
-                        // 复用同一个 TTL 门控 ⇒ 即使远端本就不提供 size，也只按 TTL 重试，不会无限重列。
-                        || self
-                            .sink
-                            .has_unknown_sizes(&task.source_id, &entry.logical_path)?
-                }
+                task.force_recheck
             } else {
                 false
             };
@@ -424,6 +419,7 @@ impl RemoteScanEngine {
                     profile: "default".into(),
                     generation: task.generation,
                     session_epoch: task.session_epoch.clone(),
+                    queue_order: queue_order as i64,
                 })?;
             }
         }
@@ -435,6 +431,7 @@ impl RemoteScanEngine {
                 profile: "default".into(),
                 generation: task.generation,
                 session_epoch: task.session_epoch,
+                queue_order: 0,
             })?;
         }
         Ok(true)

@@ -9,6 +9,18 @@ use super::cover_state::{resolve_upsert_state, CoverJobUpsertCause};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// 封面队列优先级分层：
+/// - 可见请求（用户当前海报墙正看着的卡片）远高于后台扫描；
+/// - 后台扫描按海报墙顺序从上往下排，`priority = 后台基准 - 墙内序号`，
+///   序号越小越靠前（同一目录内自然序，目录之间先扫到的优先）。
+pub const COVER_PRIORITY_VISIBLE: i64 = 10_000_000;
+pub const COVER_PRIORITY_BACKGROUND_BASE: i64 = 1_000_000;
+pub const COVER_PRIORITY_BACKGROUND_FLOOR: i64 = 1;
+
+pub fn background_priority_for_order(order: i64) -> i64 {
+    (COVER_PRIORITY_BACKGROUND_BASE - order.max(0)).max(COVER_PRIORITY_BACKGROUND_FLOOR)
+}
+
 pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS remote_asset_route (
@@ -273,6 +285,14 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             }
         }
     }
+    // 旧版本把可见请求写成 priority=300、后台写成 10；新分层下需要把
+    // 仍旧可见的待处理任务抬到新可见档，避免被按墙序排列的后台任务挤后。
+    conn.execute(
+        "UPDATE remote_cover_job
+            SET priority=?1
+          WHERE demand_kind='visible' AND priority< ?2",
+        params![COVER_PRIORITY_VISIBLE, COVER_PRIORITY_BACKGROUND_BASE],
+    )?;
     Ok(())
 }
 
@@ -636,6 +656,16 @@ fn job_session_is_current(conn: &Connection, key: &CoverJobKey) -> rusqlite::Res
     )
 }
 
+/// 从 worker owner 解析运行时 session token。
+/// 格式：`cover:<source>:<session>` 或并发槽位 `cover:<source>:<session>#<slot>`。
+fn owner_session_token(owner: &str) -> Option<i64> {
+    owner
+        .rsplit(':')
+        .next()
+        .and_then(|value| value.split('#').next())
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
 fn owner_session_is_current(
     conn: &Connection,
     key: &CoverJobKey,
@@ -648,7 +678,7 @@ fn owner_session_is_current(
     if !owner.starts_with("cover:") {
         return Ok(true);
     }
-    let Some(token) = owner.rsplit(':').next().and_then(|v| v.parse::<i64>().ok()) else {
+    let Some(token) = owner_session_token(owner) else {
         return Ok(false);
     };
     let has_epoch: bool = conn.query_row(
@@ -740,7 +770,15 @@ pub fn upsert_job_on(
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?11,?12)
          ON CONFLICT(job_key) DO UPDATE SET
              demand_kind=CASE WHEN remote_cover_job.demand_kind='background' THEN excluded.demand_kind ELSE remote_cover_job.demand_kind END,
-             priority=MAX(remote_cover_job.priority,excluded.priority),
+             priority=CASE
+               WHEN excluded.demand_kind='visible'
+                 THEN MAX(remote_cover_job.priority,excluded.priority)
+               WHEN remote_cover_job.demand_kind='visible'
+                 THEN remote_cover_job.priority
+               WHEN excluded.priority>0
+                 THEN excluded.priority
+               ELSE remote_cover_job.priority
+             END,
              generation=MAX(remote_cover_job.generation,excluded.generation),
              session_epoch=CASE WHEN excluded.session_epoch <> '' THEN excluded.session_epoch ELSE remote_cover_job.session_epoch END,
              state=excluded.state,
@@ -1504,6 +1542,7 @@ pub fn claim_next_job_for_source_on(
 /// left behind by an expired login from consuming the new session's queue and
 /// then losing its result at publish time.  The unfiltered function above is
 /// retained for old queue fixtures and non-session maintenance callers.
+#[allow(clippy::too_many_arguments)]
 pub fn claim_next_job_for_source_session_on(
     conn: &Connection,
     source_id: &str,
@@ -1511,6 +1550,7 @@ pub fn claim_next_job_for_source_session_on(
     now: i64,
     lease_ms: i64,
     session: u64,
+    profile: &str,
 ) -> Result<Option<RemoteCoverJob>> {
     let session = i64::try_from(session).map_err(|_| anyhow::anyhow!("session token overflow"))?;
     let owner = owner.trim();
@@ -1526,11 +1566,11 @@ pub fn claim_next_job_for_source_session_on(
               AND epoch.generation=job.generation
               AND epoch.session_epoch=job.session_epoch
               AND epoch.session_token=?3
-             WHERE job.source_id=?1 AND
+             WHERE job.source_id=?1 AND job.profile=?4 AND
                (job.state='pending' OR (job.state='retry_wait' AND
                  (job.next_attempt_at IS NULL OR job.next_attempt_at<=?2)))
              ORDER BY job.priority DESC,job.updated_at,job.job_key LIMIT 1",
-            params![source_id, now, session],
+            params![source_id, now, session, profile],
             |row| row.get(0),
         )
         .optional()?;
@@ -1691,4 +1731,112 @@ pub fn mark_retry_wait_owned_on(
         ],
     )?;
     Ok(changed == 1)
+}
+
+#[cfg(test)]
+mod queue_priority_tests {
+    use super::*;
+
+    fn key(asset: &str) -> CoverJobKey {
+        CoverJobKey {
+            source_id: "source".into(),
+            asset_id: asset.into(),
+            content_revision: "v1".into(),
+            selection_revision: "default".into(),
+            profile: "340x480@1".into(),
+        }
+    }
+
+    #[test]
+    fn worker_owner_token_accepts_concurrent_slot_suffix() {
+        assert_eq!(owner_session_token("cover:src:3"), Some(3));
+        assert_eq!(owner_session_token("cover:src:3#2"), Some(3));
+        assert_eq!(owner_session_token("cover:src:3#12"), Some(3));
+        assert_eq!(owner_session_token("cover:src:bad"), None);
+    }
+
+    #[test]
+    fn background_priority_follows_wall_order_and_visible_stays_ahead() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        for (asset, order, now) in [("third", 2, 1), ("first", 0, 2), ("second", 1, 3)] {
+            upsert_job_on(
+                &conn,
+                &key(asset),
+                CoverJobState::Pending,
+                "background",
+                background_priority_for_order(order),
+                1,
+                "epoch",
+                now,
+                CoverJobUpsertCause::Demand,
+            )
+            .unwrap();
+        }
+        let picked: String = conn
+            .query_row(
+                "SELECT asset_id FROM remote_cover_job
+                  WHERE state='pending' ORDER BY priority DESC,updated_at,job_key LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(picked, "first");
+
+        // A background rescan can move an existing pending job later in the wall,
+        // while a visible request keeps its top priority even if background re-upserts.
+        upsert_job_on(
+            &conn,
+            &key("first"),
+            CoverJobState::Pending,
+            "background",
+            background_priority_for_order(9),
+            1,
+            "epoch",
+            4,
+            CoverJobUpsertCause::Demand,
+        )
+        .unwrap();
+        upsert_job_on(
+            &conn,
+            &key("third"),
+            CoverJobState::Pending,
+            "visible",
+            COVER_PRIORITY_VISIBLE,
+            1,
+            "epoch",
+            5,
+            CoverJobUpsertCause::Demand,
+        )
+        .unwrap();
+        upsert_job_on(
+            &conn,
+            &key("third"),
+            CoverJobState::Pending,
+            "background",
+            background_priority_for_order(8),
+            1,
+            "epoch",
+            6,
+            CoverJobUpsertCause::Demand,
+        )
+        .unwrap();
+        let visible_priority: i64 = conn
+            .query_row(
+                "SELECT priority FROM remote_cover_job WHERE asset_id='third'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(visible_priority, COVER_PRIORITY_VISIBLE);
+        let picked: String = conn
+            .query_row(
+                "SELECT asset_id FROM remote_cover_job
+                  WHERE state='pending' ORDER BY priority DESC,updated_at,job_key LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(picked, "third");
+    }
 }

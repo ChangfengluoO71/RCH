@@ -466,7 +466,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS remote_scan_state (source_id TEXT PRIMARY KEY,status TEXT NOT NULL,mode TEXT NOT NULL,generation INTEGER NOT NULL,checkpoint TEXT,last_success_at INTEGER,error_code TEXT);
          CREATE TABLE IF NOT EXISTS remote_listing_state (source_id TEXT NOT NULL,logical_path TEXT NOT NULL,content_fingerprint TEXT,scan_generation INTEGER NOT NULL,listing_complete INTEGER NOT NULL DEFAULT 0,last_checked_at INTEGER,recheck_after INTEGER,unchanged_streak INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source_id,logical_path));
          CREATE TABLE IF NOT EXISTS remote_cover_dependency (book_key TEXT NOT NULL,dependency_path TEXT NOT NULL,dependency_fingerprint TEXT NOT NULL,profile TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(book_key,dependency_path));
-         CREATE TABLE IF NOT EXISTS remote_cover_stage (source_id TEXT NOT NULL,generation INTEGER NOT NULL,book_key TEXT NOT NULL,dependency_path TEXT NOT NULL,dependency_fingerprint TEXT NOT NULL,profile TEXT NOT NULL,session_epoch TEXT NOT NULL DEFAULT '',PRIMARY KEY(source_id,generation,book_key,dependency_path));
+         CREATE TABLE IF NOT EXISTS remote_cover_stage (source_id TEXT NOT NULL,generation INTEGER NOT NULL,book_key TEXT NOT NULL,dependency_path TEXT NOT NULL,dependency_fingerprint TEXT NOT NULL,profile TEXT NOT NULL,session_epoch TEXT NOT NULL DEFAULT '',queue_order INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(source_id,generation,book_key,dependency_path));
          CREATE TABLE IF NOT EXISTS remote_scan_listing_stage (source_id TEXT NOT NULL,generation INTEGER NOT NULL,logical_path TEXT NOT NULL,content_fingerprint TEXT NOT NULL,asset_kind TEXT NOT NULL,entries_json TEXT NOT NULL,incremental INTEGER NOT NULL,session_epoch TEXT NOT NULL DEFAULT '',PRIMARY KEY(source_id,generation,logical_path));
          CREATE TABLE IF NOT EXISTS remote_scan_pending (source_id TEXT NOT NULL,generation INTEGER NOT NULL,logical_path TEXT NOT NULL,incremental INTEGER NOT NULL,force_recheck INTEGER NOT NULL DEFAULT 0,session_epoch TEXT NOT NULL DEFAULT '',PRIMARY KEY(source_id,generation,logical_path));
         CREATE TABLE IF NOT EXISTS remote_scan_config (source_id TEXT PRIMARY KEY,source_type TEXT NOT NULL,root_path TEXT NOT NULL,mode TEXT NOT NULL,generation INTEGER NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL);
@@ -514,6 +514,17 @@ pub fn migrate(conn: &Connection) -> Result<()> {
                 [],
             )?;
         }
+    }
+    let stage_has_queue_order: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_cover_stage') WHERE name='queue_order')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !stage_has_queue_order {
+        conn.execute(
+            "ALTER TABLE remote_cover_stage ADD COLUMN queue_order INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
     }
     let pending_has_force_recheck: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_scan_pending') WHERE name='force_recheck')",
@@ -850,6 +861,72 @@ fn upsert_listing_on(
     };
     let recheck_after =
         now + listing_recheck_interval_ms(source_id, &normalized_path, unchanged_streak);
+    if unchanged {
+        // 目录指纹未变：只推进 listing_state 与 route 的 generation/session 对齐，
+        // 不重写 library_index / 目录封面、不 bump view_revision —— 海报墙和
+        // 封面卡片不会因为一次“什么都没变”的增量扫描而重复刷新。
+        conn.execute(
+            "UPDATE remote_listing_state
+                SET scan_generation=?3,last_checked_at=?4,recheck_after=?5,unchanged_streak=?6
+              WHERE source_id=?1 AND logical_path=?2",
+            params![
+                source_id,
+                normalized_path,
+                generation,
+                now,
+                recheck_after,
+                unchanged_streak
+            ],
+        )?;
+        for entry in entries {
+            let logical_path = super::model::normalize_path(&entry.logical_path);
+            let id = crate::db::library_index_id(&source_fp, &logical_path);
+            let parent = logical_path.rfind('/').map(|index| {
+                if index == 0 {
+                    "/"
+                } else {
+                    &logical_path[..index]
+                }
+            });
+            let parent_id = parent.map(|value| crate::db::library_index_id(&source_fp, value));
+            let changed = conn.execute(
+                "UPDATE remote_asset_route
+                    SET parent_asset_id=?1,
+                        provider_id=?2,
+                        provider_file_id=COALESCE(?3,provider_file_id),
+                        generation=?4,
+                        session_epoch=?5,
+                        route_revision=?6
+                  WHERE source_id=?7 AND asset_id=?8 AND generation <= ?4",
+                params![
+                    parent_id,
+                    provider_id,
+                    entry.provider_path.as_deref(),
+                    generation,
+                    session_epoch,
+                    now,
+                    source_id,
+                    id
+                ],
+            )?;
+            if changed == 0 {
+                super::cover_store::upsert_route_on(
+                    conn,
+                    source_id,
+                    &id,
+                    &logical_path,
+                    parent_id.as_deref(),
+                    &provider_id,
+                    entry.provider_path.as_deref(),
+                    &source_fp,
+                    generation,
+                    &session_epoch,
+                    now,
+                )?;
+            }
+        }
+        return Ok(());
+    }
     for entry in entries {
         let logical_path = super::model::normalize_path(&entry.logical_path);
         let id = crate::db::library_index_id(&source_fp, &logical_path);
@@ -1043,12 +1120,38 @@ fn listing_recheck_interval_ms(source_id: &str, path: &str, unchanged_streak: i6
     let exp = unchanged_streak.clamp(0, 5) as u32;
     let interval = (BASE_MS.saturating_mul(1_i64 << exp)).min(CAP_MS);
     let hash = crate::cache::stable_hash(&format!("{source_id}|{path}"));
-    let bucket = u64::from_str_radix(&hash.chars().take(8).collect::<String>(), 16)
-        .unwrap_or(0)
-        % 21;
+    let bucket =
+        u64::from_str_radix(&hash.chars().take(8).collect::<String>(), 16).unwrap_or(0) % 21;
     // bucket ∈ 0..=20 → ±10%
     let delta = interval.saturating_mul(bucket as i64) / 200 - interval / 20;
     (interval + delta).clamp(BASE_MS / 2, CAP_MS)
+}
+
+/// Source-level deep sweep cadence. Automatic incremental scans are shallow
+/// (root-only unless the root listing changed); a full recursive walk runs at
+/// most once per this interval (manual refresh bypasses it).
+pub const DEEP_SWEEP_INTERVAL_MS: i64 = 12 * 60 * 60 * 1000;
+
+/// Whether the source has no complete non-root directory check newer than
+/// `DEEP_SWEEP_INTERVAL_MS`. Root-only shallow scans update only the root
+/// listing row, so the newest non-root `last_checked_at` tracks deep sweeps.
+pub fn deep_sweep_due_on(
+    conn: &Connection,
+    source_id: &str,
+    root_logical_path: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    let root = super::model::normalize_path(root_logical_path);
+    let latest: Option<i64> = conn.query_row(
+        "SELECT MAX(last_checked_at) FROM remote_listing_state
+         WHERE source_id=?1 AND logical_path<>?2 AND listing_complete=1",
+        params![source_id, root],
+        |row| row.get::<_, Option<i64>>(0),
+    )?;
+    Ok(match latest {
+        Some(ts) => now_ms.saturating_sub(ts) >= DEEP_SWEEP_INTERVAL_MS,
+        None => true,
+    })
 }
 
 /// Return whether an incremental walk should re-list a directory whose
@@ -1325,9 +1428,9 @@ pub fn stage_cover_task(
         String::new()
     };
     conn.execute(
-        "INSERT INTO remote_cover_stage(source_id,generation,book_key,dependency_path,dependency_fingerprint,profile,session_epoch) VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(source_id,generation,book_key,dependency_path) DO UPDATE SET dependency_fingerprint=excluded.dependency_fingerprint,profile=excluded.profile,session_epoch=excluded.session_epoch",
-        params![task.source_id, generation, book_key, super::model::normalize_path(&task.logical_path), task.fingerprint, task.profile, session_epoch],
+        "INSERT INTO remote_cover_stage(source_id,generation,book_key,dependency_path,dependency_fingerprint,profile,session_epoch,queue_order) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(source_id,generation,book_key,dependency_path) DO UPDATE SET dependency_fingerprint=excluded.dependency_fingerprint,profile=excluded.profile,session_epoch=excluded.session_epoch,queue_order=excluded.queue_order",
+        params![task.source_id, generation, book_key, super::model::normalize_path(&task.logical_path), task.fingerprint, task.profile, session_epoch, task.queue_order],
     )?;
     Ok(())
 }
@@ -1483,25 +1586,31 @@ pub fn publish_staged_generation(
         .optional()?
         .unwrap_or_default();
     let mut staged_jobs = tx.prepare(
-        "SELECT dependency_path,dependency_fingerprint FROM remote_cover_stage
+        "SELECT dependency_path,dependency_fingerprint,MAX(queue_order) AS queue_order FROM remote_cover_stage
          WHERE source_id=?1 AND generation=?2
            AND session_epoch=COALESCE((SELECT session_epoch FROM remote_scan_epoch WHERE source_id=?1 AND generation=?2),'')
-         GROUP BY dependency_path,dependency_fingerprint",
+         GROUP BY dependency_path,dependency_fingerprint
+         ORDER BY queue_order ASC,dependency_path ASC",
     )?;
     let staged_rows = staged_jobs
         .query_map(params![source_id, generation], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(staged_jobs);
-    for (dependency_path, content_revision) in staged_rows {
+    let current_profile = crate::api::remote_scan::cover_quality_profile_on(&tx);
+    for (dependency_path, content_revision, queue_order) in staged_rows {
         let asset_id = crate::db::library_index_id(&source_fp, &dependency_path);
         let key = super::cover_model::CoverJobKey {
             source_id: source_id.to_string(),
             asset_id,
             content_revision,
             selection_revision: "default".into(),
-            profile: "340x480@1".into(),
+            profile: current_profile.clone(),
         };
         let existing_state: Option<String> = tx
             .query_row(
@@ -1527,7 +1636,7 @@ pub fn publish_staged_generation(
             &key,
             super::cover_model::CoverJobState::Pending,
             "background",
-            10,
+            super::cover_store::background_priority_for_order(queue_order),
             generation,
             &session_epoch,
             crate::db::now_ms(),
@@ -1609,7 +1718,7 @@ pub fn next_staged_cover_task(
         return Err(rusqlite::Error::InvalidQuery);
     }
     conn.query_row(
-        "SELECT book_key,dependency_path,dependency_fingerprint,profile,session_epoch FROM remote_cover_stage WHERE source_id=?1 AND generation=?2 AND session_epoch=(SELECT session_epoch FROM remote_scan_epoch WHERE source_id=?1 AND generation=?2) ORDER BY dependency_path LIMIT 1",
+        "SELECT book_key,dependency_path,dependency_fingerprint,profile,session_epoch,queue_order FROM remote_cover_stage WHERE source_id=?1 AND generation=?2 AND session_epoch=(SELECT session_epoch FROM remote_scan_epoch WHERE source_id=?1 AND generation=?2) ORDER BY queue_order,dependency_path LIMIT 1",
         params![source_id, generation],
         |row| {
             Ok((
@@ -1621,6 +1730,7 @@ pub fn next_staged_cover_task(
                     profile: row.get(3)?,
                     generation,
                     session_epoch: row.get(4)?,
+                    queue_order: row.get(5)?,
                 },
             ))
         },
@@ -2431,6 +2541,7 @@ mod verified_remote_deletion_tests {
             profile: "default".into(),
             generation: 2,
             session_epoch: String::new(),
+            queue_order: 0,
         };
         assert!(stage_cover_task(&conn, 2, "book-key", &delayed_cover).is_err());
     }
@@ -2463,8 +2574,7 @@ mod verified_remote_deletion_tests {
                     [],
                     |row| row.get(0),
                 )
-                .unwrap(),
-        };
+                .unwrap(), queue_order: 0, };
         stage_cover_task(&conn, 2, "book-key", &task).unwrap();
         conn.execute("DELETE FROM remote_scan_epoch WHERE source_id='source'", [])
             .unwrap();
@@ -2510,8 +2620,7 @@ mod verified_remote_deletion_tests {
                     [],
                     |row| row.get(0),
                 )
-                .unwrap(),
-        };
+                .unwrap(), queue_order: 0, };
         bind_scan_epoch(&conn, "source", 3, "/", 22).unwrap();
         conn.execute(
             "UPDATE remote_scan_state SET generation=3 WHERE source_id='source'",
@@ -2519,6 +2628,48 @@ mod verified_remote_deletion_tests {
         )
         .unwrap();
         assert!(stage_cover_task(&conn, 2, "book-key", &old_task).is_err());
+    }
+
+    #[test]
+    fn staged_cover_tasks_keep_wall_order() {
+        let conn = deletion_db();
+        bind_scan_epoch(&conn, "source", 2, "/", 11).unwrap();
+        conn.execute(
+            "INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES('source','Running','Snapshot',2)",
+            [],
+        )
+        .unwrap();
+        let session_epoch: String = conn
+            .query_row(
+                "SELECT session_epoch FROM remote_scan_epoch WHERE source_id='source' AND generation=2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let later = CoverTask {
+            source_id: "source".into(),
+            logical_path: "/02.cbz".into(),
+            fingerprint: "book-v2".into(),
+            profile: "default".into(),
+            generation: 2,
+            session_epoch: session_epoch.clone(),
+            queue_order: 3,
+        };
+        let earlier = CoverTask {
+            source_id: "source".into(),
+            logical_path: "/01.cbz".into(),
+            fingerprint: "book-v1".into(),
+            profile: "default".into(),
+            generation: 2,
+            session_epoch,
+            queue_order: 0,
+        };
+        stage_cover_task(&conn, 2, "book-key-later", &later).unwrap();
+        stage_cover_task(&conn, 2, "book-key-earlier", &earlier).unwrap();
+        let (book_key, queued) = next_staged_cover_task(&conn, "source", 2).unwrap().unwrap();
+        assert_eq!(book_key, "book-key-earlier");
+        assert_eq!(queued.logical_path, "/01.cbz");
+        assert_eq!(queued.queue_order, 0);
     }
 
     #[test]
@@ -2544,6 +2695,7 @@ mod verified_remote_deletion_tests {
             profile: "default".into(),
             generation: 2,
             session_epoch: session_epoch.clone(),
+            queue_order: 0,
         };
         stage_cover_task(&conn, 2, "book-key", &task).unwrap();
         let (_, queued) = next_staged_cover_task(&conn, "source", 2).unwrap().unwrap();
@@ -2574,6 +2726,7 @@ mod verified_remote_deletion_tests {
             profile: "default".into(),
             generation: 2,
             session_epoch,
+            queue_order: 0,
         };
         stage_cover_task(&conn, 2, "book-key", &task).unwrap();
         publish_staged_generation(&conn, "source", 2).unwrap();
@@ -2875,5 +3028,109 @@ mod orphan_cleanup_tests {
             let left: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
             assert_eq!(left, 0, "{table} 应被清空");
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn deep_sweep_due_tracks_non_root_checks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE remote_listing_state(
+                source_id TEXT NOT NULL,
+                logical_path TEXT NOT NULL,
+                content_fingerprint TEXT,
+                scan_generation INTEGER NOT NULL,
+                listing_complete INTEGER NOT NULL,
+                last_checked_at INTEGER,
+                PRIMARY KEY(source_id, logical_path)
+            );",
+        )
+        .unwrap();
+        let now = 10_000_000_000_i64;
+        assert!(deep_sweep_due_on(&conn, "s", "/root", now).unwrap());
+        conn.execute(
+            "INSERT INTO remote_listing_state VALUES('s','/root/child','fp',1,1,?1)",
+            [now - 1000],
+        )
+        .unwrap();
+        assert!(!deep_sweep_due_on(&conn, "s", "/root", now).unwrap());
+        conn.execute(
+            "UPDATE remote_listing_state SET last_checked_at=?1 WHERE logical_path='/root/child'",
+            [now - DEEP_SWEEP_INTERVAL_MS - 1],
+        )
+        .unwrap();
+        assert!(deep_sweep_due_on(&conn, "s", "/root", now).unwrap());
+    }
+
+    #[test]
+    fn unchanged_listing_fast_path_skips_rows_and_revision() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE book_sources(id TEXT PRIMARY KEY,type TEXT NOT NULL,fingerprint TEXT NOT NULL,path TEXT,root_id TEXT);\
+             CREATE TABLE library_index(\
+               id TEXT PRIMARY KEY,source_id TEXT NOT NULL,parent_id TEXT,name TEXT,path TEXT,entry_type TEXT,\
+               size INTEGER,modified_at INTEGER,asset_kind TEXT,content_fingerprint TEXT,\
+               scan_generation INTEGER,listing_complete INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0,updated_at INTEGER);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO book_sources VALUES('source','webdav','canonical','/',NULL)",
+            [],
+        )
+        .unwrap();
+        let entries = vec![RemoteEntry {
+            name: "book.cbz".into(),
+            logical_path: "/root/book.cbz".into(),
+            provider_path: Some("provider-1".into()),
+            is_dir: false,
+            size: Some(10),
+            mtime: Some(1),
+            asset_kind: super::super::model::RemoteAssetKind::ArchiveFile,
+        }];
+        upsert_listing_on(&conn, "source", "/root", &entries, 1, "fp-1", true).unwrap();
+        let revision = super::super::cover_store::view_revision(&conn, "source").unwrap();
+        conn.execute(
+            "UPDATE library_index SET updated_at=123 WHERE source_id='source' AND path='/root/book.cbz'",
+            [],
+        )
+        .unwrap();
+        upsert_listing_on(&conn, "source", "/root", &entries, 2, "fp-1", true).unwrap();
+        assert_eq!(
+            super::super::cover_store::view_revision(&conn, "source").unwrap(),
+            revision,
+            "unchanged listing must not bump view revision"
+        );
+        let updated_at: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM library_index WHERE source_id='source' AND path='/root/book.cbz'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            updated_at, 123,
+            "unchanged listing must not rewrite entries"
+        );
+        let (generation, streak): (i64, i64) = conn
+            .query_row(
+                "SELECT scan_generation,unchanged_streak FROM remote_listing_state WHERE source_id='source' AND logical_path='/root'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((generation, streak), (2, 1));
+        let route_generation: i64 = conn
+            .query_row(
+                "SELECT generation FROM remote_asset_route WHERE source_id='source' AND logical_path='/root/book.cbz'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(route_generation, 2);
     }
 }

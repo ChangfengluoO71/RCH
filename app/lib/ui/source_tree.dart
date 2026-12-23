@@ -9,9 +9,7 @@ import 'package:app/src/rust/api/library.dart' as frb;
 import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/models.dart';
-import 'package:app/store/remote_scan_coordinator.dart';
 import 'package:app/ui/common.dart';
-import 'package:app/ui/remote_scan_status.dart';
 import 'package:app/ui/source_browser.dart';
 import 'package:app/ui/tablet_reader_viewport.dart';
 import 'package:flutter/material.dart';
@@ -46,36 +44,6 @@ String remoteScanIdleMessageFor(
     return '等待授权或打开根目录后开始扫描';
   }
   return '等待扫描';
-}
-
-String _sourceAvailabilityLabel(frb.SourceAvailabilityDto source) {
-  final status = source.status.trim().toLowerCase();
-  if (!const {'read', 'needs_network', 'index_only'}.contains(status)) {
-    return '状态未知';
-  }
-  if (source.type == 'local' &&
-      source.hasLocalSource &&
-      !source.hasLocalResource) {
-    return '本机路径不可用';
-  }
-  return switch (status) {
-    'read' => source.canBrowseOffline ? '本机可读 · 可离线浏览' : '本机可读',
-    'needs_network' =>
-      source.requiresNetwork
-          ? source.hasCredentials
-                ? '需网络 · 凭据已配置（连接未验证）'
-                : '需网络/授权'
-          : source.hasCredentials
-          ? '需连接 · 凭据已配置（连接未验证）'
-          : '需连接/授权',
-    'index_only' =>
-      source.canBrowseOffline
-          ? source.offlineIndexCount.toInt() > 0
-                ? '仅离线索引 · 可离线浏览 ${source.offlineIndexCount} 项'
-                : '仅离线索引 · 可离线浏览'
-          : '仅远端索引',
-    _ => '状态未知',
-  };
 }
 
 class _SourceTreeFixture {
@@ -134,9 +102,7 @@ class SourceTreePanel extends StatelessWidget {
             return Center(
               child: Text(
                 '书源加载失败，请点击刷新重试',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.error,
-                ),
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             );
           }
@@ -292,15 +258,15 @@ class _SourceTile extends StatelessWidget {
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 13),
       ),
-      subtitle: compact
-          ? _compactSubtitle(context)
-          : Text(
-              '${source.comicCount} 本漫画',
-              style: TextStyle(
-                fontSize: 11,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-            ),
+      // 小卡片只保留名称与漫画数；可读状态、凭据、扫描/封面细节都放在
+      // 「书源详情」里，避免列表被多行进度文案撑高。
+      subtitle: Text(
+        '${source.comicCount} 本漫画',
+        style: TextStyle(
+          fontSize: 11,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
       // 点开书源 = 打开浏览器（在线浏览或离线索引）。
       onTap: () => _openBrowser(context),
       trailing: hasMenu
@@ -324,47 +290,6 @@ class _SourceTile extends StatelessWidget {
               },
             )
           : null,
-    );
-  }
-
-  Widget _compactSubtitle(BuildContext context) {
-    final theme = Theme.of(context);
-    final children = <Widget>[
-      Text(
-        '${source.comicCount} 本漫画',
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-        ),
-      ),
-      Text(
-        _sourceAvailabilityLabel(source),
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-        ),
-      ),
-    ];
-    if (needsRemoteScanStatusFor(source)) {
-      children
-        ..add(const SizedBox(height: 4))
-        ..add(
-          RemoteScanStatusPanel(
-            sourceName: source.name,
-            stateListenable: RemoteScanCoordinator.instance.viewStateFor(
-              source.sourceId,
-            ),
-            idleMessage: remoteScanIdleMessageFor(
-              source,
-              backgroundScanEnabled:
-                  LibraryStore.instance.settings.remoteBackgroundScanEnabled,
-            ),
-            compact: true,
-          ),
-        );
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: children,
     );
   }
 

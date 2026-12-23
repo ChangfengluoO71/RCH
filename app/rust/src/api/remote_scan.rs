@@ -178,18 +178,37 @@ struct CoverWorkerState {
     deferred_wakes: HashSet<(String, u64)>,
 }
 
+/// 同一书源同时运行的封面 worker 槽位数。
+///
+/// 单 worker 会被「取直链 2 r/s 门控 + CDN Range 网络延迟」串行放大：一张封面
+/// 要 1~2 秒，一顿海报墙要十几分钟。两个槽位可在门控允许的速率内重叠 CDN
+/// 请求与解码，同时仍受 provider 预算 / CDN 在途上限与阅读让路保护约束。
+const COVER_WORKERS_PER_SOURCE: usize = 2;
+
 impl CoverWorkerState {
-    fn admit_wake(&mut self, source_id: &str, session: u64) -> bool {
+    fn admit_wake_key(&mut self, source_id: &str, session: u64) -> Option<String> {
         if self.exit_barrier {
             self.deferred_wakes.insert((source_id.to_string(), session));
-            return false;
+            return None;
         }
-        let worker_key = format!("{source_id}:{session}");
-        if self.workers.contains_key(&worker_key) {
-            return false;
+        let base = format!("{source_id}:{session}");
+        for slot in 1..=COVER_WORKERS_PER_SOURCE {
+            let worker_key = if slot == 1 {
+                base.clone()
+            } else {
+                format!("{base}#{slot}")
+            };
+            if !self.workers.contains_key(&worker_key) {
+                self.workers.insert(worker_key.clone(), true);
+                return Some(worker_key);
+            }
         }
-        self.workers.insert(worker_key, true);
-        true
+        None
+    }
+
+    #[cfg(test)]
+    fn admit_wake(&mut self, source_id: &str, session: u64) -> bool {
+        self.admit_wake_key(source_id, session).is_some()
     }
 
     fn begin_exit_barrier(&mut self, request_id: u64) -> bool {
@@ -317,16 +336,15 @@ pub(crate) fn wake_remote_cover_worker(source_id: String, session: u64) {
     // Include the runtime session in the single-flight key.  A previous
     // session can be winding down after a token refresh; it must not prevent
     // the newly authenticated session from taking over the durable queue.
-    let should_spawn = {
+    let worker_key = {
         let mut state = cover_workers()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        state.admit_wake(&source_id, session)
+        state.admit_wake_key(&source_id, session)
     };
-    if !should_spawn {
+    let Some(worker_key) = worker_key else {
         return;
-    }
-    let worker_key = format!("{source_id}:{session}");
+    };
     let cleanup_key = worker_key.clone();
     if std::thread::Builder::new()
         .spawn(move || {
@@ -812,7 +830,9 @@ fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
     let Some(source_type) = source_type else {
         return;
     };
-    let owner = format!("cover:{source_id}:{session}");
+    // 槽位后缀（#2）让并发 worker 各自持有唯一 lease_owner，避免同源两个
+    // worker 的租约归属难以区分；token 解析仍取最末段的数字前缀。
+    let owner = format!("cover:{worker_key}");
     loop {
         // The setting is checked at every claim boundary.  A toggle cannot
         // interrupt an already-issued HTTP request, but it must prevent the
@@ -835,6 +855,7 @@ fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
                 continue;
             }
             let _ = crate::remote_scan::cover_store::recover_expired_leases_on(&conn, db::now_ms());
+            let active_profile = cover_quality_profile_on(&conn);
             let job = match crate::remote_scan::cover_store::claim_next_job_for_source_session_on(
                 &conn,
                 source_id,
@@ -842,6 +863,7 @@ fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
                 db::now_ms(),
                 10 * 60 * 1000,
                 session,
+                &active_profile,
             ) {
                 Ok(job) => job,
                 Err(_) => return,
@@ -1323,8 +1345,6 @@ impl ScanCommitSink for SqliteScanSink {
         {
             return Err(RemoteScanError::Cancelled);
         }
-        persistence::stage_cover_task(&conn, task.generation, &book_key, &task)
-            .map_err(|_| RemoteScanError::Io("cover_dependency_stage_failed".into()))?;
         // Materialize the same key in the durable queue during discovery.
         // `publish_staged_generation` upserts it again later, so this is
         // idempotent and lets the preview projection show covers early.
@@ -1342,8 +1362,6 @@ impl ScanCommitSink for SqliteScanSink {
             selection_revision: "default".into(),
             profile: cover_quality_profile_on(&conn),
         };
-        // 同一资产、同一 revision/profile 的封面已经 ready 时，重扫无需再
-        // upsert/revision bump；仅保留 stage 供发布阶段对齐 generation。
         let existing_state: Option<String> = conn
             .query_row(
                 "SELECT state FROM remote_cover_job WHERE job_key=?1",
@@ -1353,20 +1371,49 @@ impl ScanCommitSink for SqliteScanSink {
             .optional()
             .ok()
             .flatten();
-        if existing_state.as_deref() != Some("ready") {
-            crate::remote_scan::cover_store::upsert_job_on(
-                &conn,
-                &key,
-                crate::remote_scan::cover_model::CoverJobState::Pending,
-                "background",
-                10,
-                task.generation,
-                &task.session_epoch,
-                crate::db::now_ms(),
-                CoverJobUpsertCause::Demand,
+        if existing_state.as_deref() == Some("ready") {
+            // 已 ready 的封面在重扫中只对齐 generation / session 与兼容依赖行，
+            // 不再写入 stage、不逐条唤醒封面 worker、不重置依赖状态。
+            let profile = key.profile.clone();
+            conn.execute(
+                "UPDATE remote_cover_job
+                    SET generation=MAX(generation,?2),
+                        session_epoch=CASE WHEN ?3<>'' THEN ?3 ELSE session_epoch END
+                  WHERE job_key=?1",
+                params![key.encode(), task.generation, task.session_epoch],
             )
             .map_err(|_| RemoteScanError::Io("cover_queue_commit_failed".into()))?;
+            conn.execute(
+                "INSERT INTO remote_cover_dependency(book_key,dependency_path,dependency_fingerprint,profile,status)
+                 VALUES(?1,?2,?3,?4,'partial_ready')
+                 ON CONFLICT(book_key,dependency_path) DO UPDATE SET
+                    dependency_fingerprint=excluded.dependency_fingerprint,
+                    profile=excluded.profile,
+                    status='partial_ready'",
+                params![
+                    book_key,
+                    crate::remote_scan::model::normalize_path(&task.logical_path),
+                    task.fingerprint,
+                    profile,
+                ],
+            )
+            .map_err(|_| RemoteScanError::Io("cover_dependency_stage_failed".into()))?;
+            return Ok(());
         }
+        persistence::stage_cover_task(&conn, task.generation, &book_key, &task)
+            .map_err(|_| RemoteScanError::Io("cover_dependency_stage_failed".into()))?;
+        crate::remote_scan::cover_store::upsert_job_on(
+            &conn,
+            &key,
+            crate::remote_scan::cover_model::CoverJobState::Pending,
+            "background",
+            crate::remote_scan::cover_store::background_priority_for_order(task.queue_order),
+            task.generation,
+            &task.session_epoch,
+            crate::db::now_ms(),
+            CoverJobUpsertCause::Demand,
+        )
+        .map_err(|_| RemoteScanError::Io("cover_queue_commit_failed".into()))?;
         self.wake_cover_worker(&task.source_id);
         Ok(())
     }
@@ -2551,23 +2598,27 @@ fn refresh_status_counts(
     status.discovered_books = indexed_books.max(staged_books);
 
     let mut counts = [0_u64; 7];
+    let current_profile = cover_quality_profile_on(conn);
     if let Ok(mut stmt) = conn.prepare(
         "SELECT asset_id,state,updated_at,content_revision,selection_revision,profile,
                 COALESCE(error_code,'')
            FROM remote_cover_job
-          WHERE source_id=?1 AND (?2=0 OR generation=?2)",
+          WHERE source_id=?1 AND (?2=0 OR generation=?2) AND profile=?3",
     ) {
-        if let Ok(rows) = stmt.query_map(params![source_id, count_generation], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-            ))
-        }) {
+        if let Ok(rows) = stmt.query_map(
+            params![source_id, count_generation, current_profile],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        ) {
             // P1-F：latest-per-asset（与 UI 的"当前 job"语义一致），
             // 并保留 cover 身份供**锁外**做缓存可用性校验。
             let mut latest_by_asset: HashMap<
@@ -2885,7 +2936,18 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
     let persisted_mode = stored.as_ref().map(|(_, _, _, mode)| mode.clone());
     let has_full_baseline = persistence::has_full_scan_baseline(&conn, &config.source_id)
         .map_err(|_| "scan baseline unavailable".to_string())?;
-    let mode = effective_scan_mode(&config.mode, persisted_status.as_deref(), has_full_baseline, resume);
+    let mode = effective_scan_mode(
+        &config.mode,
+        persisted_status.as_deref(),
+        has_full_baseline,
+        resume,
+    );
+    // 自动增量只做浅扫（根目录）；每 12 小时或手动刷新才强制整树深扫。
+    let deep_sweep_due = mode == "incremental"
+        && !config.force_recheck
+        && persistence::deep_sweep_due_on(&conn, &config.source_id, &configured_root, db::now_ms())
+            .unwrap_or(true);
+    let force_recheck = config.force_recheck || deep_sweep_due;
     let checkpoint = stored.and_then(|(_, checkpoint, _, _)| checkpoint);
     let session_epoch = persistence::bind_scan_epoch(
         &conn,
@@ -3057,6 +3119,7 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
         config: StartConfig {
             mode: mode.clone(),
             initial_listing_json: None,
+            force_recheck,
             ..config
         },
         status: Mutex::new(status),
@@ -3486,8 +3549,7 @@ pub fn remote_scan_status(source_id: String) -> Option<RemoteScanStatusDto> {
             .lock()
             .map(|state| source_has_cover_worker(&state.workers, &source_id))
             .unwrap_or(true);
-        let scan_confirmed =
-            completion.is_some() && (completion != Some(false) || !cover_active);
+        let scan_confirmed = completion.is_some() && (completion != Some(false) || !cover_active);
         status.status = visible_scan_status(&status.status, scan_confirmed, cover_active).into();
         if matches!(status.status.as_str(), "pausing" | "cancelling") {
             status.error_code = None;
@@ -4155,6 +4217,7 @@ mod tests {
             profile: "default".into(),
             generation: 0,
             session_epoch: String::new(),
+            queue_order: 0,
         };
         let worker = std::thread::spawn(move || {
             fetch_safe_cover_partial(
@@ -4209,6 +4272,7 @@ mod tests {
             profile: "default".into(),
             generation: 0,
             session_epoch: String::new(),
+            queue_order: 0,
         };
         assert_eq!(
             fetch_safe_cover_partial(&NoRange, &task).unwrap_err(),
@@ -5320,7 +5384,7 @@ mod wake_tests {
     }
 
     /// A：worker 正在运行（被未来 retry 期限留住）+ 新的 pending
-    /// -> 唤醒正常、不出现第二个 worker、每个 job 恰好被 claim 一次。
+    /// -> 唤醒正常、worker 槽位有界、每个 job 恰好被 claim 一次。
     #[test]
     fn source_wake_drains_pending_without_duplicating_the_worker() {
         let _guard = crate::test_globals::db_test_lock();
@@ -5344,11 +5408,10 @@ mod wake_tests {
         );
 
         seed_pending(&source, "asset-2");
-        let observed = keys_for(&source);
         wake_cover_worker_for_source(&source);
         assert!(
-            observed <= 1 && keys_for(&source) <= 1,
-            "no duplicate worker may be spawned by a second wake"
+            keys_for(&source) <= COVER_WORKERS_PER_SOURCE,
+            "worker slots must stay bounded by the per-source concurrency limit"
         );
 
         assert!(
@@ -5449,8 +5512,8 @@ mod wake_tests {
         for _ in 0..5 {
             wake_cover_worker_for_source(&source);
             assert!(
-                keys_for(&source) <= 1,
-                "single-flight must never hold 2 keys"
+                keys_for(&source) <= COVER_WORKERS_PER_SOURCE,
+                "worker slots must stay bounded by the per-source concurrency limit"
             );
         }
         assert!(wait_until(|| !is_pending(&source, "asset-1"), 3_000));
@@ -5817,8 +5880,11 @@ mod session_ready_tests {
             "still exactly one claim"
         );
 
-        // 且不得出现第二个 worker 键。
-        assert!(worker_keys_for(&source) <= 1, "single-flight must hold");
+        // 且 worker 槽位数有界（不得超过每源并发上限）。
+        assert!(
+            worker_keys_for(&source) <= super::COVER_WORKERS_PER_SOURCE,
+            "worker slots must stay bounded"
+        );
         assert!(
             wait_until(|| worker_keys_for(&source) == 0, worker_exit_budget_ms()),
             "本用例的 worker 未在预算内退出"

@@ -431,12 +431,27 @@ pub async fn remote_cover_request(
         selection_revision: selection_key(&selection),
         profile: profile_key(&profile),
     };
+    // 同一 key 已经 ready 时直接返回，不 upsert / 不 bump view_revision /
+    // 不唤醒 worker —— 卡片重挂载或目录刷新不该把整面海报墙再刷新一次。
+    if let Ok(Some(existing)) = cover_store::load_job_on(&conn, &key.encode()) {
+        if existing.state == CoverJobState::Ready {
+            cover_service::consumers().attach(&consumer_id, &key);
+            return Ok(RemoteCoverStateDto {
+                state: existing.state.as_str().into(),
+                revision: existing.updated_at,
+                ready: true,
+                error_code: existing.error_code,
+                retry_at: existing.next_attempt_at,
+                is_previous_revision: false,
+            });
+        }
+    }
     let job = cover_store::upsert_job_on(
         &conn,
         &key,
         CoverJobState::Pending,
         "visible",
-        300,
+        cover_store::COVER_PRIORITY_VISIBLE,
         generation,
         &session_epoch,
         db::now_ms(),
@@ -824,8 +839,11 @@ mod reset_tests {
                 "remote_cover_variant",
                 "remote_scan_epoch",
             ] {
-                conn.execute(&format!("DELETE FROM {table} WHERE source_id=?1"), [&source])
-                    .unwrap();
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE source_id=?1"),
+                    [&source],
+                )
+                .unwrap();
             }
             let key = |profile: &str, asset: &str| CoverJobKey {
                 source_id: source.clone().into(),

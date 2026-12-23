@@ -200,6 +200,146 @@ void main() {
     },
   );
 
+  test(
+    'snapshot-backed query reads the task list once and archives duplicates in another folder',
+    () async {
+      const secondHash = 'abcdefabcdefabcdefabcdefabcdefabcdefabcd';
+      var snapshotReads = 0;
+      final ledger = Cloud115BtBatchLedger(
+        File('${tempDir.path}/snapshot-batch.jsonl'),
+      );
+      final processor = Cloud115BtBatchProcessor(ledger: ledger);
+      final query = cloud115SnapshotBackedTaskQuery(
+        target: _target,
+        readSnapshot: () async {
+          snapshotReads++;
+          return const Cloud115BtTaskSnapshot(
+            accountId: 'test-account',
+            state: 'ok',
+            complete: true,
+            pagesRead: 1,
+            message: '',
+            tasks: [
+              Cloud115BtTaskSnapshotItem(infoHash: _hash, targetFolderId: '30'),
+              Cloud115BtTaskSnapshotItem(
+                infoHash: secondHash,
+                targetFolderId: '99',
+              ),
+              Cloud115BtTaskSnapshotItem(
+                infoHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              ),
+            ],
+          );
+        },
+      );
+      final entries = [
+        _entry(),
+        _entry(infoHash: secondHash, file: 'two.torrent'),
+      ];
+      final report = await processor.run(
+        entries: entries,
+        target: _target,
+        preflight: (entry) async => _preflight(infoHash: entry.item.infohash),
+        upload: (_) async => _upload(),
+        recoverUpload: (_, _) async => _upload(),
+        submit: (entry, _) async => Cloud115BtSubmitResult(
+          state: 'REJECTED',
+          infoHash: entry.item.infohash,
+          message: 'error code 10008',
+          targetFolderId: '30',
+        ),
+        queryTask: query,
+        deleteTorrent: (_, _, _) async {},
+      );
+
+      expect(report.results[0].state, 'duplicate_found');
+      expect(report.results[1].state, 'duplicate_elsewhere');
+      expect(report.results[1].message, contains('其他目录（ID 99）'));
+      expect(snapshotReads, 1);
+      expect(cloud115BtLedgerStateIsArchived('duplicate_found'), isTrue);
+      expect(cloud115BtLedgerStateIsArchived('duplicate_elsewhere'), isTrue);
+      expect(cloud115BtLedgerStateIsArchived('unknown_remote_state'), isFalse);
+
+      // A second run short-circuits archived records without reading the task list again.
+      final second = await processor.run(
+        entries: entries,
+        target: _target,
+        preflight: (entry) async => _preflight(infoHash: entry.item.infohash),
+        upload: (_) async => _upload(),
+        recoverUpload: (_, _) async => _upload(),
+        submit: (_, _) async => _submitted(),
+        queryTask: query,
+        deleteTorrent: (_, _, _) async {},
+      );
+      expect(second.results.map((result) => result.state), [
+        'duplicate_found',
+        'duplicate_elsewhere',
+      ]);
+      expect(snapshotReads, 1);
+    },
+  );
+
+  test(
+    'auto cleanup deletes only 115-processed torrents and setting persists',
+    () async {
+      final outDir = Directory('${tempDir.path}/out');
+      await outDir.create();
+      final ledgerFile = File('${tempDir.path}/auto-clean.jsonl');
+      final ledger = Cloud115BtBatchLedger(ledgerFile);
+      final states = {
+        'a' * 40: ('one.torrent', 'duplicate_found'),
+        'b' * 40: ('two.torrent', 'duplicate_elsewhere'),
+        'c' * 40: ('three.torrent', 'submitted'),
+        'd' * 40: ('four.torrent', 'unknown_remote_state'),
+        'e' * 40: ('five.torrent', 'rejected'),
+      };
+      for (final entry in states.entries) {
+        await File('${outDir.path}/${entry.value.$1}').writeAsString('x');
+      }
+      await ledger.withExclusiveLock((transaction) async {
+        await transaction.setAutoCleanupArchived(true);
+        await transaction.beginBatchContext(
+          sourceId: 'cookie-source',
+          batchId: 'b1',
+        );
+        for (final entry in states.entries) {
+          await transaction.recordItem(
+            accountId: 'test-account',
+            infoHash: entry.key,
+            targetFolderId: '30',
+            relativeFile: entry.value.$1,
+            state: entry.value.$2,
+          );
+        }
+      });
+      final reopened = Cloud115BtBatchLedger(ledgerFile);
+      expect(await reopened.autoCleanupArchived(), isTrue);
+      expect(await reopened.cleanupAfterSubmit(), isFalse);
+
+      final result = await cleanupArchivedProcessedTorrents(
+        ledger: reopened,
+        outputDir: outDir.path,
+        sourceId: 'cookie-source',
+        targetFolderId: '30',
+      );
+      expect(result.removed, 3);
+      expect(result.failed, 0);
+      expect(await File('${outDir.path}/one.torrent').exists(), isFalse);
+      expect(await File('${outDir.path}/two.torrent').exists(), isFalse);
+      expect(await File('${outDir.path}/three.torrent').exists(), isFalse);
+      expect(await File('${outDir.path}/four.torrent').exists(), isTrue);
+      expect(await File('${outDir.path}/five.torrent').exists(), isTrue);
+    },
+  );
+
+  test('auto cleanup defaults on and explicit off persists', () async {
+    final file = File('${tempDir.path}/auto-default.jsonl');
+    final ledger = Cloud115BtBatchLedger(file);
+    expect(await ledger.autoCleanupArchived(), isTrue);
+    await ledger.setAutoCleanupArchived(false);
+    expect(await Cloud115BtBatchLedger(file).autoCleanupArchived(), isFalse);
+  });
+
   test('failed preflight does not expose provider credentials', () async {
     final report =
         await Cloud115BtBatchProcessor(
@@ -566,24 +706,36 @@ void main() {
     },
   );
 
-  test('persisted submission keeps cleanup pending when read-only confirmation still fails', () async {
-    final ledger = Cloud115BtBatchLedger(File('${tempDir.path}/submitted-pending.jsonl'));
-    await _seedLegacyUpload(ledger, 'submitted');
-    var submits = 0;
-    final report = await Cloud115BtBatchProcessor(ledger: ledger).run(
-      entries: [_entry()], target: _target, cleanupAfterSubmit: true,
-      preflight: (_) async => _preflight(), upload: (_) async => _upload(),
-      recoverUpload: (_, _) async => _upload(),
-      submit: (_, _) async { submits++; return _submitted(); },
-      queryTask: (_) async => _task('unknown'),
-      deleteTorrent: (_, _, _) async => throw StateError('destination not proven'),
-    );
-    expect(report.results.single.state, 'submitted_cleanup_pending');
-    expect(report.hasPendingRecovery, isTrue);
-    expect(submits, 0);
-    final snapshot = await ledger.snapshotForMonitoring();
-    expect(snapshot.records.single.state, 'submitted');
-  });
+  test(
+    'persisted submission keeps cleanup pending when read-only confirmation still fails',
+    () async {
+      final ledger = Cloud115BtBatchLedger(
+        File('${tempDir.path}/submitted-pending.jsonl'),
+      );
+      await _seedLegacyUpload(ledger, 'submitted');
+      var submits = 0;
+      final report = await Cloud115BtBatchProcessor(ledger: ledger).run(
+        entries: [_entry()],
+        target: _target,
+        cleanupAfterSubmit: true,
+        preflight: (_) async => _preflight(),
+        upload: (_) async => _upload(),
+        recoverUpload: (_, _) async => _upload(),
+        submit: (_, _) async {
+          submits++;
+          return _submitted();
+        },
+        queryTask: (_) async => _task('unknown'),
+        deleteTorrent: (_, _, _) async =>
+            throw StateError('destination not proven'),
+      );
+      expect(report.results.single.state, 'submitted_cleanup_pending');
+      expect(report.hasPendingRecovery, isTrue);
+      expect(submits, 0);
+      final snapshot = await ledger.snapshotForMonitoring();
+      expect(snapshot.records.single.state, 'submitted');
+    },
+  );
 
   test(
     'unknown submit outcome is reconciled read-only and never reposted',

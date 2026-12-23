@@ -130,6 +130,20 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
   EhSubscriptionStore get store =>
       widget.storeOverride ?? EhSubscriptionStore.instance;
 
+  bool get _has115CookieSource =>
+      (widget.btSourcesOverride ?? LibraryStore.instance.sources).any(
+        (source) =>
+            source.is115 &&
+            !source.remoteOnly &&
+            (source.cookie ?? '').trim().isNotEmpty,
+      );
+
+  Future<void> _pick115TargetFolder() async {
+    final state = _cookieBtKey.currentState;
+    if (state == null) return;
+    await state.chooseTargetFolderFromResident();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -179,7 +193,7 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('扫描页数请输入 1 到 500 的整数。')));
+        ).showSnackBar(const SnackBar(content: Text('全量扫描页数请输入 1 到 500 的整数。')));
       }
       return;
     }
@@ -479,9 +493,12 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
 
       final entries = batchState!.eligibleEntries;
       if (entries.isEmpty) {
-        final noTorrentMessage = scanCompleted
-            ? 'EH 检查完成，没有可提交的已校验 Torrent。'
-            : '${outcome.error ?? 'EH 扫描未完整结束'}；已检查磁盘种子目录，没有可提交的已校验 Torrent。';
+        final cleaned = await batchState.autoCleanupArchivedIfEnabled();
+        final noTorrentMessage =
+            (scanCompleted
+                ? 'EH 检查完成，没有可提交的已校验 Torrent。'
+                : '${outcome.error ?? 'EH 扫描未完整结束'}；已检查磁盘种子目录，没有可提交的已校验 Torrent。') +
+            (cleaned > 0 ? ' 已自动清理 $cleaned 个已归档种子。' : '');
         await _recordManualWorkflowResult(
           currentStore,
           outcome,
@@ -541,17 +558,22 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
             report.error != null)
           report.error!,
       ].join('；');
+      final hasBlockingFailure =
+          !scanCompleted ||
+          cloudStage.failed > 0 ||
+          cloudStage.status == EhDailyCloudStageStatus.failed ||
+          (cloudStage.message?.contains('按安全门禁暂停') ?? false);
       await _recordManualWorkflowResult(
         currentStore,
         outcome,
         status: runStatus,
-        error: runStatus == EhDailyRunStatus.completed ? null : finalMessage,
+        error: hasBlockingFailure ? finalMessage : null,
         cloudStage: cloudStage,
       );
       if (!mounted) return;
       _snack(
         finalMessage.isEmpty ? '完整工作流处理结束' : finalMessage,
-        error: runStatus != EhDailyRunStatus.completed,
+        error: hasBlockingFailure,
       );
     } catch (error) {
       if (mounted) _snack('完整工作流未完成：$error', error: true);
@@ -746,6 +768,12 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
               deliveryModeError: _batchSelectionPreferencesError,
               onDeliveryModeChanged: _setResidentDeliveryMode,
               onDeliveryModeReadRetry: _retryResidentDeliveryModeRead,
+              targetFolder:
+                  _batchSelectionPreferences.target ??
+                  widget.btTargetSelectionOverride,
+              canPickTargetFolder: _has115CookieSource && !store.busy,
+              targetFolderLoading: _batchSelectionPreferencesLoading,
+              onPickTargetFolder: _pick115TargetFolder,
             ),
             const SizedBox(height: 12),
             Container(
@@ -766,11 +794,7 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
                     color: theme.colorScheme.primary,
                   ),
                   const SizedBox(width: 8),
-                  const Expanded(
-                    child: Text(
-                      '非 115 云下载：只扫描并保存种子，不连接 115。',
-                    ),
-                  ),
+                  const Expanded(child: Text('非 115 云下载：只扫描并保存种子，不连接 115。')),
                 ],
               ),
             ),
@@ -785,10 +809,10 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
             ),
             const SizedBox(height: 12),
             ExpansionTile(
-              key: const ValueKey('eh-advanced-options'),
+              key: const PageStorageKey<String>('eh-advanced-options'),
               maintainState: true,
               title: const Text('高级选项'),
-              subtitle: const Text('筛选规则、请求间隔、115 目标与清理策略、手动批次'),
+              subtitle: const Text('筛选规则、请求间隔、115 清理策略、手动批次'),
               tilePadding: EdgeInsets.zero,
               childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
               children: [
@@ -868,6 +892,10 @@ class _EhResidentOptionsCard extends StatelessWidget {
     required this.deliveryModeError,
     required this.onDeliveryModeChanged,
     required this.onDeliveryModeReadRetry,
+    required this.targetFolder,
+    required this.canPickTargetFolder,
+    required this.targetFolderLoading,
+    required this.onPickTargetFolder,
   });
 
   final EhSubscriptionStore store;
@@ -880,6 +908,10 @@ class _EhResidentOptionsCard extends StatelessWidget {
   final Future<void> Function(bt_batch.Cloud115BtDeliveryMode mode)
   onDeliveryModeChanged;
   final Future<void> Function() onDeliveryModeReadRetry;
+  final cloud115_offline.Cloud115BtFolderSelection? targetFolder;
+  final bool canPickTargetFolder;
+  final bool targetFolderLoading;
+  final Future<void> Function() onPickTargetFolder;
 
   @override
   Widget build(BuildContext context) {
@@ -888,10 +920,7 @@ class _EhResidentOptionsCard extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text('EH 种子保存目录', style: theme.textTheme.titleSmall),
-        Text(
-          '用于保存 Torrent 和本地清单；不影响实时刮削。',
-          style: theme.textTheme.bodySmall,
-        ),
+        Text('用于保存 Torrent 和本地清单；不影响实时刮削。', style: theme.textTheme.bodySmall),
         const SizedBox(height: 8),
         Row(
           children: [
@@ -940,7 +969,9 @@ class _EhResidentOptionsCard extends StatelessWidget {
             ),
           ],
           onChanged:
-              !deliveryModeAvailable || deliveryModeLoading || deliveryModeSaving
+              !deliveryModeAvailable ||
+                  deliveryModeLoading ||
+                  deliveryModeSaving
               ? null
               : (mode) {
                   if (mode != null) unawaited(onDeliveryModeChanged(mode));
@@ -970,6 +1001,62 @@ class _EhResidentOptionsCard extends StatelessWidget {
       ],
     );
 
+    final targetDirectory = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('115 保存目录', style: theme.textTheme.titleSmall),
+        Text(
+          '115 云端下载的 BT 任务保存位置；从已有目录中选择，不会自动创建。',
+          style: theme.textTheme.bodySmall,
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Icon(
+              Icons.folder_outlined,
+              size: 20,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                targetFolder == null
+                    ? (canPickTargetFolder
+                          ? '未选择；点击右侧“选择目录”浏览已有文件夹'
+                          : '未选择；请先在高级选项中添加并登录 115 Cookie 书源')
+                    : '${targetFolder!.path}（ID ${targetFolder!.id}）',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: targetFolder == null
+                      ? (canPickTargetFolder
+                            ? theme.colorScheme.onSurfaceVariant
+                            : theme.colorScheme.error)
+                      : null,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            if (targetFolderLoading)
+              const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            else
+              OutlinedButton.icon(
+                key: const ValueKey('eh115-resident-target-picker'),
+                onPressed: canPickTargetFolder
+                    ? () => unawaited(onPickTargetFolder())
+                    : null,
+                icon: const Icon(Icons.folder_open_outlined, size: 18),
+                label: const Text('选择目录'),
+              ),
+          ],
+        ),
+      ],
+    );
+
     return Card(
       key: const ValueKey('eh-resident-options'),
       margin: EdgeInsets.zero,
@@ -989,15 +1076,30 @@ class _EhResidentOptionsCard extends StatelessWidget {
                       directory,
                       const SizedBox(height: 16),
                       downloadMode,
+                      if (deliveryMode ==
+                          bt_batch.Cloud115BtDeliveryMode.cloud115) ...[
+                        const SizedBox(height: 16),
+                        targetDirectory,
+                      ],
                     ],
                   );
                 }
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(flex: 5, child: directory),
-                    const SizedBox(width: 20),
-                    Expanded(flex: 4, child: downloadMode),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(flex: 5, child: directory),
+                        const SizedBox(width: 20),
+                        Expanded(flex: 4, child: downloadMode),
+                      ],
+                    ),
+                    if (deliveryMode ==
+                        bt_batch.Cloud115BtDeliveryMode.cloud115) ...[
+                      const SizedBox(height: 16),
+                      targetDirectory,
+                    ],
                   ],
                 );
               },
@@ -1142,6 +1244,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
   cloud115_offline.Cloud115BtTaskStatus? _taskStatus;
   bool _batchBusy = false;
   bool _cleanupAfterSubmit = false;
+  bool _autoCleanupArchived = false;
   bool _cleanupPreferenceLoaded = false;
   bool _preferenceSaving = false;
   Future<void>? _batchPreferencesLoad;
@@ -1149,6 +1252,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
   String? _batchProgress;
   String? _batchError;
   bt_batch.Cloud115BtBatchLedger? _batchLedger;
+  Set<String> _archivedHashes = const {};
   String? _observedTorrentDirectory;
 
   @override
@@ -1318,11 +1422,49 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
           widget.batchLedgerOverride ??
           await bt_batch.Cloud115BtBatchLedger.inApplicationSupportDirectory();
 
+  Future<void> _refreshArchivedHashes() async {
+    if (_batchLedger == null &&
+        widget.batchRunner != null &&
+        widget.batchLedgerOverride == null) {
+      return;
+    }
+    final target = _targetFolder;
+    if (target == null) {
+      if (mounted && _archivedHashes.isNotEmpty) {
+        setState(() => _archivedHashes = const {});
+      }
+      return;
+    }
+    try {
+      final snapshot = await (await _getBatchLedger()).snapshotForMonitoring();
+      final selectedSourceId =
+          _selectedSourceId ?? _sourceFor(_cookieSources)?.id;
+      final hashes = snapshot.records
+          .where((record) {
+            final sourceId =
+                record.sourceId ?? snapshot.selectionPreferences.sourceId;
+            return record.targetFolderId == target.id &&
+                (selectedSourceId == null || sourceId == selectedSourceId) &&
+                bt_batch.cloud115BtLedgerStateIsArchived(record.state);
+          })
+          .map((record) => record.infoHash.toLowerCase())
+          .toSet();
+      if (mounted) setState(() => _archivedHashes = hashes);
+    } catch (_) {
+      if (mounted && _archivedHashes.isNotEmpty) {
+        setState(() => _archivedHashes = const {});
+      }
+    }
+  }
+
   Future<void> _loadBatchCleanupPreference() async {
     try {
       final preferencesLoader = widget.batchPreferencesLoader;
       final enabled = preferencesLoader == null
           ? await (await _getBatchLedger()).cleanupAfterSubmit()
+          : false;
+      final autoCleanup = preferencesLoader == null
+          ? await (await _getBatchLedger()).autoCleanupArchived()
           : false;
       final preferences = preferencesLoader == null
           ? await (await _getBatchLedger()).selectionPreferences()
@@ -1335,6 +1477,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
       if (!mounted) return;
       setState(() {
         _cleanupAfterSubmit = enabled;
+        _autoCleanupArchived = autoCleanup;
         _selectedSourceId = savedSourceId;
         _deliveryMode = widget.deliveryModeOverride;
         _targetFolder =
@@ -1342,6 +1485,14 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
             (savedSourceId == null ? null : preferences.target);
         _cleanupPreferenceLoaded = true;
       });
+      widget.onSelectionPreferencesChanged?.call(
+        bt_batch.Cloud115BtBatchSelectionPreferences(
+          sourceId: _selectedSourceId,
+          target: _targetFolder,
+          mode: _deliveryMode,
+        ),
+      );
+      await _refreshArchivedHashes();
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -1368,6 +1519,62 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
       if (mounted) setState(() => _preferenceSaving = false);
     }
   }
+
+  Future<void> _setAutoCleanupArchived(bool enabled) async {
+    if (_preferenceSaving || _batchBusy) return;
+    setState(() {
+      _preferenceSaving = true;
+      _batchError = null;
+    });
+    try {
+      await (await _getBatchLedger()).setAutoCleanupArchived(enabled);
+      if (!mounted) return;
+      setState(() => _autoCleanupArchived = enabled);
+      if (enabled) {
+        final removed = await _runAutoCleanupArchived();
+        if (mounted && removed > 0) {
+          ScaffoldMessenger.maybeOf(
+            context,
+          )?.showSnackBar(SnackBar(content: Text('已自动清理 $removed 个已归档种子')));
+        }
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _batchError = _safeBtError(error));
+    } finally {
+      if (mounted) setState(() => _preferenceSaving = false);
+    }
+  }
+
+  Future<int> _runAutoCleanupArchived() async {
+    if (!_autoCleanupArchived) return 0;
+    if (_batchLedger == null &&
+        widget.batchRunner != null &&
+        widget.batchLedgerOverride == null) {
+      return 0;
+    }
+    final source = _sourceFor(_cookieSources);
+    final target = _targetFolder;
+    final outDir = widget.store.outDir;
+    if (source == null || target == null || outDir.isEmpty) return 0;
+    try {
+      final result = await bt_batch.cleanupArchivedProcessedTorrents(
+        ledger: await _getBatchLedger(),
+        outputDir: outDir,
+        sourceId: source.id,
+        targetFolderId: target.id,
+      );
+      if (result.removed > 0) {
+        await widget.store.refreshTorrentDirectory();
+        await widget.store.refreshManifest();
+      }
+      return result.removed;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<int> autoCleanupArchivedIfEnabled() => _runAutoCleanupArchived();
 
   Future<bool> _saveSelectionPreferences({
     required String? sourceId,
@@ -1408,7 +1615,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
     return saved;
   }
 
-  List<EhCheckedManifestEntry> get _eligibleEntries => widget
+  List<EhCheckedManifestEntry> get _verifiedEntries => widget
       .store
       .torrentDirectoryReport
       .entries
@@ -1420,6 +1627,12 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
       )
       .toList()
       .reversed
+      .toList();
+
+  List<EhCheckedManifestEntry> get _eligibleEntries => _verifiedEntries
+      .where(
+        (entry) => !_archivedHashes.contains(entry.item.infohash.toLowerCase()),
+      )
       .toList();
 
   List<EhCheckedManifestEntry> get eligibleEntries => _eligibleEntries;
@@ -1441,7 +1654,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
       return '请在高级选项中选择一个已登录的 115 Cookie 书源';
     }
     if (_targetFolder == null) {
-      return '请在高级选项中选择并保存 115 目标文件夹';
+      return '请在常驻选项中选择并保存 115 保存目录';
     }
     if (processing) return '115 批次正在处理或设置正在保存';
     return null;
@@ -1486,6 +1699,14 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
     return sources.first;
   }
 
+  Future<void> chooseTargetFolderFromResident() async {
+    if (_busy || _batchBusy || _confirmingWrite || _preferenceSaving) return;
+    await _ensureBatchPreferencesLoaded();
+    final source = _sourceFor(_cookieSources);
+    if (source == null) return;
+    await _chooseTargetFolder(source);
+  }
+
   Future<void> _selectCookieSource(String? value) async {
     if (value == null || _preferenceSaving || _batchBusy) return;
     final oldMode = _deliveryMode;
@@ -1510,6 +1731,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
         _targetFolder = oldTarget;
       });
     }
+    await _refreshArchivedHashes();
   }
 
   void _resetOperationForSelection() {
@@ -1549,6 +1771,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
       _resetOperationForSelection();
     });
     await _saveSelectionPreferences(sourceId: source.id, target: selection);
+    await _refreshArchivedHashes();
   }
 
   Future<void> _preflight(
@@ -1652,7 +1875,8 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
           : await runner(source, preflight.infoHash, target);
       if (!mounted) return;
       if (status.infoHash.toLowerCase() != preflight.infoHash.toLowerCase() ||
-          status.targetFolderId != preflight.targetFolderId) {
+          (status.state == 'found' &&
+              status.targetFolderId != preflight.targetFolderId)) {
         throw StateError('115 任务状态与当前 Torrent 或目标目录不一致');
       }
       setState(() {
@@ -1762,16 +1986,12 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                 wanted,
               );
       },
-      queryTask: (infoHash) {
-        final runner = widget.taskStatusRunner;
-        return runner == null
-            ? cloud115CookieBtTaskStatusFor(
-                source,
-                infoHash: infoHash,
-                target: target,
-              )
-            : runner(source, infoHash, target);
-      },
+      queryTask: widget.taskStatusRunner == null
+          ? bt_batch.cloud115SnapshotBackedTaskQuery(
+              readSnapshot: () => cloud115CookieBtTaskSnapshotFor(source),
+              target: target,
+            )
+          : (infoHash) => widget.taskStatusRunner!(source, infoHash, target),
       deleteTorrent: (entry, accountId, selectedTarget) =>
           cloud115CookieBtDeleteLocalIfRemoteTaskFoundFor(
             source,
@@ -1848,6 +2068,8 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
             : '批次处理完成';
       });
       widget.onBatchProgressChanged?.call(_batchProgress);
+      await _refreshArchivedHashes();
+      await _runAutoCleanupArchived();
       if (Cloud115BtMonitor.instance.isStarted) {
         await Cloud115BtMonitor.instance.reconcileFromLedger();
         await Cloud115BtMonitor.instance.pollDueOnce();
@@ -1880,6 +2102,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
     'submitted_cleanup_pending' => '115 已受理，目录核验或本地清理待完成',
     'local_torrent_removed' => '远端同哈希任务存在，已删除本地种子',
     'duplicate_found' => '所选目录已有同哈希任务',
+    'duplicate_elsewhere' => '同哈希任务在其它目录，已归档',
     'duplicate_found_delete_failed' => '远端任务存在，本地种子删除失败',
     'duplicate_lookup_unknown' => '本项远端查重未确认，已保留种子并继续其他项',
     'unknown_remote_state' => '本项提交结果未知，禁止重试；已继续其他种子',
@@ -1911,7 +2134,8 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
 
   @override
   Widget build(BuildContext context) {
-    final entries = _eligibleEntries;
+    final entries = _verifiedEntries;
+    final pendingEntries = _eligibleEntries;
     final sources = _cookieSources;
     final selectedEntry = _entryFor(entries);
     final selectedSource = _sourceFor(sources);
@@ -1988,11 +2212,19 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
               Row(
                 children: [
                   Expanded(
-                    child: Text(
-                      '保存目录实存 Torrent：${entries.length} 个有效，'
-                      '${widget.store.torrentDirectoryReport.entries.length - entries.length} 个未通过校验。',
-                      style: theme.textTheme.bodySmall,
-                    ),
+                    child: Text(() {
+                      final all = widget.store.torrentDirectoryReport.entries;
+                      final missing = all
+                          .where(
+                            (entry) =>
+                                entry.fileStatus != EhSavedFileStatus.present,
+                          )
+                          .length;
+                      final invalid = all.length - entries.length - missing;
+                      return '保存目录实存 Torrent：${entries.length} 个有效，'
+                          '$invalid 个未通过校验'
+                          '${missing > 0 ? '，$missing 个已清理/不存在' : ''}。';
+                    }(), style: theme.textTheme.bodySmall),
                   ),
                   IconButton(
                     key: const ValueKey('eh115-bt-refresh-directory'),
@@ -2012,71 +2244,20 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                 ],
               ),
               ExpansionTile(
+                key: const PageStorageKey<String>('eh115-write-safety'),
                 tilePadding: EdgeInsets.zero,
                 childrenPadding: const EdgeInsets.only(bottom: 8),
                 title: const Text('115 写入与安全说明'),
                 subtitle: const Text('每批需确认；不确定的结果只读核对，不自动重发'),
                 children: const [
-                  Text(
-                    '复用已有 Cookie，不新建登录或扫码。手动批次需确认；结果不确定时只读核对，不自动重发。',
-                  ),
+                  Text('复用已有 Cookie，不新建登录或扫码。手动批次需确认；结果不确定时只读核对，不自动重发。'),
                 ],
               ),
-              const SizedBox(height: 10),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Icon(
-                    Icons.folder_outlined,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('115 保存目录', style: theme.textTheme.labelMedium),
-                        Text(
-                          targetFolder == null
-                              ? '未选择；打开目录选择器浏览已有文件夹'
-                              : '${targetFolder.path}（ID ${targetFolder.id}）',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton.icon(
-                    onPressed:
-                        selectedSource == null ||
-                            _busy ||
-                            _confirmingWrite ||
-                            _batchBusy ||
-                            !_cleanupPreferenceLoaded ||
-                            _preferenceSaving
-                        ? null
-                        : () => _chooseTargetFolder(selectedSource),
-                    icon: const Icon(Icons.folder_open_outlined),
-                    label: const Text('选择目录'),
-                  ),
-                ],
-              ),
-              if (targetFolder == null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(
-                    '从已有目录中选择，不会自动创建。',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                ),
               SwitchListTile.adaptive(
                 contentPadding: EdgeInsets.zero,
                 value: _cleanupAfterSubmit,
                 title: const Text('确认远端任务后删除本地 .torrent'),
-                subtitle: const Text(
-                  '只删除已校验的种子；无法确认时保留。',
-                ),
+                subtitle: const Text('只删除已校验的种子；无法确认时保留。'),
                 onChanged:
                     !_cleanupPreferenceLoaded ||
                         _preferenceSaving ||
@@ -2084,6 +2265,20 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                         _confirmingWrite
                     ? null
                     : _setCleanupAfterSubmit,
+              ),
+              SwitchListTile.adaptive(
+                key: const ValueKey('eh115-auto-cleanup-archived'),
+                contentPadding: EdgeInsets.zero,
+                value: _autoCleanupArchived,
+                title: const Text('自动清理已归档种子'),
+                subtitle: const Text('清理已被 115 受理或确认同哈希的种子；保留未确认和失败项。'),
+                onChanged:
+                    !_cleanupPreferenceLoaded ||
+                        _preferenceSaving ||
+                        _busy ||
+                        _confirmingWrite
+                    ? null
+                    : _setAutoCleanupArchived,
               ),
               Align(
                 alignment: Alignment.centerLeft,
@@ -2094,14 +2289,14 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                           _confirmingWrite ||
                           _preferenceSaving ||
                           !_cleanupPreferenceLoaded ||
-                          entries.isEmpty ||
+                          pendingEntries.isEmpty ||
                           selectedSource == null ||
                           targetFolder == null
                       ? null
                       : () async {
                           await _runBatch(
                             selectedSource,
-                            entries,
+                            pendingEntries,
                             targetFolder,
                           );
                         },
@@ -2113,7 +2308,11 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
                         )
                       : const Icon(Icons.playlist_add_check_circle_outlined),
                   label: Text(
-                    _batchBusy ? '批次处理中…' : '批量上传并提交 BT 任务（${entries.length}）',
+                    _batchBusy
+                        ? '批次处理中…'
+                        : pendingEntries.isEmpty && _archivedHashes.isNotEmpty
+                        ? '没有待提交的新种子（${_archivedHashes.length} 个已归档）'
+                        : '批量上传并提交 BT 任务（${pendingEntries.length}）',
                   ),
                 ),
               ),
@@ -2174,6 +2373,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
               if (_batchReport case final report?) ...[
                 const SizedBox(height: 8),
                 ExpansionTile(
+                  key: const PageStorageKey<String>('eh115-batch-report'),
                   tilePadding: EdgeInsets.zero,
                   initiallyExpanded: report.stopped,
                   title: Text('批次结果：${report.results.length} 项'),
@@ -2539,10 +2739,9 @@ class _BtPreflightFact extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.only(bottom: 4),
-    child: SelectableText(
-      '$label：$value',
-      style: Theme.of(context).textTheme.bodySmall,
-    ),
+    // 不使用 SelectableText：它内部的 Scrollable 会把外层 ExpansionTile 的
+    // PageStorage 展开状态(bool) 当作滚动偏移(double) 读取并崩溃。
+    child: Text('$label：$value', style: Theme.of(context).textTheme.bodySmall),
   );
 }
 
@@ -2589,7 +2788,7 @@ class _PageCountField extends StatelessWidget {
       decoration: const InputDecoration(
         isDense: true,
         border: OutlineInputBorder(),
-        labelText: '扫描页数',
+        labelText: '全量页数',
         suffixText: '页',
       ),
       onChanged: onChanged,
@@ -2742,7 +2941,12 @@ class _DailyAutomationBlock extends StatelessWidget {
                     );
                   },
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 4),
+                Text(
+                  '增量扫描连续 2 页无新画廊时提前结束；每 7 天做一次全量（全量页数可修改）。',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 4),
                 Text(
                   run == null
                       ? '最近运行：尚无记录'
@@ -3484,10 +3688,7 @@ class _EhNetworkSettingsPanelState extends State<EhNetworkSettingsPanel> {
                 style: theme.textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
-              _FieldLabel(
-                'EH 网络模式',
-                'system 用系统代理，direct 直连，manual 用下方代理。',
-              ),
+              _FieldLabel('EH 网络模式', 'system 用系统代理，direct 直连，manual 用下方代理。'),
               DropdownButtonFormField<String>(
                 key: const ValueKey('eh-proxy-mode'),
                 initialValue: store.proxyMode,
@@ -3514,10 +3715,7 @@ class _EhNetworkSettingsPanelState extends State<EhNetworkSettingsPanel> {
               ),
               if (store.proxyMode == 'manual') ...[
                 const SizedBox(height: 12),
-                _FieldLabel(
-                  '代理地址',
-                  '支持 HTTP(S)、SOCKS5、SOCKS5H；仅保存在本地。',
-                ),
+                _FieldLabel('代理地址', '支持 HTTP(S)、SOCKS5、SOCKS5H；仅保存在本地。'),
                 TextField(
                   key: const ValueKey('eh-proxy-url'),
                   controller: _proxyUrl,
@@ -3558,10 +3756,7 @@ class _EhNetworkSettingsPanelState extends State<EhNetworkSettingsPanel> {
                 ],
               ),
               const SizedBox(height: 4),
-              Text(
-                '仅检测 Tracker 主机连通性。',
-                style: theme.textTheme.bodySmall,
-              ),
+              Text('仅检测 Tracker 主机连通性。', style: theme.textTheme.bodySmall),
               if (store.probe != null) ...[
                 const SizedBox(height: 12),
                 _ProbeBlock(probe: store.probe!),

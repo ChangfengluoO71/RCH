@@ -156,13 +156,22 @@ pub fn fingerprint(entries: &[RemoteEntry]) -> String {
         .iter()
         .filter(|e| !is_ignored_name(&e.name))
         .map(|e| {
+            // 目录条目的 mtime/size 常随网盘侧访问或统计波动；自动浅扫依赖
+            // 父目录指纹判断是否下钻，若把目录元数据算进来会每次误判“有变化”。
+            // 目录只按结构（路径/名称/类型/资产种类）参与指纹；文件仍保留
+            // size/mtime 以发现内容变化。
+            let (size, mtime) = if e.is_dir {
+                (None, None)
+            } else {
+                (e.size, e.mtime)
+            };
             format!(
                 "{}|{}|{}|{:?}|{:?}|{:?}",
                 normalize_path(&e.logical_path),
                 e.name,
                 e.is_dir,
-                e.size,
-                e.mtime,
+                size,
+                mtime,
                 e.asset_kind
             )
         })
@@ -175,6 +184,29 @@ pub fn fingerprint(entries: &[RemoteEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_mtime_flap_does_not_change_fingerprint() {
+        let dir = RemoteEntry {
+            name: "manga".into(),
+            logical_path: "/manga".into(),
+            provider_path: Some("id".into()),
+            is_dir: true,
+            size: Some(0),
+            mtime: Some(100),
+            asset_kind: RemoteAssetKind::ContainerDir,
+        };
+        let mut same_dir = dir.clone();
+        same_dir.mtime = Some(999);
+        assert_eq!(fingerprint(&[dir.clone()]), fingerprint(&[same_dir]));
+        let mut file = dir;
+        file.is_dir = false;
+        file.asset_kind = RemoteAssetKind::ArchiveFile;
+        file.mtime = Some(100);
+        let mut same_file = file.clone();
+        same_file.mtime = Some(999);
+        assert_ne!(fingerprint(&[file]), fingerprint(&[same_file]));
+    }
+
     #[test]
     fn normalized_fingerprint_stable() {
         let a = RemoteEntry {

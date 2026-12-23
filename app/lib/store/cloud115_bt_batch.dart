@@ -17,6 +17,7 @@ const _persistedBatchStates = {
   'unknown_remote_state',
   'duplicate_lookup_unknown',
   'duplicate_found',
+  'duplicate_elsewhere',
   'duplicate_found_delete_failed',
   'local_torrent_removed',
   'waf_blocked',
@@ -28,6 +29,199 @@ const _persistedBatchStates = {
 };
 
 enum Cloud115BtDeliveryMode { cloud115, localTorrentOnly }
+
+/// Ledger states that are final for the foreground/daily batch: the item is
+/// either submitted, already present in the selected/another folder, removed
+/// with proof, or explicitly rejected. Local Torrent files stay on disk; the
+/// separate pending-delete UI can still clean them with remote proof.
+const cloud115BtArchivedLedgerStates = {
+  'submitted',
+  'duplicate_found',
+  'duplicate_elsewhere',
+  'local_torrent_removed',
+  'rejected',
+};
+
+bool cloud115BtLedgerStateIsArchived(String state) =>
+    cloud115BtArchivedLedgerStates.contains(state);
+
+/// Builds a task query backed by one complete task-list snapshot. The batch
+/// processor calls the returned function once per candidate, but the snapshot
+/// request happens at most once per batch (or only when the first duplicate /
+/// recovery check needs it).
+Cloud115BtBatchTaskQuery cloud115SnapshotBackedTaskQuery({
+  required Future<cloud115.Cloud115BtTaskSnapshot> Function() readSnapshot,
+  required cloud115.Cloud115BtFolderSelection target,
+}) {
+  cloud115.Cloud115BtTaskSnapshot? snapshot;
+  Object? snapshotError;
+  var attempted = false;
+  return (infoHash) async {
+    final hash = infoHash.toLowerCase();
+    if (!attempted) {
+      attempted = true;
+      try {
+        snapshot = await readSnapshot();
+      } catch (error) {
+        snapshotError = error;
+      }
+    }
+    final current = snapshot;
+    if (current == null) {
+      return cloud115.Cloud115BtTaskStatus(
+        state: 'unknown',
+        infoHash: hash,
+        statusText: snapshotError == null
+            ? '115 任务列表快照读取失败，无法确认远端状态。'
+            : '115 任务列表快照读取失败，无法确认远端状态：${_snapshotErrorSummary(snapshotError!)}',
+        targetFolderId: '',
+      );
+    }
+    final blocked = switch (current.state) {
+      'WAF_BLOCKED' => 'WAF_BLOCKED',
+      'RATE_LIMITED' => 'RATE_LIMITED',
+      'AUTH_EXPIRED' => 'AUTH_EXPIRED',
+      'ACCESS_DENIED' => 'ACCESS_DENIED',
+      'CHALLENGE_REQUIRED' => 'CHALLENGE_REQUIRED',
+      _ => null,
+    };
+    if (blocked != null) {
+      return cloud115.Cloud115BtTaskStatus(
+        state: blocked,
+        infoHash: hash,
+        statusText: current.message.trim().isEmpty
+            ? '115 任务列表返回账号级访问限制。'
+            : current.message.trim(),
+        targetFolderId: '',
+      );
+    }
+    if (current.state != 'ok' || !current.complete) {
+      return cloud115.Cloud115BtTaskStatus(
+        state: 'unknown',
+        infoHash: hash,
+        statusText: current.message.trim().isEmpty
+            ? '115 任务列表快照未完整读取，无法确认远端任务。'
+            : '115 任务列表快照未完整读取：${current.message.trim()}',
+        targetFolderId: '',
+      );
+    }
+    final matches = current.tasks
+        .where((task) => task.infoHash.toLowerCase() == hash)
+        .toList(growable: false);
+    for (final match in matches) {
+      if (match.targetFolderId == target.id) {
+        return cloud115.Cloud115BtTaskStatus(
+          state: 'found',
+          infoHash: hash,
+          statusCode: match.statusCode,
+          statusText: '所选目录已有同哈希任务',
+          percentDone: match.percentDone,
+          targetFolderId: target.id,
+        );
+      }
+    }
+    if (matches.isNotEmpty) {
+      final folder = matches.first.targetFolderId?.trim() ?? '';
+      return cloud115.Cloud115BtTaskStatus(
+        state: 'elsewhere',
+        infoHash: hash,
+        statusText: folder.isEmpty
+            ? '发现同 Infohash 任务，但任务缺少目标目录信息，无法确认是否位于所选目录（ID ${target.id}）。'
+            : '发现同 Infohash 任务，位于其他目录（ID $folder），与所选目录（ID ${target.id}）不一致。',
+        targetFolderId: '',
+      );
+    }
+    return cloud115.Cloud115BtTaskStatus(
+      state: 'not_found',
+      infoHash: hash,
+      statusText: '',
+      targetFolderId: '',
+    );
+  };
+}
+
+class Cloud115BtArchivedCleanupResult {
+  const Cloud115BtArchivedCleanupResult({
+    this.removed = 0,
+    this.failed = 0,
+    this.bytes = 0,
+  });
+
+  final int removed;
+  final int failed;
+  final int bytes;
+}
+
+/// Deletes local .torrent files whose ledger record proves 115 already handled
+/// the Torrent (accepted submission, same hash in the selected folder, or same
+/// hash in another folder). Manifest rows are kept as history so future scans
+/// do not download the same Torrent again.
+Future<Cloud115BtArchivedCleanupResult> cleanupArchivedProcessedTorrents({
+  required Cloud115BtBatchLedger ledger,
+  required String outputDir,
+  required String? sourceId,
+  required String targetFolderId,
+}) async {
+  if (outputDir.trim().isEmpty) {
+    return const Cloud115BtArchivedCleanupResult();
+  }
+  final snapshot = await ledger.snapshotForMonitoring();
+  final selectedSourceId = sourceId ?? snapshot.selectionPreferences.sourceId;
+  final root = Directory(outputDir);
+  var removed = 0;
+  var failed = 0;
+  var bytes = 0;
+  for (final record in snapshot.records) {
+    if (record.targetFolderId != targetFolderId) continue;
+    final recordSourceId =
+        record.sourceId ?? snapshot.selectionPreferences.sourceId;
+    if (selectedSourceId != null && recordSourceId != selectedSourceId) {
+      continue;
+    }
+    if (record.state != 'submitted' &&
+        record.state != 'duplicate_found' &&
+        record.state != 'duplicate_elsewhere') {
+      continue;
+    }
+    if (!_isSafeRelativeTorrent(record.relativeFile)) continue;
+    final file = File(
+      '${root.path}${Platform.pathSeparator}'
+      '${record.relativeFile.replaceAll('/', Platform.pathSeparator)}',
+    );
+    try {
+      if (!await file.exists()) continue;
+      final size = await file.length();
+      await file.delete();
+      removed++;
+      bytes += size;
+    } catch (_) {
+      failed++;
+    }
+  }
+  return Cloud115BtArchivedCleanupResult(
+    removed: removed,
+    failed: failed,
+    bytes: bytes,
+  );
+}
+
+String _snapshotErrorSummary(Object error) {
+  final text = error.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+  final redacted = text
+      .replaceAll(
+        RegExp(r'cookie\s*[:=]\s*[^ ]+', caseSensitive: false),
+        'Cookie=[redacted]',
+      )
+      .replaceAll(
+        RegExp(r'authorization\s*[:=]\s*[^ ]+', caseSensitive: false),
+        'Authorization=[redacted]',
+      )
+      .replaceAll(
+        RegExp(r'token\s*[:=]\s*[^ ]+', caseSensitive: false),
+        'token=[redacted]',
+      );
+  return redacted.length <= 180 ? redacted : '${redacted.substring(0, 180)}…';
+}
 
 bool _isSafeRelativeTorrent(String value) {
   if (value.isEmpty ||
@@ -93,6 +287,9 @@ class Cloud115BtBatchLedger {
   Future<bool> cleanupAfterSubmit() =>
       withExclusiveLock((transaction) async => transaction.cleanupAfterSubmit);
 
+  Future<bool> autoCleanupArchived() =>
+      withExclusiveLock((transaction) async => transaction.autoCleanupArchived);
+
   Future<Cloud115BtBatchSelectionPreferences> selectionPreferences() =>
       withExclusiveLock(
         (transaction) async => transaction.selectionPreferences,
@@ -138,6 +335,11 @@ class Cloud115BtBatchLedger {
         await transaction.setCleanupAfterSubmit(enabled);
       });
 
+  Future<void> setAutoCleanupArchived(bool enabled) =>
+      withExclusiveLock((transaction) async {
+        await transaction.setAutoCleanupArchived(enabled);
+      });
+
   /// Serializes batches across isolates and RCH processes. The OS file lock is
   /// held for the entire batch so a second process cannot race a write intent.
   Future<T> withExclusiveLock<T>(
@@ -179,6 +381,7 @@ class Cloud115BtBatchLedgerTransaction {
     this._file,
     this._records,
     this._cleanup,
+    this._autoCleanupArchived,
     this._selectionPreferences,
   ) : _sourceId = null,
       _batchId = null;
@@ -186,11 +389,13 @@ class Cloud115BtBatchLedgerTransaction {
   final File _file;
   final Map<String, Cloud115BtBatchLedgerRecord> _records;
   bool _cleanup;
+  bool _autoCleanupArchived;
   Cloud115BtBatchSelectionPreferences _selectionPreferences;
   String? _sourceId;
   String? _batchId;
 
   bool get cleanupAfterSubmit => _cleanup;
+  bool get autoCleanupArchived => _autoCleanupArchived;
   Cloud115BtBatchSelectionPreferences get selectionPreferences =>
       _selectionPreferences;
   List<Cloud115BtBatchLedgerRecord> get records =>
@@ -223,6 +428,11 @@ class Cloud115BtBatchLedgerTransaction {
   Future<void> setCleanupAfterSubmit(bool enabled) async {
     await _append({'type': 'setting', 'cleanupAfterSubmit': enabled});
     _cleanup = enabled;
+  }
+
+  Future<void> setAutoCleanupArchived(bool enabled) async {
+    await _append({'type': 'setting', 'autoCleanupArchived': enabled});
+    _autoCleanupArchived = enabled;
   }
 
   Future<void> setSelectionPreferences({
@@ -306,6 +516,7 @@ class Cloud115BtBatchLedgerTransaction {
   static Future<Cloud115BtBatchLedgerTransaction> open(File file) async {
     final records = <String, Cloud115BtBatchLedgerRecord>{};
     var cleanup = false;
+    var autoCleanupArchived = true;
     var selectionPreferences = const Cloud115BtBatchSelectionPreferences();
     String? sourceId;
     String? batchId;
@@ -314,6 +525,7 @@ class Cloud115BtBatchLedgerTransaction {
         file,
         records,
         cleanup,
+        autoCleanupArchived,
         selectionPreferences,
       );
     }
@@ -335,6 +547,7 @@ class Cloud115BtBatchLedgerTransaction {
         file,
         records,
         cleanup,
+        autoCleanupArchived,
         selectionPreferences,
       );
     }
@@ -360,11 +573,23 @@ class Cloud115BtBatchLedgerTransaction {
           sourceId = nextSourceId as String?;
           batchId = nextBatchId;
         case 'setting':
-          final value = decoded['cleanupAfterSubmit'];
-          if (value is! bool) {
+          final cleanupValue = decoded['cleanupAfterSubmit'];
+          final autoCleanupValue = decoded['autoCleanupArchived'];
+          if (cleanupValue == null && autoCleanupValue == null) {
             throw const FormatException('115 BT 清理设置记录无效');
           }
-          cleanup = value;
+          if (cleanupValue != null) {
+            if (cleanupValue is! bool) {
+              throw const FormatException('115 BT 清理设置记录无效');
+            }
+            cleanup = cleanupValue;
+          }
+          if (autoCleanupValue != null) {
+            if (autoCleanupValue is! bool) {
+              throw const FormatException('115 BT 自动清理设置记录无效');
+            }
+            autoCleanupArchived = autoCleanupValue;
+          }
         case 'selection':
           final sourceId = decoded['sourceId'];
           if (sourceId != null &&
@@ -428,6 +653,7 @@ class Cloud115BtBatchLedgerTransaction {
       file,
       records,
       cleanup,
+      autoCleanupArchived,
       selectionPreferences,
     );
   }
@@ -806,6 +1032,31 @@ class Cloud115BtBatchProcessor {
             continue;
           }
 
+          if (existing?.state == 'duplicate_elsewhere') {
+            results.add(
+              Cloud115BtBatchItemResult(
+                relativeFile: item.file,
+                infoHash: item.infohash,
+                state: 'duplicate_elsewhere',
+                message: '账本已记录同哈希任务在其它目录或目录信息未确认；已归档为已存在，保留本地种子，不再提交或核对。',
+              ),
+            );
+            continue;
+          }
+
+          if (existing?.state == 'duplicate_found' &&
+              !transaction.cleanupAfterSubmit) {
+            results.add(
+              Cloud115BtBatchItemResult(
+                relativeFile: item.file,
+                infoHash: item.infohash,
+                state: 'duplicate_found',
+                message: '账本已记录所选目录已有同哈希任务；保留本地种子，不再提交或核对。',
+              ),
+            );
+            continue;
+          }
+
           if (existing?.state == 'submit_started' ||
               existing?.state == 'unknown_remote_state' ||
               existing?.state == 'duplicate_lookup_unknown' ||
@@ -907,6 +1158,25 @@ class Cloud115BtBatchProcessor {
                   infoHash: item.infohash,
                   state: 'local_torrent_removed',
                   message: '恢复查询确认远端任务已存在；没有再次上传或提交。',
+                ),
+              );
+              continue;
+            }
+            if (task.state == 'elsewhere') {
+              await transaction.recordItem(
+                accountId: checked.accountId,
+                infoHash: item.infohash,
+                targetFolderId: target.id,
+                relativeFile: item.file,
+                state: 'duplicate_elsewhere',
+              );
+              results.add(
+                Cloud115BtBatchItemResult(
+                  relativeFile: item.file,
+                  infoHash: item.infohash,
+                  state: 'duplicate_elsewhere',
+                  message:
+                      '${task.statusText.trim().isEmpty ? '同哈希任务位于其它目录或目录信息未确认' : task.statusText.trim()} 已归档为已存在，保留本地种子，不再提交或核对。',
                 ),
               );
               continue;
@@ -1269,6 +1539,25 @@ class Cloud115BtBatchProcessor {
               );
               continue;
             }
+            if (task.state == 'elsewhere') {
+              await transaction.recordItem(
+                accountId: checked.accountId,
+                infoHash: item.infohash,
+                targetFolderId: target.id,
+                relativeFile: item.file,
+                state: 'duplicate_elsewhere',
+              );
+              results.add(
+                Cloud115BtBatchItemResult(
+                  relativeFile: item.file,
+                  infoHash: item.infohash,
+                  state: 'duplicate_elsewhere',
+                  message:
+                      '$disposition；${task.statusText.trim().isEmpty ? '同哈希任务位于其它目录或目录信息未确认' : task.statusText.trim()} 已归档为已存在，保留本地种子，不再提交或核对。',
+                ),
+              );
+              continue;
+            }
             if (task.state != 'not_found' ||
                 submitted.state == 'ALREADY_PRESENT') {
               await transaction.recordItem(
@@ -1283,7 +1572,8 @@ class Cloud115BtBatchProcessor {
                   relativeFile: item.file,
                   infoHash: item.infohash,
                   state: 'duplicate_lookup_unknown',
-                  message: '$disposition；远端同哈希状态或目标目录未确认，保留本地种子、不重试并继续下一项。',
+                  message:
+                      '$disposition；${task.statusText.trim().isEmpty ? '远端同哈希状态或目标目录未确认' : task.statusText.trim()}，保留本地种子、不重试并继续下一项。',
                 ),
               );
               continue;

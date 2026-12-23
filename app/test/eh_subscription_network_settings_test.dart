@@ -54,6 +54,6 @@ void main() {
     );
 
     expect(find.byKey(const ValueKey('eh-proxy-mode')), findsNothing);
-    expect(find.byKey(const ValueKey('eh-advanced-options')), findsOneWidget);
+    expect(find.byKey(const PageStorageKey<String>('eh-advanced-options')), findsOneWidget);
   });
 }

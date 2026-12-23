@@ -275,8 +275,6 @@ class Cloud115BtMonitor extends ChangeNotifier {
   static const _monitorableStates = {
     'submit_started',
     'submitted',
-    'local_torrent_removed',
-    'duplicate_found',
     'duplicate_found_delete_failed',
     'unknown_remote_state',
     'duplicate_lookup_unknown',
@@ -331,7 +329,6 @@ class Cloud115BtMonitor extends ChangeNotifier {
       final preferences = snapshot.selectionPreferences;
       final rows = <Cloud115MonitorLedgerRow>[];
       for (final record in snapshot.records) {
-        if (!_monitorableStates.contains(record.state)) continue;
         final sourceId = record.sourceId ?? preferences.sourceId;
         if (sourceId == null || sourceId.isEmpty) continue;
         final source = sources[sourceId];

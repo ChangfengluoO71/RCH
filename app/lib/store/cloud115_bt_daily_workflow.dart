@@ -116,22 +116,99 @@ class Cloud115BtDailyWorkflow {
         );
       }
 
+      final resolvedSourceId = source.id;
       final cleanup = await ledger.cleanupAfterSubmit();
+      final autoCleanup = await ledger.autoCleanupArchived();
+      final ledgerSnapshot = await ledger.snapshotForMonitoring();
+      final archivedHashes = ledgerSnapshot.records
+          .where((record) {
+            final recordSourceId =
+                record.sourceId ?? ledgerSnapshot.selectionPreferences.sourceId;
+            return record.targetFolderId == target.id &&
+                (recordSourceId == null ||
+                    recordSourceId == resolvedSourceId) &&
+                cloud115BtLedgerStateIsArchived(record.state);
+          })
+          .map((record) => record.infoHash.toLowerCase())
+          .toSet();
+      final batchEntries = entries
+          .where(
+            (entry) =>
+                entry.fileStatus == EhSavedFileStatus.present &&
+                entry.validationStatus == EhTorrentValidationStatus.valid &&
+                entry.item.file.isNotEmpty &&
+                !archivedHashes.contains(entry.item.infohash.toLowerCase()),
+          )
+          .toList();
+      if (batchEntries.isEmpty) {
+        final cleaned = autoCleanup
+            ? await cleanupArchivedProcessedTorrents(
+                ledger: ledger,
+                outputDir: outputDir,
+                sourceId: resolvedSourceId,
+                targetFolderId: target.id,
+              )
+            : const Cloud115BtArchivedCleanupResult();
+        final purge = await pendingDelete.purge(outputDir);
+        return EhDailyCloudStageResult(
+          status: EhDailyCloudStageStatus.completed,
+          total: 0,
+          removed: cleaned.removed,
+          message:
+              '没有待提交的新种子；已归档 ${archivedHashes.length} 个种子'
+              '${cleaned.removed > 0 ? '，自动清理 ${cleaned.removed} 个本地种子' : ''}'
+              '${purge.failed > 0 ? '（另有 ${purge.failed} 个待删除文件未能清除）' : ''}。',
+        );
+      }
       final report = batchRunner == null
-          ? await _runExistingBatch(source, entries, target, cleanup, outputDir)
-          : await batchRunner!(source, entries, target, cleanup);
+          ? await _runExistingBatch(
+              source,
+              batchEntries,
+              target,
+              cleanup,
+              outputDir,
+            )
+          : await batchRunner!(source, batchEntries, target, cleanup);
       if (batchRunner == null && Cloud115BtMonitor.instance.isStarted) {
         await Cloud115BtMonitor.instance.reconcileFromLedger();
         await Cloud115BtMonitor.instance.pollDueOnce();
       }
       // 每天清一次待删除目录。删除只发生在这一步，不发生在
       // 逐个判断的那条路径上 —— 那一侧只负责"搬到待删除"。
-      final summary = summarizeBatchReport(report, entries.length);
+      var summary = summarizeBatchReport(report, batchEntries.length);
+      final cleaned = autoCleanup
+          ? await cleanupArchivedProcessedTorrents(
+              ledger: ledger,
+              outputDir: outputDir,
+              sourceId: resolvedSourceId,
+              targetFolderId: target.id,
+            )
+          : const Cloud115BtArchivedCleanupResult();
+      if (cleaned.removed > 0 || cleaned.failed > 0) {
+        summary = EhDailyCloudStageResult(
+          status: summary.status,
+          total: summary.total,
+          submitted: summary.submitted,
+          skipped: summary.skipped,
+          pending: summary.pending,
+          removed: summary.removed + cleaned.removed,
+          failed: summary.failed,
+          message:
+              '${summary.message ?? ''}'
+              '${cleaned.removed > 0 ? '；自动清理 ${cleaned.removed} 个已归档种子' : ''}'
+              '${cleaned.failed > 0 ? '（${cleaned.failed} 个清理失败）' : ''}',
+        );
+      }
       final purge = await pendingDelete.purge(outputDir);
       if (purge.failed > 0) {
         return EhDailyCloudStageResult(
           status: summary.status,
           total: summary.total,
+          submitted: summary.submitted,
+          skipped: summary.skipped,
+          pending: summary.pending,
+          removed: summary.removed,
+          failed: summary.failed,
           message:
               '${summary.message}'
               '（另有 ${purge.failed} 个待删除文件未能清除）',
@@ -203,9 +280,8 @@ class Cloud115BtDailyWorkflow {
         target: target,
         wantedIndices: wanted,
       ),
-      queryTask: (infoHash) => cloud115CookieBtTaskStatusFor(
-        source,
-        infoHash: infoHash,
+      queryTask: cloud115SnapshotBackedTaskQuery(
+        readSnapshot: () => cloud115CookieBtTaskSnapshotFor(source),
         target: target,
       ),
       deleteTorrent: (entry, accountId, selectedTarget) =>
@@ -233,6 +309,7 @@ class Cloud115BtDailyWorkflow {
       switch (result.state) {
         case 'submitted':
         case 'duplicate_found':
+        case 'duplicate_elsewhere':
           submitted++;
         case 'local_torrent_removed':
           removed++;

@@ -525,9 +525,10 @@ pub(crate) fn first_image_bytes_via_central_directory<S: ByteSource>(
         })
         .take(ZIP_FAST_MAX_CANDIDATES)
         .collect();
-    // 4) 逐候选：读 local header 定位数据起点 -> 读数据 -> 解压（stored / deflate）。
+    // 4) 逐候选：local header 与数据合并成一次 Range 读（省掉一次远端
+    //    round-trip），再解压（stored / deflate）。
     for entry in candidates {
-        if let Some(bytes) = read_entry_bytes(src, entry, max_page_bytes as u64)? {
+        if let Some((bytes, _)) = read_entry_bytes_tracked(src, entry, max_page_bytes as u64)? {
             return Ok(Some(bytes));
         }
     }

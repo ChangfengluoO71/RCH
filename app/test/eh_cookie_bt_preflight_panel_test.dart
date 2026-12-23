@@ -750,6 +750,162 @@ void main() {
     expect(preflightTarget?.path, '/自定义目标');
   });
 
+  testWidgets(
+    'BT task query accepts not_found without a target folder mismatch error',
+    (tester) async {
+      final source = _cookieSource();
+      final store = _store();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: EhSubscriptionPanel(
+                storeOverride: store,
+                btSourcesOverride: [source],
+                btTargetSelectionOverride: _targetSelection,
+                btPreflightRunner:
+                    (source, outputDir, relativeFile, infoHash, target) async =>
+                        _preflight(),
+                btTaskStatusRunner: (source, infoHash, target) async =>
+                    const Cloud115BtTaskStatus(
+                      state: 'not_found',
+                      infoHash: '0123456789012345678901234567890123456789',
+                      statusText: '',
+                      targetFolderId: '',
+                    ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _openAdvanced(tester);
+      await _tapVisible(tester, '检查最新有效种子');
+      await tester.pumpAndSettle();
+      await _tapVisible(tester, '查询 BT 任务');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('任务列表未找到'), findsWidgets);
+      expect(find.textContaining('不一致'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      store.dispose();
+    },
+  );
+
+  testWidgets(
+    'resident 115 save directory picker works without expanding advanced options',
+    (tester) async {
+      final source = _cookieSource();
+      final store = _store();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: EhSubscriptionPanel(
+                storeOverride: store,
+                btSourcesOverride: [source],
+                btBatchPreferencesLoader: () async =>
+                    Cloud115BtBatchSelectionPreferences(
+                      sourceId: 'cookie-source',
+                      target: _targetSelection,
+                    ),
+                btBatchPreferencesSaver: (sourceId, target, mode) async {},
+                btFolderListRunner: (source, parentId) async => const [],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('115 保存目录'), findsOneWidget);
+      expect(find.textContaining('/漫画/EH订阅（ID 12345）'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('eh115-resident-target-picker')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('选择 115 目标目录'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+      store.dispose();
+    },
+  );
+
+  testWidgets(
+    'settings scroll storage does not collide with EH panel expansion or batch report tiles',
+    (tester) async {
+      final store = EhSubscriptionStore.forTest(
+        rules: const {'out_dir': r'C:\isolated\eh'},
+        collectRunner: (_) async => '{"stage":"done","saved":1}',
+        checkedManifestLoader: (_) async => jsonEncode({
+          'status': 'ready',
+          'entries': [_checkedEntryJson()],
+        }),
+        torrentDirectoryLoader: (_) async => jsonEncode({
+          'status': 'ready',
+          'entries': [_checkedEntryJson()],
+        }),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PageStorage(
+              bucket: PageStorageBucket(),
+              child: ListView(
+                key: const PageStorageKey<String>('compact-settings'),
+                children: [
+                  EhSubscriptionPanel(
+                    storeOverride: store,
+                    btSourcesOverride: [_cookieSource()],
+                    btBatchPreferencesLoader: () async =>
+                        Cloud115BtBatchSelectionPreferences(
+                          sourceId: 'cookie-source',
+                          target: _targetSelection,
+                        ),
+                    btBatchRunner:
+                        (source, entries, target, cleanupAfterSubmit) async =>
+                            Cloud115BtBatchReport(
+                              results: [
+                                Cloud115BtBatchItemResult(
+                                  relativeFile: 'one.torrent',
+                                  infoHash: entries.single.item.infohash,
+                                  state: 'submitted',
+                                ),
+                              ],
+                              stopped: false,
+                            ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.drag(find.byType(ListView), const Offset(0, -350));
+      await tester.pumpAndSettle();
+      final advanced = find.byKey(
+        const PageStorageKey<String>('eh-advanced-options'),
+      );
+      await tester.ensureVisible(advanced);
+      await tester.tap(advanced);
+      await tester.pumpAndSettle();
+      final run = find.byKey(const ValueKey('eh-full-workflow-run'));
+      await tester.ensureVisible(run);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(run);
+      await tester.pumpAndSettle();
+      await tester.tap(run);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(find.text('确认开始批次').last);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('批次结果'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      store.dispose();
+    },
+  );
+
   test(
     'BT entry does not reconnect, refresh, or mutate a Cookie source',
     () async {
@@ -780,7 +936,7 @@ Future<void> _tapVisible(WidgetTester tester, String label) async {
 }
 
 Future<void> _openAdvanced(WidgetTester tester) async {
-  final tile = find.byKey(const ValueKey('eh-advanced-options'));
+  final tile = find.byKey(const PageStorageKey<String>('eh-advanced-options'));
   expect(tile, findsOneWidget);
   if (find.byKey(const ValueKey('eh115-bt-batch-run')).evaluate().isNotEmpty) {
     return;

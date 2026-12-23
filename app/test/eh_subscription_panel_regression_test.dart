@@ -81,6 +81,11 @@ void main() {
         findsOneWidget,
       );
       expect(find.byKey(const ValueKey('eh-download-mode')), findsOneWidget);
+      expect(find.text('115 保存目录'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('eh115-resident-target-picker')),
+        findsOneWidget,
+      );
       expect(find.text('搜索语法'), findsNothing);
       expect(
         tester

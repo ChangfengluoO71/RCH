@@ -201,6 +201,7 @@ class RemoteScanCoordinator {
     _sessionSubscription = (sessionHub ?? remoteSessionSuccessHub).events
         .listen((event) {
           if (!_automaticEnabled() ||
+              _suppressedSessionAutoStart.contains(event.source.id) ||
               _deferredRootListings.contains(event.source.id)) {
             return;
           }
@@ -257,6 +258,9 @@ class RemoteScanCoordinator {
   Future<int> Function(String sourceId)? debugCoverRevisionReader;
   Future<void> Function(String sourceId)? debugCoverAggregateRefresh;
   final Set<String> _deferredRootListings = {};
+
+  /// 启动预热建立的会话只通知 Rust（唤醒封面/恢复会话），不触发自动扫描。
+  final Set<String> _suppressedSessionAutoStart = {};
   final Map<String, Timer> _progressTimers = {};
   final Set<String> _progressPollInFlight = {};
   final Map<String, LongTaskLease> _longTaskLeases = {};
@@ -414,56 +418,64 @@ class RemoteScanCoordinator {
   Future<void> warmUpSessions(Iterable<BookSource> sources) async {
     final candidates = sources.where(_hasStoredCredentials).toList();
     if (candidates.isEmpty) return;
-    await _taskRegistry.run<void>(
-      kind: 'remote_session_warmup',
-      label: '预热远程书源会话',
-      phase: '准备会话',
-      action: (lease) async {
-        var connected = 0;
-        final failures = <String>[];
-        for (var index = 0; index < candidates.length; index++) {
-          final source = candidates[index];
-          lease.update(phase: '连接已保存的书源会话 ${index + 1}/${candidates.length}');
-          try {
-            final session = await remoteSessionFor(source);
-            if (session != null) {
-              await rust.notifySourceSessionReady(
-                sourceId: source.id,
-                session: session,
+    final suppressedIds = candidates.map((source) => source.id).toSet();
+    _suppressedSessionAutoStart.addAll(suppressedIds);
+    try {
+      await _taskRegistry.run<void>(
+        kind: 'remote_session_warmup',
+        label: '预热远程书源会话',
+        phase: '准备会话',
+        action: (lease) async {
+          var connected = 0;
+          final failures = <String>[];
+          for (var index = 0; index < candidates.length; index++) {
+            final source = candidates[index];
+            lease.update(phase: '连接已保存的书源会话 ${index + 1}/${candidates.length}');
+            try {
+              final session = await remoteSessionFor(source);
+              if (session != null) {
+                await rust.notifySourceSessionReady(
+                  sourceId: source.id,
+                  session: session,
+                );
+                connected += 1;
+              }
+            } catch (error) {
+              // 2026-09-22：过去这里只把 "type:id" 收进 failures，**却从没写进日志** ✗，
+              // 于是 `startup_session_warmup connected=1 failed=2` 只说"有两个源连不上"，
+              // 不说**是哪两个、为什么** —— WebDAV 封面全部停在 pending 时无从判读。
+              // 现在逐源落一条**安全**诊断：只记类型、短 id 与错误类别，不含凭据 / URL / provider 原文。
+              final errorClass = _safeSessionErrorClass(error);
+              failures.add('${source.type}:$errorClass');
+              await appendScanDiag(
+                'session_warmup_fail type=${source.type} '
+                'src=${_shortSourceId(source.id)} class=$errorClass '
+                // kind/msg_len 是**绝对安全**的两个字段：只有类型名与长度，
+                // 既不含消息内容，也不含 URL / 凭据 / provider 原文（见 logging-guidelines 红线）。
+                'kind=${error.runtimeType} msg_len=${error.toString().length}',
               );
-              connected += 1;
+              debugPrint(
+                '[RemoteScanCoordinator] session warm-up failed: $error',
+              );
+              continue;
             }
-          } catch (error) {
-            // 2026-09-22：过去这里只把 "type:id" 收进 failures，**却从没写进日志** ✗，
-            // 于是 `startup_session_warmup connected=1 failed=2` 只说"有两个源连不上"，
-            // 不说**是哪两个、为什么** —— WebDAV 封面全部停在 pending 时无从判读。
-            // 现在逐源落一条**安全**诊断：只记类型、短 id 与错误类别，不含凭据 / URL / provider 原文。
-            final errorClass = _safeSessionErrorClass(error);
-            failures.add('${source.type}:$errorClass');
             await appendScanDiag(
-              'session_warmup_fail type=${source.type} '
-              'src=${_shortSourceId(source.id)} class=$errorClass '
-              // kind/msg_len 是**绝对安全**的两个字段：只有类型名与长度，
-              // 既不含消息内容，也不含 URL / 凭据 / provider 原文（见 logging-guidelines 红线）。
-              'kind=${error.runtimeType} msg_len=${error.toString().length}',
+              'session_warmup_ok type=${source.type} '
+              'src=${_shortSourceId(source.id)}',
             );
-            debugPrint(
-              '[RemoteScanCoordinator] session warm-up failed: $error',
-            );
-            continue;
           }
           await appendScanDiag(
-            'session_warmup_ok type=${source.type} '
-            'src=${_shortSourceId(source.id)}',
+            'startup_session_warmup candidates=${candidates.length} '
+            'connected=$connected failed=${failures.length}'
+            '${failures.isEmpty ? '' : ' fails=${failures.join(',')}'}',
           );
-        }
-        await appendScanDiag(
-          'startup_session_warmup candidates=${candidates.length} '
-          'connected=$connected failed=${failures.length}'
-          '${failures.isEmpty ? '' : ' fails=${failures.join(',')}'}',
-        );
-      },
-    );
+        },
+      );
+    } finally {
+      // session 事件走广播流异步派发；等它派发完再撤掉抑制标记。
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      _suppressedSessionAutoStart.removeAll(suppressedIds);
+    }
   }
 
   Future<RemoteScanStatus> ensureForSession(

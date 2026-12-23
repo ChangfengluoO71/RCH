@@ -624,7 +624,8 @@ pub async fn eh_collect(
         let _collection_lock = eh::try_acquire_collection_lock(Path::new(&path))?
             .ok_or_else(|| "同一 EH 配置已有另一个 RCH 进程在收集".to_string())?;
         eh::validate_daily_collection_start(Path::new(&path), &date, &source)?;
-        let progress = eh::collect(&rules, false)?;
+        let scan_state_path = Path::new(&path).with_file_name("eh_scan_state.json");
+        let progress = eh::collect_with_state(&rules, false, Some(&scan_state_path))?;
         serde_json::to_string(&progress).map_err(|e| format!("进度序列化失败：{e}"))
     })
     .await

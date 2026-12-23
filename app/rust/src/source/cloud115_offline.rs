@@ -11,8 +11,13 @@ use std::time::SystemTime;
 
 const BT_TORRENT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const BT_FOLDER_PAGE_BUDGET: i64 = 10;
-const BT_TASK_PAGE_BUDGET: u64 = 10;
-const BT_TASK_PAGE_SIZE: u64 = 30;
+// 真实账号实测任务列表 2467 项（100 条/页 = 25 页）：10 页上限会让每次
+// 未命中查询/任务快照都报“超过安全查询上限”。50 页覆盖 5000 项，同时仍
+// 保留有界读取与单页不一致即中止的保护。
+const BT_TASK_PAGE_BUDGET: u64 = 50;
+// 115 默认每页 30 条，但接口接受更大的 page_size；100 条/页可把常见
+// 几百条历史 BT 任务压进 10 页安全预算内（真实账号实测任务列表 >300 项）。
+const BT_TASK_PAGE_SIZE: u64 = 100;
 const BT_APP_VERSION: &str = "36.2.28";
 const BT_SSP_USER_AGENT: &str =
     "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_android/36.2.28";
@@ -563,6 +568,21 @@ fn not_found_task_status(info_hash: &str) -> Cloud115BtTaskStatus {
         status_text: String::new(),
         percent_done: None,
         target_folder_id: String::new(),
+    }
+}
+
+fn unverified_destination_message(folder: Option<&str>, target_folder_id: &str) -> String {
+    match folder {
+        Some(folder) if !folder.trim().is_empty() => format!(
+            "发现同 Infohash 任务，位于其他目录（ID {}），与所选目录（ID {}）不一致。",
+            folder.trim(),
+            target_folder_id
+        ),
+        Some(_) => format!(
+            "发现同 Infohash 任务，但任务缺少目标目录信息，无法确认是否位于所选目录（ID {}）。",
+            target_folder_id
+        ),
+        None => "发现同 Infohash 任务，但其目标目录缺失或与所选目录不一致。".into(),
     }
 }
 
@@ -1198,7 +1218,7 @@ impl Cloud115WebClient {
                 match response
                     .as_ref()
                     .and_then(|value| value.get("state"))
-                    .and_then(serde_json::Value::as_bool)
+                    .and_then(|value| json_boolish(Some(value)))
                 {
                     Some(true) => (
                         "ACCEPTED".into(),
@@ -1222,7 +1242,7 @@ impl Cloud115WebClient {
                 if explicit
                     .as_ref()
                     .and_then(|value| value.get("state"))
-                    .and_then(serde_json::Value::as_bool)
+                    .and_then(|value| json_boolish(Some(value)))
                     == Some(true)
                 {
                     self.reconcile_bt_submit(&parsed.info_hash, &target_folder_id)
@@ -1336,7 +1356,13 @@ impl Cloud115WebClient {
                     complete: false,
                     pages_read,
                     error_class: Some("query_budget_exhausted".into()),
-                    message: "任务列表超过 300 项安全查询上限，未读取页面不作缺失判断".into(),
+                    message: format!(
+                        "任务列表共 {} 项（{} 页），超过安全查询上限（最多 {} 页、每页 {} 项）；未读取页面不作缺失判断。",
+                        page.count,
+                        page.page_count,
+                        BT_TASK_PAGE_BUDGET,
+                        BT_TASK_PAGE_SIZE
+                    ),
                     tasks: tasks.into_values().collect(),
                 });
             }
@@ -1417,6 +1443,7 @@ impl Cloud115WebClient {
         let mut expected_count = None;
         let mut expected_page_count = None;
         let mut saw_unverified_match = false;
+        let mut unverified_target_folder: Option<String> = None;
         for page_number in 1..=BT_TASK_PAGE_BUDGET {
             let query = vec![
                 ("ac", "task_lists".to_string()),
@@ -1472,18 +1499,32 @@ impl Cloud115WebClient {
                     });
                 }
                 saw_unverified_match = true;
+                if unverified_target_folder.is_none() {
+                    unverified_target_folder = Some(
+                        matched.target_folder_id.clone().unwrap_or_default(),
+                    );
+                }
             }
             if page.page_count > BT_TASK_PAGE_BUDGET {
                 return Ok(unknown_task_status(
                     info_hash,
-                    "任务列表超过安全查询上限（最多 300 项），未读取的页面仍可能有同哈希任务。",
+                    &format!(
+                        "任务列表共 {} 项（{} 页），超过安全查询上限（最多 {} 页、每页 {} 项），未读取的页面仍可能有同哈希任务。",
+                        page.count,
+                        page.page_count,
+                        BT_TASK_PAGE_BUDGET,
+                        BT_TASK_PAGE_SIZE
+                    ),
                 ));
             }
             if page_number >= page.page_count {
                 return Ok(if saw_unverified_match {
                     unknown_task_status(
                         info_hash,
-                        "发现同 Infohash 任务，但其目标目录缺失或与所选目录不一致。",
+                        &unverified_destination_message(
+                            unverified_target_folder.as_deref(),
+                            target_folder_id,
+                        ),
                     )
                 } else {
                     not_found_task_status(info_hash)
@@ -1828,25 +1869,95 @@ struct MatchedTask {
     percent_done: Option<f64>,
 }
 
+/// 115 的 JSON 字段类型并不稳定：同一字段在不同接口/版本中可能是
+/// true/false、1/0 或 "true"/"1"/"false"/"0"。按语义读取，避免把
+/// 正常响应误报成“未返回成功状态”。
+fn json_boolish(value: Option<&serde_json::Value>) -> Option<bool> {
+    match value? {
+        serde_json::Value::Bool(flag) => Some(*flag),
+        serde_json::Value::Number(number) => number.as_i64().map(|raw| raw != 0),
+        serde_json::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn json_u64ish(value: Option<&serde_json::Value>) -> Option<u64> {
+    match value? {
+        serde_json::Value::Number(number) => number.as_u64().or_else(|| {
+            number
+                .as_i64()
+                .filter(|raw| *raw >= 0)
+                .map(|raw| raw as u64)
+        }),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_shape(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<String> = map
+                .keys()
+                .map(|key| {
+                    let kind = match map.get(key) {
+                        Some(serde_json::Value::Bool(_)) => "bool",
+                        Some(serde_json::Value::Number(_)) => "number",
+                        Some(serde_json::Value::String(_)) => "string",
+                        Some(serde_json::Value::Array(_)) => "array",
+                        Some(serde_json::Value::Object(_)) => "object",
+                        _ => "null",
+                    };
+                    format!("{key}:{kind}")
+                })
+                .collect();
+            keys.sort();
+            keys.join(",")
+        }
+        _ => "non-object".to_string(),
+    }
+}
+
 fn parse_task_list_page(
     response: &serde_json::Value,
     expected_info_hash: &str,
 ) -> Result<ParsedTaskPage> {
-    if response.get("state").and_then(serde_json::Value::as_bool) != Some(true) {
-        bail!("115 离线任务列表未返回成功状态");
+    if json_boolish(response.get("state")) != Some(true) {
+        bail!(
+            "115 离线任务列表未返回成功状态（字段：{}）",
+            json_shape(response)
+        );
     }
-    let count = response
-        .get("count")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| anyhow!("115 离线任务列表缺少 count"))?;
-    let page_count = response
-        .get("page_count")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| anyhow!("115 离线任务列表缺少 page_count"))?;
-    let tasks = response
-        .get("tasks")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow!("115 离线任务列表缺少 tasks"))?;
+    let count = json_u64ish(response.get("count")).ok_or_else(|| {
+        anyhow!(
+            "115 离线任务列表缺少 count（字段：{}）",
+            json_shape(response)
+        )
+    })?;
+    let page_count = json_u64ish(response.get("page_count"))
+        .or_else(|| json_u64ish(response.get("total_page")))
+        .unwrap_or_else(|| {
+            if count == 0 {
+                1
+            } else {
+                count.div_ceil(BT_TASK_PAGE_SIZE)
+            }
+        });
+    let empty_tasks = Vec::new();
+    let tasks = match response.get("tasks") {
+        Some(serde_json::Value::Array(items)) => items,
+        Some(serde_json::Value::Null) | None if count == 0 => &empty_tasks,
+        _ => {
+            bail!(
+                "115 离线任务列表缺少 tasks（字段：{}）",
+                json_shape(response)
+            )
+        }
+    };
     if (count == 0 && (!tasks.is_empty() || page_count > 1)) || (count > 0 && page_count == 0) {
         bail!("115 离线任务列表分页信息不一致");
     }
@@ -3477,8 +3588,8 @@ mod tests {
     #[test]
     fn bt_task_snapshot_marks_over_budget_listing_partial_without_absence_claims() {
         let server = MockHttpServer::start(MockBehavior {
-            task_count_override: Some(301),
-            task_page_count_override: Some(11),
+            task_count_override: Some(5001),
+            task_page_count_override: Some(51),
             ..MockBehavior::default()
         });
         server.state.task_visible.store(true, Ordering::SeqCst);
@@ -3673,6 +3784,32 @@ mod tests {
     }
 
     #[test]
+    fn task_list_parser_accepts_semantic_bools_and_numeric_strings() {
+        let response = serde_json::json!({
+            "state": 1,
+            "count": "0",
+            "page_count": "0",
+            "tasks": null
+        });
+        let page = parse_task_list_page(&response, MOCK_INFO_HASH).unwrap();
+        assert_eq!(page.count, 0);
+        assert_eq!(page.page_count, 0);
+        assert!(page.tasks.is_empty());
+
+        let response = serde_json::json!({
+            "state": "true",
+            "count": "25",
+            "tasks": [
+                { "info_hash": MOCK_INFO_HASH, "status": 1, "percent_done": 0 }
+            ]
+        });
+        let page = parse_task_list_page(&response, MOCK_INFO_HASH).unwrap();
+        assert_eq!(page.count, 25);
+        assert_eq!(page.page_count, 1);
+        assert_eq!(page.matched_tasks.len(), 1);
+    }
+
+    #[test]
     fn task_list_waf_and_rate_limit_return_structured_statuses() {
         for (http_status, expected_state) in [(405, "WAF_BLOCKED"), (429, "RATE_LIMITED")] {
             let server = MockHttpServer::start(MockBehavior {
@@ -3790,8 +3927,8 @@ mod tests {
     #[test]
     fn preflight_does_not_scan_task_pages_before_user_confirmed_submission() {
         let server = MockHttpServer::start(MockBehavior {
-            task_count_override: Some(301),
-            task_page_count_override: Some(11),
+            task_count_override: Some(5001),
+            task_page_count_override: Some(51),
             ..MockBehavior::default()
         });
         let dir = TestTorrentDir::new();
@@ -3814,8 +3951,8 @@ mod tests {
     #[test]
     fn upload_recovery_does_not_scan_task_list() {
         let server = MockHttpServer::start(MockBehavior {
-            task_count_override: Some(301),
-            task_page_count_override: Some(11),
+            task_count_override: Some(5001),
+            task_page_count_override: Some(51),
             ..MockBehavior::default()
         });
         let dir = TestTorrentDir::new();
@@ -3910,6 +4047,11 @@ mod tests {
                 .unwrap();
             assert_eq!(status.state, "unknown");
             assert_ne!(status.target_folder_id, "20");
+            if behavior.task_folder_id.is_some() {
+                assert!(status.status_text.contains("其他目录（ID 30）"));
+            } else {
+                assert!(status.status_text.contains("缺少目标目录信息"));
+            }
             let deleted = client.bt_delete_local_torrent_if_remote_task_found(
                 &dir.path(),
                 "one.torrent",

@@ -166,6 +166,8 @@ void main() {
           store.dailyAutomation.lastRun?.cloudStage.message,
           contains('unknown item'),
         );
+        expect(outcome.error, isNull);
+        expect(store.dailyAutomation.lastRun?.error, isNull);
       },
     );
 
@@ -454,7 +456,7 @@ void main() {
         tester.getTopLeft(find.byKey(const ValueKey('eh-seed-handoff'))).dy,
         lessThan(
           tester
-              .getTopLeft(find.byKey(const ValueKey('eh-advanced-options')))
+              .getTopLeft(find.byKey(const PageStorageKey<String>('eh-advanced-options')))
               .dy,
         ),
       );

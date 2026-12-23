@@ -72,9 +72,10 @@ pub(crate) fn publish_staged_pending_represented(count: u64) {
 /// 已知语义边界（方案 B 的取舍，已记录于报告）：若字节在**无** revision 变化时消失
 /// （例如系统清理缓存目录），`available_books` 会保持上次结果，直到
 /// ① 下一次 durable cover 变化（revision 前进）或 ② 缓存根变更。
-static AVAILABILITY_MEMO: OnceLock<Mutex<HashMap<String, (i64, String, u64)>>> = OnceLock::new();
+static AVAILABILITY_MEMO: OnceLock<Mutex<HashMap<String, (i64, String, u64, u64)>>> =
+    OnceLock::new();
 
-fn availability_memo() -> &'static Mutex<HashMap<String, (i64, String, u64)>> {
+fn availability_memo() -> &'static Mutex<HashMap<String, (i64, String, u64, u64)>> {
     AVAILABILITY_MEMO.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -83,16 +84,29 @@ fn availability_memo() -> &'static Mutex<HashMap<String, (i64, String, u64)>> {
 /// 只读缓存/文件系统：无 DB mutation、无 revision bump、无 wake、无 session/provider。
 pub(crate) fn apply_cover_availability(status: &mut RemoteScanStatusDto) {
     let inputs = INPUTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    // 命中条件：同一 source + 同一 revision + 同一缓存根 ⇒ 不触文件系统。
+    // 命中条件：同一 source + 同一 revision + 同一缓存根 + 同一 ready 集合签名
+    // （浅扫不 bump revision 时，running 的 0 ready 与 terminal 的 ready 集合会
+    // 共用 revision；签名变化必须让 memo 失效，否则会出现“可用 0 / 等待 284”）。
     let cache_root = crate::cache::cache_root().to_string_lossy().to_string();
     let revision = status.view_revision;
+
+    let ready_signature = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        inputs.ready.len().hash(&mut hasher);
+        for identity in &inputs.ready {
+            identity.hash(&mut hasher);
+        }
+        hasher.finish()
+    };
     let cached = availability_memo()
         .lock()
         .ok()
         .and_then(|guard| guard.get(&status.source_id).cloned())
-        .filter(|(rev, root, _)| *rev == revision && *root == cache_root)
-        .map(|(_, _, available)| available);
-
+        .filter(|(rev, root, sig, _)| {
+            *rev == revision && *root == cache_root && *sig == ready_signature
+        })
+        .map(|(_, _, _, available)| available);
     let available = match cached {
         Some(available) => available,
         None => {
@@ -109,7 +123,10 @@ pub(crate) fn apply_cover_availability(status: &mut RemoteScanStatusDto) {
                 }
             }
             if let Ok(mut guard) = availability_memo().lock() {
-                guard.insert(status.source_id.clone(), (revision, cache_root, counted));
+                guard.insert(
+                    status.source_id.clone(),
+                    (revision, cache_root, ready_signature, counted),
+                );
             }
             counted
         }

@@ -146,6 +146,16 @@ class WebtoonNavigationModel {
       _viewportPage = 0;
       return;
     }
+    final page = pageAt(offset: offset, viewportExtent: viewportExtent);
+    _viewportPage = page;
+    if (!isScrolling && _pendingTarget == null) {
+      _stablePage = page;
+    }
+  }
+
+  /// 给定滚动偏移与视口高度时，视口中心落在哪一页；不改变模型状态。
+  int pageAt({required double offset, required double viewportExtent}) {
+    if (_pageCount == 0) return 0;
     final center =
         (offset.isFinite ? offset : 0) +
         (viewportExtent.isFinite && viewportExtent > 0
@@ -160,10 +170,7 @@ class WebtoonNavigationModel {
         break;
       }
     }
-    _viewportPage = page;
-    if (!isScrolling && _pendingTarget == null) {
-      _stablePage = page;
-    }
+    return page;
   }
 
   /// Marks a programmatic animation as complete.  A generation mismatch is a

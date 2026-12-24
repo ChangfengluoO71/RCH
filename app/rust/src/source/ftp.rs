@@ -16,6 +16,8 @@ use suppaftp::FtpStream;
 /// FTP 客户端：控制连接串行复用（FTP 协议不支持并发命令）。
 pub struct FtpClient {
     ftp: Mutex<FtpStream>,
+    /// 单连接上的优先级锁：前台读页永远排在预取/封面等待者前面，后台等待可取消。
+    read_priority: super::gate::PriorityLock,
     endpoint: String,
     root: String,
 }
@@ -53,6 +55,7 @@ impl FtpClient {
         }
         Ok(FtpClient {
             ftp: Mutex::new(ftp),
+            read_priority: super::gate::PriorityLock::new(),
             endpoint: format!("ftp://{address}"),
             root,
         })
@@ -113,10 +116,31 @@ impl FtpClient {
         if buf.is_empty() {
             return Ok(0);
         }
+        if super::gate::current_request_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "prefetch request cancelled",
+            ));
+        }
+        let _priority_guard = self.read_priority.acquire_current().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "prefetch request cancelled")
+        })?;
+        if super::gate::current_request_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "prefetch request cancelled",
+            ));
+        }
         let mut ftp = self
             .ftp
             .lock()
             .map_err(|_| std::io::Error::other("FTP 控制连接已失效"))?;
+        if super::gate::current_request_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "prefetch request cancelled",
+            ));
+        }
         ftp.resume_transfer(offset as usize)
             .map_err(|e| std::io::Error::other(format!("FTP REST 失败: {e}")))?;
         let mut stream = ftp

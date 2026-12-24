@@ -161,6 +161,7 @@ class _FakeReaderPageServices extends ReaderPageServices {
   final _FakeReaderPageClock clock = _FakeReaderPageClock();
   final Map<String, int> calls = <String, int>{};
   final List<int?> recordedPages = <int?>[];
+  final List<String> timeline = <String>[];
   final List<bool> leaseReleaseCandidates = <bool>[];
   final List<String> timingStages = <String>[];
   final List<({int anchor, int direction, int streak, int? targetWidth})>
@@ -273,6 +274,7 @@ class _FakeReaderPageServices extends ReaderPageServices {
   }) async {
     _hit('recordRead');
     recordedPages.add(page);
+    timeline.add('record:$page');
   }
 
   @override
@@ -299,6 +301,7 @@ class _FakeReaderPageServices extends ReaderPageServices {
     int? targetWidth,
   }) async {
     _hit('bookPage');
+    timeline.add('bookPage:$index');
     if (holdPageLoads.contains(index)) {
       return pendingPageLoads
           .putIfAbsent(index, Completer<Uint8List>.new)
@@ -316,6 +319,7 @@ class _FakeReaderPageServices extends ReaderPageServices {
     int? targetWidth,
   }) async {
     _hit('bookSetPrefetchPlan');
+    timeline.add('plan:$anchor');
     prefetchPlans.add(
       (
         anchor: anchor,
@@ -1708,7 +1712,8 @@ void main() {
       hiddenMaxExtent,
       closeTo(visibleMaxExtent - (hiddenViewport - visibleViewport), 2),
     );
-    expect(services.count('recordRead'), 1);
+    // 用户滚动稳定后会提交一次最终页码（打开时的 readCount 之外）。
+    expect(services.count('recordRead'), 2);
 
     final hiddenScrollTarget = (controller.offset + 120).clamp(
       controller.position.minScrollExtent,
@@ -1729,7 +1734,8 @@ void main() {
       closeTo(movedHiddenAnchorY, 1),
     );
     expect(controller.position.maxScrollExtent, closeTo(visibleMaxExtent, 2));
-    expect(services.count('recordRead'), 1);
+    // 程序化 jumpTo 调整锚点不是用户滚动，不再额外写进度。
+    expect(services.count('recordRead'), 2);
 
     controller.jumpTo(controller.position.minScrollExtent);
     await tester.pump();
@@ -1764,7 +1770,7 @@ void main() {
       controller.offset,
       closeTo(controller.position.maxScrollExtent, 0.5),
     );
-    expect(services.count('recordRead'), 1);
+    expect(services.count('recordRead'), 2);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
@@ -2619,6 +2625,10 @@ void main() {
     expect(services.prefetchPlans.last.anchor, 1);
     expect(services.prefetchPlans.last.direction, 1);
     expect(services.prefetchPlans.last.streak, 1);
+    final firstPlanAt = services.timeline.indexOf('plan:1');
+    final firstPageAt = services.timeline.indexOf('bookPage:1');
+    expect(firstPlanAt, greaterThanOrEqualTo(0));
+    expect(firstPageAt, greaterThan(firstPlanAt));
 
     await tester.tap(find.byIcon(Icons.chevron_right));
     await tester.pump(const Duration(milliseconds: 300));
@@ -4349,4 +4359,56 @@ void main() {
       expect(adapterSource, contains('rust_cache.deleteRawPackage('));
     },
   );
+  testWidgets(
+    'webtoon user scroll commits stable page after debounce and flushes on dispose',
+    (tester) async {
+      late Uint8List pngBytes;
+      await tester.runAsync(() async {
+        pngBytes = await _fakePng();
+      });
+      final services = await _mountReaderFixture(
+        tester,
+        pngBytes: pngBytes,
+        fixture: 'webtoon-scroll-progress',
+        pageCount: 12,
+        readMode: ReadMode.webtoon,
+        initialPage: 1,
+        skipFrontCover: false,
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump();
+      expect(services.recordedPages, <int?>[null]);
+      final initialReads = services.count('recordRead');
+
+      final listFinder = find.byType(ListView).first;
+      await tester.drag(listFinder, const Offset(0, -500));
+      await tester.pump(const Duration(milliseconds: 100));
+      // 滚动刚结束时只登记防抖，不写中间页码。
+      expect(services.count('recordRead'), initialReads);
+      final firstStablePage = _readerPageIndex(tester, 12);
+      expect(firstStablePage, greaterThan(1));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(services.count('recordRead'), initialReads + 1);
+      expect(services.recordedPages.last, firstStablePage);
+
+      final listBefore = tester.widget<ListView>(listFinder);
+      final dragOffsetBefore = listBefore.controller!.offset;
+      await tester.drag(listFinder, const Offset(0, -500));
+      await tester.pump(const Duration(milliseconds: 100));
+      final dragOffsetAfter = listBefore.controller!.offset;
+      final secondPage = _readerPageIndex(tester, 12);
+      expect(
+        secondPage,
+        isNot(firstStablePage),
+        reason: 'offset $dragOffsetBefore -> $dragOffsetAfter',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(services.count('recordRead'), initialReads + 2);
+      expect(services.recordedPages.last, secondPage);
+    },
+  );
+
 }

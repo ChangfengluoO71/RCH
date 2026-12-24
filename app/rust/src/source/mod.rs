@@ -81,6 +81,12 @@ pub trait ByteSource: Send + Sync {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mut filled = 0usize;
         while filled < buf.len() {
+            if gate::current_request_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "prefetch request cancelled",
+                ));
+            }
             let n = self.read_at(offset + filled as u64, &mut buf[filled..])?;
             if n == 0 {
                 return Err(io::Error::new(
@@ -344,6 +350,12 @@ impl<S: ByteSource> SourceReader<S> {
 
     /// 一次底层取数（含 P0 埋点）。
     fn fetch(&self, size: u64, requested: usize) -> std::io::Result<Vec<u8>> {
+        if gate::current_request_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "prefetch request cancelled",
+            ));
+        }
         let mut data = vec![0u8; size as usize];
         // P0 埋点：每次窗口未命中 = 对远程源 1 个 Range 请求。这是
         // "每页 Range 次数" 的权威来源。

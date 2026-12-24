@@ -1182,7 +1182,10 @@ const WEB_RANGE_REQUESTS_PER_SEC: f64 = 4.0;
 const WEB_RANGE_BURST: f64 = 6.0;
 /// **独立于速率**的在途并发上限：真实同时打开多少个 CDN 请求。
 const WEB_RANGE_MAX_IN_FLIGHT: usize = 2;
+/// 阅读通道的后台在途上限：最多占 1 个 CDN 连接，另一个永远留给前台翻页。
+const WEB_RANGE_BACKGROUND_MAX_IN_FLIGHT: usize = 1;
 /// 等待超过该毫秒数即提升有效优先级，保证后台不会被前台永久饿死。
+/// 阅读 CDN 门同时开启 `strict_foreground`：有前台排队时后台提升不能抢到前面。
 const WEB_RANGE_AGING_MS: u64 = 1_000;
 
 fn env_f64(name: &str, fallback: f64) -> f64 {
@@ -1207,6 +1210,11 @@ fn cdn_range_gate_limit() -> super::GateLimit {
         burst: env_f64("RCH_CDN_BURST", WEB_RANGE_BURST),
         max_in_flight: env_usize("RCH_CDN_MAX_INFLIGHT", WEB_RANGE_MAX_IN_FLIGHT).max(1),
         aging_ms: WEB_RANGE_AGING_MS,
+        background_max_in_flight: env_usize(
+            "RCH_CDN_BG_MAX_INFLIGHT",
+            WEB_RANGE_BACKGROUND_MAX_IN_FLIGHT,
+        ),
+        strict_foreground: true,
     }
 }
 

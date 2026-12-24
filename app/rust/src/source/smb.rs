@@ -18,6 +18,8 @@ struct SmbSession {
 pub struct SmbClient {
     runtime: Arc<tokio::runtime::Runtime>,
     session: Arc<tokio::sync::Mutex<SmbSession>>,
+    /// 打开句柄的会话锁按优先级排队，后台打开/读取不抢当前页。
+    open_priority: super::gate::PriorityLock,
     share: String,
     root_path: String,
     endpoint: String,
@@ -81,6 +83,7 @@ impl SmbClient {
         Ok(Self {
             runtime,
             session: Arc::new(tokio::sync::Mutex::new(session)),
+            open_priority: super::gate::PriorityLock::new(),
             share,
             root_path,
             endpoint,
@@ -238,6 +241,13 @@ impl SmbClient {
 
     /// Open a share-relative file for concurrent positioned reads.
     pub fn open_file(&self, path: &str) -> Result<SmbFile> {
+        if super::gate::current_request_cancelled() {
+            return Err(anyhow!("prefetch request cancelled"));
+        }
+        let _priority_guard = self
+            .open_priority
+            .acquire_current()
+            .map_err(|_| anyhow!("prefetch request cancelled"))?;
         let (path, _) = resolve_share_path(path, &self.share, &self.root_path)?;
         let path = normalize_file_path(&path)?;
         let session = Arc::clone(&self.session);
@@ -322,6 +332,12 @@ impl ByteSource for SmbFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || offset >= self.len {
             return Ok(0);
+        }
+        if super::gate::current_request_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "prefetch request cancelled",
+            ));
         }
         let requested = buf
             .len()

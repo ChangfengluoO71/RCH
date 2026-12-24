@@ -736,6 +736,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     if (_readerAppResumed == resumed) return;
     _readerAppResumed = resumed;
     if (!resumed) {
+      _flushPendingReadProgress();
       _invalidateReaderPointers();
       return;
     }
@@ -892,6 +893,13 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   );
   int _webtoonScrollGeneration = 0;
 
+  /// 阅读进度唯一提交入口：条漫稳定页防抖，离开/切后台强制 flush。
+  Timer? _progressCommitTimer;
+  int? _pendingProgressPage;
+  int? _lastCommittedProgressPage;
+  int? _programmaticViewTarget;
+  String? _lastPrefetchPlanSignature;
+
   /// 条漫滚动锚点守护:视口上方的页由占位高度收敛成真实高度时,等量补偿滚动偏移,
   /// 否则 SliverList 只保持像素偏移 ⇒ 可见内容被整体推走("划着划着突然跳回好几页前")。
   final WebtoonAnchorKeeper _webtoonAnchor = WebtoonAnchorKeeper();
@@ -899,6 +907,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
 
   /// 条漫程序化滚动(底部按钮/键盘)进行中:期间不做锚点补偿,避免与滚动动画互相拉扯。
   bool _webtoonProgrammaticScroll = false;
+  bool _webtoonUserScrollActive = false;
 
   /// 保留显式远跳目标，直到其首帧布局完成，避免布局期间把预取窗口移回列表起点。
   int? _webtoonLoadTarget;
@@ -952,8 +961,10 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
 
   /// 重建 PageController(书打开后、阅读设置变更后调用),保证初始视口与 _page 一致。
   void _recreatePageCtrl() {
+    _programmaticViewTarget = null;
     _webtoonScrollGeneration++;
     _webtoonProgrammaticScroll = false;
+    _webtoonUserScrollActive = false;
     _webtoonLoadTarget = _mode == ReadMode.webtoon && !_bytes.containsKey(_page)
         ? _page
         : null;
@@ -1210,10 +1221,17 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     _endPrompted = false;
     _webtoonScrollGeneration++;
     _webtoonProgrammaticScroll = false;
+    _webtoonUserScrollActive = false;
     _webtoonLoadTarget = null;
     _webtoonPendingAttachPage = null;
     _prefetchDirection = 0;
     _prefetchStreak = 0;
+    _progressCommitTimer?.cancel();
+    _progressCommitTimer = null;
+    _pendingProgressPage = null;
+    _lastCommittedProgressPage = null;
+    _programmaticViewTarget = null;
+    _lastPrefetchPlanSignature = null;
     final source = widget.source;
     final strategy = _services.settings.bookOpenStrategy;
     final oldBook = _book;
@@ -1936,6 +1954,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     if (_bytes.containsKey(page) &&
         _loadedSourceWidths.containsKey(page) &&
         _loadedSourceWidths[page] == targetWidth) {
+      if (_isFocusedPageLoad(page)) _pushPrefetchPlan(page);
       return;
     }
     if (_bytes.containsKey(page)) {
@@ -1947,7 +1966,10 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     }
     final existing = _pageLoads[page];
     if (existing?.status == _PageLoadStatus.loading) {
-      if (_isFocusedPageLoad(page)) _promotePrefetchPage(page, book, existing!);
+      if (_isFocusedPageLoad(page)) {
+        _pushPrefetchPlan(page);
+        _promotePrefetchPage(page, book, existing!);
+      }
       return;
     }
     if (existing != null) return;
@@ -2212,6 +2234,9 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     try {
       final split = _isSplitSourcePage(page);
       final targetWidth = _renderWidthPixelsForDisplay(split: split);
+      // 预取计划在真正发出前台页请求的这一刻才上报；Rust 侧再延迟 150ms
+      // 启动邻居预取，保证目标页永远是本次导航的第一个远端请求。
+      if (!prefetch) _pushPrefetchPlan(page);
       final original = prefetch
           ? await _services.bookPagePrefetch(
               handle: handle,
@@ -2476,7 +2501,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   bool _isDual() => pairOf(_page).$2 != null;
 
   // ---- 翻页 ----
-  /// 将用户翻页/跳转趋势报告给 Rust 预取调度；同页重复报告去重。
+  /// 只更新翻页趋势；预取计划等前台目标页真正发出请求时才上报。
   void _reportPrefetchTrend(int oldPage, int newPage, {required bool jump}) {
     if (oldPage == newPage) return;
     final dir = newPage > oldPage ? 1 : -1;
@@ -2489,22 +2514,92 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
       _prefetchDirection = dir;
       _prefetchStreak = 1;
     }
+  }
+
+  void _pushPrefetchPlan(int page) {
     final book = _book;
     if (book == null) return;
     final width = _renderWidthPixelsForDisplay(
-      split: _isSplitSourcePage(newPage),
+      split: _isSplitSourcePage(page),
     );
+    final signature =
+        '${book.handle}|$page|$_prefetchDirection|$_prefetchStreak|${width ?? 0}';
+    if (signature == _lastPrefetchPlanSignature) return;
+    _lastPrefetchPlanSignature = signature;
     unawaited(
       _services
           .bookSetPrefetchPlan(
             handle: book.handle,
-            anchor: newPage,
+            anchor: page,
             direction: _prefetchDirection,
             streak: _prefetchStreak,
             targetWidth: width,
           )
           .catchError((_) {}),
     );
+  }
+
+  void _writeReadProgress(int page) {
+    final source = widget.source;
+    if (source == null) return;
+    _lastCommittedProgressPage = page;
+    unawaited(
+      _services.recordRead(
+        source: source,
+        path: widget.path,
+        title: widget.title,
+        page: page,
+      ),
+    );
+  }
+
+  void _commitReadProgressNow(int page) {
+    _progressCommitTimer?.cancel();
+    _progressCommitTimer = null;
+    _pendingProgressPage = null;
+    if (_lastCommittedProgressPage == page) return;
+    _writeReadProgress(page);
+  }
+
+  void _scheduleWebtoonProgressCommit(int page) {
+    if (_lastCommittedProgressPage == page && _pendingProgressPage == null) {
+      return;
+    }
+    _pendingProgressPage = page;
+    _progressCommitTimer?.cancel();
+    _progressCommitTimer = Timer(const Duration(milliseconds: 450), () {
+      _progressCommitTimer = null;
+      final pending = _pendingProgressPage;
+      _pendingProgressPage = null;
+      if (pending != null && pending != _lastCommittedProgressPage) {
+        _writeReadProgress(pending);
+      }
+    });
+  }
+
+  void _flushPendingReadProgress({bool commitCurrentPage = false}) {
+    _progressCommitTimer?.cancel();
+    _progressCommitTimer = null;
+    final pending = _pendingProgressPage;
+    _pendingProgressPage = null;
+    if (pending != null) {
+      if (pending != _lastCommittedProgressPage) _writeReadProgress(pending);
+      return;
+    }
+    if (!commitCurrentPage ||
+        _mode != ReadMode.webtoon ||
+        _lastCommittedProgressPage == null ||
+        _book == null) {
+      return;
+    }
+    // 用户在惯性滚动尚未 settle 时直接返回：提交当前视口/目标页。
+    final current =
+        _webtoonNavigation.pendingTarget ??
+        _webtoonNavigation.viewportPage ??
+        _page;
+    if (current != _lastCommittedProgressPage) {
+      _writeReadProgress(current);
+    }
   }
 
   /// 前进一屏。**在已经到达阅读顺序末端时继续前进**才提示"要不要再随机一本"
@@ -2571,6 +2666,16 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     });
   }
 
+  double _webtoonCenteredOffset(WebtoonNavigationIntent intent) {
+    final position = _webtoonCtrl.position;
+    final top = _webtoonNavigation.offsetForIntent(intent);
+    final height = _webtoonNavigation.heightFor(intent.targetPage);
+    final centered = top + height / 2 - position.viewportDimension / 2;
+    return centered
+        .clamp(position.minScrollExtent, position.maxScrollExtent)
+        .toDouble();
+  }
+
   void _scrollWebtoonToPage(int page) {
     final generation = ++_webtoonScrollGeneration;
     _webtoonProgrammaticScroll = false;
@@ -2591,7 +2696,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     _webtoonProgrammaticScroll = true;
     _ensureWebtoonWindow(intent.targetPage);
     _pumpPageLoadQueue();
-    final targetOffset = _webtoonNavigation.offsetForIntent(intent);
+    final targetOffset = _webtoonCenteredOffset(intent);
     if ((_webtoonCtrl.offset - targetOffset).abs() < 0.5) {
       _webtoonNavigation.completeProgrammatic(intent);
       _webtoonProgrammaticScroll = false;
@@ -2634,7 +2739,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         _webtoonProgrammaticScroll = true;
         _webtoonCtrl
             .animateTo(
-              _webtoonNavigation.offsetForIntent(intent),
+              _webtoonCenteredOffset(intent),
               duration: const Duration(milliseconds: 220),
               curve: Curves.easeOut,
             )
@@ -2650,15 +2755,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         _webtoonPendingAttachPage = n;
       }
       _ensureWebtoonWindow(n);
-      final src = widget.source;
-      if (src != null) {
-        await _services.recordRead(
-          source: src,
-          path: widget.path,
-          title: widget.title,
-          page: n,
-        );
-      }
+      _commitReadProgressNow(n);
       _scheduleEndPrompt();
       return;
     }
@@ -2681,23 +2778,25 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     _photoCtrlOf(n).reset();
     _scaleStateCtrlOf(n).reset();
     _dualZoomCtrl.value = Matrix4.identity();
-    _pageCtrl?.animateToPage(
+    _programmaticViewTarget = targetView;
+    final animation = _pageCtrl?.animateToPage(
       targetView,
       duration: const Duration(milliseconds: 220),
       curve: Curves.easeOutCubic,
     );
+    if (animation != null) {
+      unawaited(
+        animation.whenComplete(() {
+          if (_programmaticViewTarget == targetView) {
+            _programmaticViewTarget = null;
+          }
+        }),
+      );
+    }
     _scheduleEndPrompt();
     _disposeDistantPhotoCtrls();
     _ensureVisiblePagedPages(n);
-    final s = widget.source;
-    if (s != null) {
-      await _services.recordRead(
-        source: s,
-        path: widget.path,
-        title: widget.title,
-        page: n,
-      );
-    }
+    _commitReadProgressNow(n);
   }
 
   // ---- 缩放(仅 +/-/0 键,无滚轮) ----
@@ -2818,6 +2917,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
       _scrollWebtoonToPage(page);
       _disposeDistantPhotoCtrls();
     } else {
+      _programmaticViewTarget = null;
       _photoCtrlOf(page).reset();
       _scaleStateCtrlOf(page).reset();
       _dualZoomCtrl.value = Matrix4.identity();
@@ -2829,17 +2929,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
       _markFirstPageReady(page);
     }
     _pumpPageLoadQueue();
-    final source = widget.source;
-    if (source != null) {
-      unawaited(
-        _services.recordRead(
-          source: source,
-          path: widget.path,
-          title: widget.title,
-          page: page,
-        ),
-      );
-    }
+    _commitReadProgressNow(page);
     _scheduleEndPrompt();
   }
 
@@ -3141,6 +3231,8 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _flushPendingReadProgress(commitCurrentPage: true);
+    _programmaticViewTarget = null;
     _paneMenuSession?.dismiss();
     _paneMenuSession = null;
     _retireOwnedReaderDialogs();
@@ -3512,6 +3604,10 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
       controller: ctrl,
       itemCount: _viewCount(),
       onPageChanged: (v) {
+        if (_programmaticViewTarget != null) {
+          if (v != _programmaticViewTarget) return;
+          _programmaticViewTarget = null;
+        }
         final p = _pageOfView(v);
         if (v == _viewIndex) return;
         _noteReaderActivity();
@@ -3527,15 +3623,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         _observeCurrentCompletion();
         _disposeDistantPhotoCtrls();
         _ensureVisiblePagedPages(p);
-        final s = widget.source;
-        if (s != null) {
-          _services.recordRead(
-            source: s,
-            path: widget.path,
-            title: widget.title,
-            page: p,
-          );
-        }
+        _commitReadProgressNow(p);
         _scheduleEndPrompt();
       },
       itemBuilder: (context, v) =>
@@ -3691,12 +3779,13 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         offset += sceneCenter.dy - position.viewportDimension / 2;
       }
     }
+    final scrolling = useTransformedViewportCenter
+        ? false
+        : position.isScrollingNotifier.value;
     _webtoonNavigation.observe(
       offset: offset,
       viewportExtent: position.viewportDimension,
-      isScrolling: useTransformedViewportCenter
-          ? false
-          : position.isScrollingNotifier.value,
+      isScrolling: scrolling,
     );
     if (useTransformedViewportCenter) _webtoonNavigation.settle();
     final p =
@@ -3749,6 +3838,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                   _webtoonNavigation.freezeUnknownHeight();
                 }
                 if (notification.dragDetails != null) {
+                  _webtoonUserScrollActive = true;
                   _webtoonNavigation.cancelPendingForUserGesture();
                   _webtoonScrollGeneration++;
                   _webtoonProgrammaticScroll = false;
@@ -3758,7 +3848,14 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                 }
               } else if (notification is ScrollEndNotification &&
                   !_webtoonProgrammaticScroll) {
+                final userScroll = _webtoonUserScrollActive;
+                _webtoonUserScrollActive = false;
+                if (!userScroll) return false;
                 _webtoonNavigation.settle();
+                final stable = _webtoonNavigation.stablePage;
+                if (!_webtoonMultiTouchLocked) {
+                  _scheduleWebtoonProgressCommit(stable);
+                }
               }
               return false;
             },

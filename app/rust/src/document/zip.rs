@@ -357,6 +357,9 @@ pub(crate) fn read_entry_bytes<S: ByteSource>(
     if entry.compressed_size == 0 || entry.compressed_size > max_bytes {
         return Ok(None);
     }
+    if crate::source::gate::current_request_cancelled() {
+        anyhow::bail!("prefetch request cancelled");
+    }
     let Ok(header) = read_exact_at(src, entry.local_header, ZIP_LFH_LEN) else {
         return Ok(None);
     };
@@ -368,6 +371,9 @@ pub(crate) fn read_entry_bytes<S: ByteSource>(
     let data_start = entry.local_header + ZIP_LFH_LEN as u64 + name_len + extra_len;
     if data_start.saturating_add(entry.compressed_size) > len {
         return Ok(None);
+    }
+    if crate::source::gate::current_request_cancelled() {
+        anyhow::bail!("prefetch request cancelled");
     }
     let Ok(raw) = read_exact_at(src, data_start, entry.compressed_size as usize) else {
         return Ok(None);
@@ -421,6 +427,9 @@ pub(crate) fn read_entry_bytes_tracked<S: ByteSource>(
     if entry.local_header >= len {
         return Ok(None);
     }
+    if crate::source::gate::current_request_cancelled() {
+        anyhow::bail!("prefetch request cancelled");
+    }
     // 1) 一次读：local header + 名字 + extra 余量 + 数据。
     let want = (ZIP_LFH_LEN as u64)
         .saturating_add(entry.name.len() as u64)
@@ -445,6 +454,9 @@ pub(crate) fn read_entry_bytes_tracked<S: ByteSource>(
     let raw = if header_len + entry.compressed_size <= window.len() as u64 {
         window[header_len as usize..(header_len + entry.compressed_size) as usize].to_vec()
     } else {
+        if crate::source::gate::current_request_cancelled() {
+            anyhow::bail!("prefetch request cancelled");
+        }
         let Ok(raw) = read_exact_at(src, data_start, entry.compressed_size as usize) else {
             return Ok(None);
         };

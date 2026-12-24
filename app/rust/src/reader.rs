@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// L1 内存缓存容量(原始页字节)。
 const CACHE_CAP: usize = 24;
@@ -18,6 +18,9 @@ const PREFETCH_RADIUS: i64 = 3;
 const PREFETCH_AHEAD_STREAK: i64 = 4;
 const REQUEST_GOVERNOR_CAPACITY: usize = 3;
 const REQUEST_GOVERNOR_QUEUE_CAPACITY: usize = 64;
+/// 预取在 plan 之后延迟启动的毫秒数：先让前台目标页真正发出请求。
+const PREFETCH_START_DELAY_MS: u64 = 150;
+const PREFETCH_DELAY_POLL_MS: u64 = 25;
 
 /// 方向/连续翻页趋势下的预取顺序（正数 = 页面索引增大）。
 fn prefetch_offsets(direction: i64, streak: u32) -> Vec<i64> {
@@ -257,6 +260,7 @@ struct PrefetchPlan {
     anchor: Option<u32>,
     direction: i64,
     streak: u32,
+    cancel: crate::source::gate::CancelSignal,
 }
 
 /// A reading session with width-specific L1/L2 caches and lazy prefetch.
@@ -380,8 +384,15 @@ impl Reader {
             span.field_str("source", "l1").end();
             return Ok(bytes);
         }
+        let cancel = self.current_prefetch_cancel();
         let bytes = self
-            .load_or_wait_guarded(index, target_width, RequestPriority::Prefetch, None)?
+            .load_or_wait_guarded_cancellable(
+                index,
+                target_width,
+                RequestPriority::Prefetch,
+                None,
+                cancel,
+            )?
             .ok_or_else(|| anyhow::anyhow!("prefetch superseded"))?;
         span.field_str("source", "load").end();
         Ok(bytes)
@@ -405,8 +416,10 @@ impl Reader {
             return;
         }
         let width = self.cache_width(target_width);
-        {
+        let (generation, cancel) = {
             let mut plan = self.prefetch_plan.lock().unwrap();
+            plan.cancel.cancel();
+            plan.cancel = crate::source::gate::CancelSignal::new();
             plan.generation = plan.generation.wrapping_add(1);
             plan.anchor = Some(anchor);
             plan.direction = if direction > 0 {
@@ -417,8 +430,35 @@ impl Reader {
                 0
             };
             plan.streak = streak.min(5);
-        }
-        self.spawn_prefetch(anchor, width);
+            (plan.generation, plan.cancel.clone())
+        };
+        // 预取不再同步 spawn：给前台目标页 150ms 的起跑窗口；plan 被替换或
+        // 前台开始取页时取消等待，避免预取先占住 provider 队列/在途名额。
+        let reader = Arc::clone(self);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(PREFETCH_START_DELAY_MS) {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(PREFETCH_DELAY_POLL_MS));
+            }
+            if cancel.is_cancelled() {
+                return;
+            }
+            if !reader.foreground_demand.lock().unwrap().is_empty() {
+                return;
+            }
+            if !reader.prefetch_plan_current(generation, anchor) {
+                return;
+            }
+            reader.spawn_prefetch(anchor, width);
+        });
+    }
+
+    fn prefetch_plan_current(&self, generation: u64, anchor: u32) -> bool {
+        let plan = self.prefetch_plan.lock().unwrap();
+        plan.generation == generation && plan.anchor == Some(anchor) && !plan.cancel.is_cancelled()
     }
 
     fn record_foreground_navigation(&self, index: u32) {
@@ -443,13 +483,18 @@ impl Reader {
             plan.streak = 0;
         }
         plan.anchor = Some(index);
+        plan.cancel.cancel();
+        plan.cancel = crate::source::gate::CancelSignal::new();
         plan.generation = plan.generation.wrapping_add(1);
     }
 
-    fn current_prefetch_plan(&self, anchor: u32) -> Option<(u64, i64, u32)> {
+    fn current_prefetch_plan(
+        &self,
+        anchor: u32,
+    ) -> Option<(u64, i64, u32, crate::source::gate::CancelSignal)> {
         let plan = self.prefetch_plan.lock().unwrap();
-        if plan.anchor == Some(anchor) {
-            Some((plan.generation, plan.direction, plan.streak))
+        if plan.anchor == Some(anchor) && !plan.cancel.is_cancelled() {
+            Some((plan.generation, plan.direction, plan.streak, plan.cancel.clone()))
         } else {
             None
         }
@@ -461,10 +506,23 @@ impl Reader {
         anchor: u32,
         key: &PageCacheKey,
     ) -> bool {
+        let plan_current = {
+            let plan = self.prefetch_plan.lock().unwrap();
+            plan.generation == generation
+                && plan.anchor == Some(anchor)
+                && !plan.cancel.is_cancelled()
+        };
+        plan_current && !self.foreground_demand.lock().unwrap().contains(key)
+    }
+
+    /// 供 Dart 显式预取携带当前 plan 的取消令牌；没有 plan 时不取消。
+    fn current_prefetch_cancel(&self) -> Option<crate::source::gate::CancelSignal> {
         let plan = self.prefetch_plan.lock().unwrap();
-        plan.generation == generation
-            && plan.anchor == Some(anchor)
-            && !self.foreground_demand.lock().unwrap().contains(key)
+        if plan.anchor.is_some() && !plan.cancel.is_cancelled() {
+            Some(plan.cancel.clone())
+        } else {
+            None
+        }
     }
 
     fn load_or_wait(
@@ -486,9 +544,23 @@ impl Reader {
         priority: RequestPriority,
         prefetch_guard: Option<(u64, u32)>,
     ) -> Result<Option<Arc<Vec<u8>>>> {
+        self.load_or_wait_guarded_cancellable(index, target_width, priority, prefetch_guard, None)
+    }
+
+    fn load_or_wait_guarded_cancellable(
+        &self,
+        index: u32,
+        target_width: Option<u32>,
+        priority: RequestPriority,
+        prefetch_guard: Option<(u64, u32)>,
+        cancel: Option<crate::source::gate::CancelSignal>,
+    ) -> Result<Option<Arc<Vec<u8>>>> {
         let target_width = self.cache_width(target_width);
         let key = (index, target_width);
         let guard_current = |key: &PageCacheKey| -> bool {
+            if cancel.as_ref().is_some_and(|signal| signal.is_cancelled()) {
+                return false;
+            }
             match prefetch_guard {
                 Some((generation, anchor)) => self.prefetch_is_current(generation, anchor, key),
                 None => true,
@@ -570,7 +642,15 @@ impl Reader {
             inflight.insert(key);
             drop(inflight);
             return self
-                .load_claimed(index, target_width, key, priority, permit, governor_enter)
+                .load_claimed(
+                    index,
+                    target_width,
+                    key,
+                    priority,
+                    permit,
+                    governor_enter,
+                    cancel,
+                )
                 .map(Some);
         }
     }
@@ -583,6 +663,7 @@ impl Reader {
         priority: RequestPriority,
         _permit: BlockingRequestPermit<'_>,
         governor_enter: Instant,
+        cancel: Option<crate::source::gate::CancelSignal>,
     ) -> Result<Arc<Vec<u8>>> {
         use crate::perf::{add, bump, observe_us, Counter};
         let span = crate::perf::Span::new("reader.load_claimed")
@@ -600,7 +681,16 @@ impl Reader {
                 note_foreground_read();
             }
             governor_wait_us = governor_enter.elapsed().as_micros() as u64;
-            crate::source::gate::with_priority(priority, || self.read_page(index, target_width))
+            match cancel.as_ref() {
+                Some(signal) => crate::source::gate::with_priority(priority, || {
+                    crate::source::gate::with_cancel_signal(signal.clone(), || {
+                        self.read_page(index, target_width)
+                    })
+                }),
+                None => crate::source::gate::with_priority(priority, || {
+                    self.read_page(index, target_width)
+                }),
+            }
         }));
         bump(Counter::PageLoads);
         if disk_hit {
@@ -678,7 +768,10 @@ impl Reader {
     }
 
     fn spawn_prefetch(self: &Arc<Self>, index: u32, target_width: Option<u32>) {
-        let Some((generation, direction, streak)) = self.current_prefetch_plan(index) else {
+        if !self.foreground_demand.lock().unwrap().is_empty() {
+            return;
+        }
+        let Some((generation, direction, streak, cancel)) = self.current_prefetch_plan(index) else {
             return;
         };
         let target_width = self.cache_width(target_width);
@@ -697,13 +790,15 @@ impl Reader {
                 continue;
             }
             let reader = Arc::clone(self);
+            let cancel = cancel.clone();
             std::thread::spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = reader.load_or_wait_guarded(
+                    let _ = reader.load_or_wait_guarded_cancellable(
                         target,
                         target_width,
                         RequestPriority::Prefetch,
                         Some((generation, index)),
+                        Some(cancel),
                     );
                 }));
                 reader.prefetch_scheduled.lock().unwrap().remove(&key);
@@ -1449,6 +1544,7 @@ mod tests {
                 anchor: Some(0),
                 direction: 1,
                 streak: 1,
+                cancel: crate::source::gate::CancelSignal::new(),
             }),
             foreground_demand: Mutex::new(HashSet::new()),
             disk_dir: disk_dir.clone(),
@@ -1507,6 +1603,7 @@ mod tests {
                 anchor: Some(3),
                 direction: 1,
                 streak: 2,
+                cancel: crate::source::gate::CancelSignal::new(),
             }),
             foreground_demand: Mutex::new(HashSet::new()),
             disk_dir: disk_dir.clone(),
@@ -1531,6 +1628,121 @@ mod tests {
             assert_eq!(plan.direction, 1);
             assert_eq!(plan.streak, 3);
         }
+        let _ = std::fs::remove_dir_all(disk_dir);
+    }
+
+    #[test]
+    fn delayed_prefetch_waits_for_foreground_page_to_finish() {
+        struct GatedDoc {
+            calls: Arc<Mutex<Vec<u32>>>,
+            started: mpsc::Sender<()>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Document for GatedDoc {
+            fn page_count(&self) -> u32 {
+                6
+            }
+            fn page_bytes(&self, index: u32) -> Result<Vec<u8>> {
+                self.calls.lock().unwrap().push(index);
+                if index == 0 {
+                    let _ = self.started.send(());
+                    let (lock, cv) = &*self.release;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                }
+                Ok(vec![index as u8; 4])
+            }
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let disk_dir = std::env::temp_dir().join(format!("rch_reader_delayed_prefetch_{nonce}"));
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let reader = Arc::new(Reader {
+            book: Box::new(GatedDoc {
+                calls: Arc::clone(&calls),
+                started: started_tx,
+                release: Arc::clone(&release),
+            }),
+            cache: Mutex::new(Lru::new(CACHE_CAP)),
+            inflight: Mutex::new(HashSet::new()),
+            prefetch_scheduled: Mutex::new(HashSet::new()),
+            inflight_done: Condvar::new(),
+            prefetch_plan: Mutex::new(PrefetchPlan::default()),
+            foreground_demand: Mutex::new(HashSet::new()),
+            disk_dir: disk_dir.clone(),
+            governor: Arc::new(BlockingRequestGovernor::new(3, 8)),
+        });
+
+        reader.plan_prefetch(0, 1, 1, None);
+        let foreground = {
+            let reader = Arc::clone(&reader);
+            std::thread::spawn(move || reader.get_page_with_width(0, None))
+        };
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // 延迟预取窗口已过，但前台还在取目标页：邻居此时不得启动。
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(*calls.lock().unwrap(), vec![0]);
+
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        foreground.join().unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sequence = calls.lock().unwrap().clone();
+        assert_eq!(sequence.first().copied(), Some(0), "sequence={sequence:?}");
+        assert!(sequence.len() >= 2, "prefetch should run after foreground completes");
+        let _ = std::fs::remove_dir_all(disk_dir);
+    }
+
+    #[test]
+    fn new_plan_cancels_previous_prefetch_token() {
+        struct DummyDoc;
+        impl Document for DummyDoc {
+            fn page_count(&self) -> u32 {
+                4
+            }
+            fn page_bytes(&self, _index: u32) -> Result<Vec<u8>> {
+                Ok(vec![1])
+            }
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let disk_dir = std::env::temp_dir().join(format!("rch_reader_plan_cancel_{nonce}"));
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let reader = Arc::new(Reader {
+            book: Box::new(DummyDoc),
+            cache: Mutex::new(Lru::new(CACHE_CAP)),
+            inflight: Mutex::new(HashSet::new()),
+            prefetch_scheduled: Mutex::new(HashSet::new()),
+            inflight_done: Condvar::new(),
+            prefetch_plan: Mutex::new(PrefetchPlan::default()),
+            foreground_demand: Mutex::new(HashSet::new()),
+            disk_dir: disk_dir.clone(),
+            governor: Arc::new(BlockingRequestGovernor::new(3, 8)),
+        });
+        reader.plan_prefetch(0, 1, 1, None);
+        let (first_gen, first_cancel) = {
+            let plan = reader.prefetch_plan.lock().unwrap();
+            (plan.generation, plan.cancel.clone())
+        };
+        assert!(!first_cancel.is_cancelled());
+        reader.plan_prefetch(1, 1, 2, None);
+        assert!(first_cancel.is_cancelled());
+        assert!(!reader.prefetch_is_current(first_gen, 0, &(1, None)));
         let _ = std::fs::remove_dir_all(disk_dir);
     }
 

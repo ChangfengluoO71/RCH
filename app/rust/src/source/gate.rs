@@ -38,6 +38,7 @@
 //! 所以在 `read_at` 到 CDN 这段同步代码里 `tokio::sync::Notify/Semaphore` 用不了
 //! （非 async 上下文不能 `.await`）。选 `Condvar` 是模型匹配的结果，不是习惯复制。
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -75,6 +76,9 @@ thread_local! {
     /// worker），线程本地能精确表达且不改接口。
     static CURRENT_PRIORITY: std::cell::Cell<Option<RequestPriority>> =
         const { std::cell::Cell::new(None) };
+    /// 当前线程是否带着一个可取消的预取令牌（由 Reader 的预取线程设置）。
+    /// 只对通过 `with_cancel_signal` 进入的作用域生效；前台线程永远没有它。
+    static CURRENT_CANCEL: RefCell<Option<CancelSignal>> = const { RefCell::new(None) };
 }
 
 /// 本线程当前的有效优先级。
@@ -100,6 +104,30 @@ pub fn with_priority<R>(priority: RequestPriority, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// 在可取消的预取作用域内执行 `f`；退出（含 panic）时恢复外层令牌。
+pub fn with_cancel_signal<R>(signal: CancelSignal, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<CancelSignal>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT_CANCEL.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous = CURRENT_CANCEL.with(|slot| slot.borrow_mut().replace(signal));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// 当前线程的预取是否已被更新的事件取消。
+pub fn current_request_cancelled() -> bool {
+    CURRENT_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(CancelSignal::is_cancelled)
+    })
+}
+
 /// 单向取消信号：基于代际。
 ///
 /// `cancel()` 使所有"登记代际早于当前代际"的等待者退出。之所以不用布尔位：
@@ -121,6 +149,11 @@ impl CancelSignal {
     pub fn epoch(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// 是否已经触发过取消（用于 Reader 的预取取消令牌；新令牌初始为 false）。
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
 }
 
 /// 令牌桶参数。
@@ -136,6 +169,12 @@ pub struct GateLimit {
     pub max_in_flight: usize,
     /// 等待超过该毫秒数即把有效优先级提升一级（防饿死）；0 表示不提升。
     pub aging_ms: u64,
+    /// 后台请求的在途并发上限；0 表示与 `max_in_flight` 相同。
+    /// 115 阅读 CDN 设为 1，给前台至少保留一个在途名额。
+    pub background_max_in_flight: usize,
+    /// 严格前台优先：有 Foreground 在排队时，后台即使 aging 提升也不能插到前面。
+    /// 仅用于阅读通道；API 等通道保持默认 false，继续用 aging 防后台饿死。
+    pub strict_foreground: bool,
 }
 
 impl GateLimit {
@@ -146,6 +185,8 @@ impl GateLimit {
             burst: 1.0,
             max_in_flight: 1,
             aging_ms: 1_000,
+            background_max_in_flight: 0,
+            strict_foreground: false,
         }
     }
 
@@ -156,6 +197,8 @@ impl GateLimit {
             burst: 0.0,
             max_in_flight: usize::MAX,
             aging_ms: 1_000,
+            background_max_in_flight: 0,
+            strict_foreground: false,
         }
     }
 }
@@ -193,6 +236,7 @@ struct GateState {
     next_ticket: u64,
     queues: [VecDeque<Ticket>; 4],
     in_flight: usize,
+    in_flight_background: usize,
 }
 
 /// 带优先级与独立在途上限的门控。
@@ -210,6 +254,7 @@ pub(crate) struct RateGate {
 #[must_use = "在途名额在 Guard drop 时归还；不绑定会在请求发出前就释放"]
 pub(crate) struct GateGuard<'a> {
     gate: &'a RateGate,
+    priority: RequestPriority,
     waited_us: u64,
 }
 
@@ -224,6 +269,9 @@ impl Drop for GateGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.gate.state.lock().unwrap();
         state.in_flight = state.in_flight.saturating_sub(1);
+        if self.priority.is_background() {
+            state.in_flight_background = state.in_flight_background.saturating_sub(1);
+        }
         drop(state);
         self.gate.changed.notify_all();
     }
@@ -243,6 +291,7 @@ impl RateGate {
                 next_ticket: 0,
                 queues: std::array::from_fn(|_| VecDeque::new()),
                 in_flight: 0,
+                in_flight_background: 0,
             }),
             changed: Condvar::new(),
         }
@@ -306,31 +355,74 @@ impl RateGate {
     ///
     /// 只抢"下一个可用许可"，不打断已经在途的请求。
     pub fn enter(&self) -> GateGuard<'_> {
-        match self.enter_inner(None) {
+        match self.enter_inner(None, false) {
             Ok(guard) => guard,
             Err(()) => unreachable!("uncancellable wait cannot be cancelled"),
         }
     }
 
-    /// 同上，但等待期间若 `cancel` 的代际发生变化则立即放弃等待。
+    /// 同上，但等待期间若 `cancel` 的代际发生变化、或线程带有已取消的预取令牌，
+    /// 则立即放弃等待。
     pub fn enter_cancellable(&self, cancel: &CancelSignal) -> Result<GateGuard<'_>, GateCancelled> {
         let epoch = cancel.epoch();
-        self.enter_inner(Some((cancel, epoch)))
+        self.enter_inner(Some((cancel, epoch)), true)
             .map_err(|()| GateCancelled)
     }
 
-    fn enter_inner(&self, cancel: Option<(&CancelSignal, u64)>) -> Result<GateGuard<'_>, ()> {
+    fn background_limit(&self) -> usize {
+        let configured = self.limit.background_max_in_flight;
+        if configured == 0 {
+            self.limit.max_in_flight
+        } else {
+            configured.min(self.limit.max_in_flight).max(1)
+        }
+    }
+
+    fn has_capacity(&self, state: &GateState, priority: RequestPriority) -> bool {
+        if state.in_flight >= self.limit.max_in_flight {
+            return false;
+        }
+        if priority.is_background() && state.in_flight_background >= self.background_limit() {
+            return false;
+        }
+        true
+    }
+
+    fn currently_cancelled(cancel: Option<(&CancelSignal, u64)>, respect_thread: bool) -> bool {
+        if let Some((signal, epoch)) = cancel {
+            if signal.epoch() != epoch {
+                return true;
+            }
+        }
+        respect_thread && current_request_cancelled()
+    }
+
+    fn enter_inner(
+        &self,
+        cancel: Option<(&CancelSignal, u64)>,
+        respect_thread_cancel: bool,
+    ) -> Result<GateGuard<'_>, ()> {
         let priority = current_priority();
         let entered = Instant::now();
         debug_assert!(priority.queue_index() < 4);
         let mut state = self.state.lock().unwrap();
 
-        // 快速路径：不限速且还有在途名额 → 立刻放行，不排队、不注册 ticket。
-        if self.limit.per_sec <= 0.0 && state.in_flight < self.limit.max_in_flight {
+        // 快速路径：不限速且容量/优先级都允许 → 立刻放行，不排队、不注册 ticket。
+        if self.limit.per_sec <= 0.0
+            && self.has_capacity(&state, priority)
+            && !(self.limit.strict_foreground
+                && priority.is_background()
+                && !state.queues[RequestPriority::Foreground.queue_index()].is_empty())
+            && state.queues.iter().all(VecDeque::is_empty)
+        {
             state.in_flight += 1;
+            if priority.is_background() {
+                state.in_flight_background += 1;
+            }
             drop(state);
             return Ok(GateGuard {
                 gate: self,
+                priority,
                 waited_us: entered.elapsed().as_micros() as u64,
             });
         }
@@ -346,17 +438,20 @@ impl RateGate {
         loop {
             self.refill(&mut state);
 
-            if self.can_admit(&state, id) {
-                state.tokens -= 1.0;
+            if self.can_admit(&state, id, priority) {
+                if self.limit.per_sec > 0.0 {
+                    state.tokens -= 1.0;
+                }
                 state.in_flight += 1;
+                if priority.is_background() {
+                    state.in_flight_background += 1;
+                }
                 admitted = true;
                 break;
             }
 
-            if let Some((signal, epoch)) = cancel {
-                if signal.epoch() != epoch {
-                    break;
-                }
+            if Self::currently_cancelled(cancel, respect_thread_cancel) {
+                break;
             }
 
             // 分片等待：取"下一个令牌可用时间"与 20 ms 的较小值。
@@ -379,11 +474,13 @@ impl RateGate {
             queue.retain(|t| t.id != id);
         }
         drop(state);
+        self.changed.notify_all();
         if !admitted {
             return Err(());
         }
         Ok(GateGuard {
             gate: self,
+            priority,
             waited_us: entered.elapsed().as_micros() as u64,
         })
     }
@@ -402,14 +499,22 @@ impl RateGate {
     ///
     /// 有效优先级负责优先级与 aging；ticket 序号单调递增，因此被提升到同一级的
     /// 老等待者天然排在前面 —— 这保证不会永久饿死。
-    fn can_admit(&self, state: &GateState, id: u64) -> bool {
-        if state.tokens < 1.0 || state.in_flight >= self.limit.max_in_flight {
+    fn can_admit(&self, state: &GateState, id: u64, priority: RequestPriority) -> bool {
+        if state.tokens < 1.0 || !self.has_capacity(state, priority) {
+            return false;
+        }
+        let foreground_waiting =
+            !state.queues[RequestPriority::Foreground.queue_index()].is_empty();
+        if self.limit.strict_foreground && priority.is_background() && foreground_waiting {
             return false;
         }
         let now = Instant::now();
         let mut mine: Option<(usize, u64)> = None;
         let mut best: Option<(usize, u64)> = None;
         for (index, queue) in state.queues.iter().enumerate() {
+            if self.limit.strict_foreground && foreground_waiting && index != 0 {
+                continue;
+            }
             for ticket in queue {
                 let candidate = (self.effective_index(index, ticket, now), ticket.id);
                 if ticket.id == id {
@@ -427,6 +532,97 @@ impl RateGate {
     }
 }
 
+/// 单连接 provider（FTP 等）使用的严格优先级互斥锁。
+///
+/// 与 `RateGate` 不同，这里没有令牌桶/aging：持有者只在一次请求内持有，
+/// 前台必须永远排在后台等待者之前；后台等待者可被线程取消令牌中止。
+pub(crate) struct PriorityLock {
+    state: Mutex<PriorityLockState>,
+    changed: Condvar,
+}
+
+struct PriorityLockState {
+    held: bool,
+    next_ticket: u64,
+    queues: [VecDeque<u64>; 4],
+}
+
+pub(crate) struct PriorityLockGuard<'a> {
+    lock: &'a PriorityLock,
+}
+
+impl Drop for PriorityLockGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lock.state.lock().unwrap();
+        state.held = false;
+        drop(state);
+        self.lock.changed.notify_all();
+    }
+}
+
+impl PriorityLock {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(PriorityLockState {
+                held: false,
+                next_ticket: 0,
+                queues: std::array::from_fn(|_| VecDeque::new()),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// 取得锁；等待期间若当前线程带有已取消的预取令牌则立即返回错误。
+    pub fn acquire_current(&self) -> Result<PriorityLockGuard<'_>, GateCancelled> {
+        let priority = current_priority();
+        let id;
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.held && state.queues.iter().all(VecDeque::is_empty) {
+                if current_request_cancelled() {
+                    return Err(GateCancelled);
+                }
+                state.held = true;
+                return Ok(PriorityLockGuard { lock: self });
+            }
+            id = state.next_ticket;
+            state.next_ticket = state.next_ticket.wrapping_add(1);
+            state.queues[priority.queue_index()].push_back(id);
+        }
+        loop {
+            if current_request_cancelled() {
+                self.remove_ticket(id);
+                return Err(GateCancelled);
+            }
+            let mut state = self.state.lock().unwrap();
+            let foreground_waiting =
+                !state.queues[RequestPriority::Foreground.queue_index()].is_empty();
+            let higher_waiting = state.queues.iter().enumerate().any(|(index, queue)| {
+                !queue.is_empty()
+                    && (index < priority.queue_index()
+                        || (priority.is_background() && foreground_waiting && index == 0))
+            });
+            let mine = state.queues[priority.queue_index()].front() == Some(&id);
+            if !state.held && !higher_waiting && mine {
+                state.held = true;
+                state.queues[priority.queue_index()].pop_front();
+                return Ok(PriorityLockGuard { lock: self });
+            }
+            let (next, _) = self.changed.wait_timeout(state, Duration::from_millis(20)).unwrap();
+            drop(next);
+        }
+    }
+
+    fn remove_ticket(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        for queue in &mut state.queues {
+            queue.retain(|ticket| *ticket != id);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +636,8 @@ mod tests {
                 burst,
                 max_in_flight,
                 aging_ms: 10_000, // 默认关掉 aging，让优先级测试不受提升干扰
+                background_max_in_flight: 0,
+                strict_foreground: false,
             },
         ))
     }
@@ -511,6 +709,8 @@ mod tests {
                 burst: 1.0,
                 max_in_flight: 1,
                 aging_ms: 30, // 30 ms 提升一级 → 90 ms 内升到 Foreground
+                background_max_in_flight: 0,
+                strict_foreground: false,
             },
         ));
 
@@ -621,6 +821,8 @@ mod tests {
                 burst: 0.0,
                 max_in_flight: 2,
                 aging_ms: 10_000,
+                background_max_in_flight: 0,
+                strict_foreground: false,
             },
         ));
 
@@ -728,4 +930,157 @@ mod tests {
             "burst=1 must space requests by 1/rate; waited {waited:?}"
         );
     }
+    #[test]
+    fn background_in_flight_limit_reserves_a_slot_for_foreground() {
+        let gate = Arc::new(RateGate::new(
+            "test.cdn",
+            GateLimit {
+                per_sec: 1_000.0,
+                burst: 10.0,
+                max_in_flight: 2,
+                aging_ms: 10_000,
+                background_max_in_flight: 1,
+                strict_foreground: true,
+            },
+        ));
+        let held_bg = with_priority(RequestPriority::Prefetch, || gate.enter());
+        let (tx, rx) = mpsc::channel();
+        let waiting_bg = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let _guard = with_priority(RequestPriority::Prefetch, || gate.enter());
+                tx.send(()).unwrap();
+            })
+        };
+        std::thread::sleep(ms(40));
+        assert_eq!(gate.snapshot().queued[RequestPriority::Prefetch.queue_index()], 1);
+        assert!(rx.recv_timeout(ms(30)).is_err());
+
+        // 后台在途已满 1 个，但另一个在途名额留给前台：前台必须立即拿到。
+        let fg_started = Instant::now();
+        let held_fg = with_priority(RequestPriority::Foreground, || gate.enter());
+        assert!(fg_started.elapsed() < ms(60));
+        assert_eq!(gate.snapshot().in_flight, 2);
+
+        drop(held_fg);
+        drop(held_bg);
+        assert!(rx.recv_timeout(ms(500)).is_ok());
+        waiting_bg.join().unwrap();
+    }
+
+    #[test]
+    fn strict_foreground_beats_an_aged_background_waiter() {
+        let gate = Arc::new(RateGate::new(
+            "test.cdn",
+            GateLimit {
+                per_sec: 100.0,
+                burst: 1.0,
+                max_in_flight: 1,
+                aging_ms: 20,
+                background_max_in_flight: 0,
+                strict_foreground: true,
+            },
+        ));
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let held = with_priority(RequestPriority::Foreground, || gate.enter());
+        let cover = {
+            let gate = Arc::clone(&gate);
+            let order = Arc::clone(&order);
+            std::thread::spawn(move || {
+                let _guard = with_priority(RequestPriority::Cover, || gate.enter());
+                order.lock().unwrap().push("cover");
+            })
+        };
+        std::thread::sleep(ms(35)); // cover 已被 aging 提升到 Foreground 有效级
+        let foreground = {
+            let gate = Arc::clone(&gate);
+            let order = Arc::clone(&order);
+            std::thread::spawn(move || {
+                let _guard = with_priority(RequestPriority::Foreground, || gate.enter());
+                order.lock().unwrap().push("foreground");
+            })
+        };
+        std::thread::sleep(ms(35));
+        drop(held);
+        foreground.join().unwrap();
+        cover.join().unwrap();
+        assert_eq!(order.lock().unwrap().first().copied(), Some("foreground"));
+    }
+
+    #[test]
+    fn thread_local_prefetch_cancel_wakes_gate_waiter() {
+        let gate = gate(1.0, 1.0, 1);
+        let held = with_priority(RequestPriority::Foreground, || gate.enter());
+        let token = CancelSignal::new();
+        let worker_token = token.clone();
+        let worker = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                with_priority(RequestPriority::Prefetch, || {
+                    with_cancel_signal(worker_token, || {
+                        gate.enter_cancellable(&CancelSignal::new()).is_err()
+                    })
+                })
+            })
+        };
+        std::thread::sleep(ms(40));
+        token.cancel();
+        let cancelled = worker.join().unwrap();
+        assert!(cancelled);
+        assert_eq!(gate.snapshot().in_flight, 1);
+        drop(held);
+        assert_eq!(gate.snapshot().in_flight, 0);
+    }
+
+    #[test]
+    fn priority_lock_admits_waiting_foreground_before_older_cover() {
+        let lock = Arc::new(PriorityLock::new());
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let held = with_priority(RequestPriority::Foreground, || lock.acquire_current().unwrap());
+        let cover = {
+            let lock = Arc::clone(&lock);
+            let order = Arc::clone(&order);
+            std::thread::spawn(move || {
+                let _guard = with_priority(RequestPriority::Cover, || lock.acquire_current().unwrap());
+                order.lock().unwrap().push("cover");
+            })
+        };
+        std::thread::sleep(ms(25));
+        let foreground = {
+            let lock = Arc::clone(&lock);
+            let order = Arc::clone(&order);
+            std::thread::spawn(move || {
+                let _guard =
+                    with_priority(RequestPriority::Foreground, || lock.acquire_current().unwrap());
+                order.lock().unwrap().push("foreground");
+            })
+        };
+        std::thread::sleep(ms(25));
+        drop(held);
+        foreground.join().unwrap();
+        cover.join().unwrap();
+        assert_eq!(order.lock().unwrap().first().copied(), Some("foreground"));
+    }
+
+    #[test]
+    fn priority_lock_cancels_waiting_prefetch() {
+        let lock = Arc::new(PriorityLock::new());
+        let held = with_priority(RequestPriority::Foreground, || lock.acquire_current().unwrap());
+        let token = CancelSignal::new();
+        let worker_token = token.clone();
+        let worker = {
+            let lock = Arc::clone(&lock);
+            std::thread::spawn(move || {
+                with_priority(RequestPriority::Prefetch, || {
+                    with_cancel_signal(worker_token, || lock.acquire_current().is_err())
+                })
+            })
+        };
+        std::thread::sleep(ms(30));
+        token.cancel();
+        assert!(worker.join().unwrap());
+        drop(held);
+        let _again = with_priority(RequestPriority::Foreground, || lock.acquire_current().unwrap());
+    }
+
 }

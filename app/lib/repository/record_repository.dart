@@ -3,6 +3,7 @@
 // RecordRepository 是 ReadRecord 的唯一数据持有者。
 // 只负责纯数据 CRUD + SQLite 持久化，不负责通知 UI 和跨模块协调。
 
+import 'dart:async';
 import 'dart:io';
 
 import '../src/rust/api/db.dart';
@@ -13,6 +14,10 @@ class RecordRepository {
   static final RecordRepository instance = RecordRepository._();
 
   final Map<String, ReadRecord> records = {};
+
+  /// Per-book write chain：同一条阅读记录的 touch / 翻页 / 全量保存严格按
+  /// 调用顺序落库，且每次写入在入队时就固定 DTO 快照，避免旧值覆盖新页码。
+  final Map<String, Future<void>> _writeChains = {};
 
   // ---- Key ----
 
@@ -176,40 +181,55 @@ class RecordRepository {
     }
   }
 
+  ReadRecordDto _dtoOf(ReadRecord r) => ReadRecordDto(
+    key: r.key,
+    sourceId: r.sourceId,
+    sourceType: r.sourceType,
+    path: r.path,
+    title: r.title,
+    lastPage: r.lastPage,
+    readCount: r.readCount,
+    lastReadAt: r.lastReadAt,
+  );
+
+  /// 同 key 串行写入；队内不 await 别的 key，避免一本书的写入拖慢其它书。
+  Future<void> _enqueueDto(ReadRecordDto dto) {
+    final key = dto.key;
+    final previous = _writeChains[key] ?? Future<void>.value();
+    final completer = Completer<void>();
+    final next = previous.then((_) async {
+      try {
+        await dbUpsertRecord(record: dto);
+        if (!completer.isCompleted) completer.complete();
+      } catch (e, st) {
+        if (!completer.isCompleted) completer.completeError(e, st);
+      }
+    });
+    _writeChains[key] = next;
+    return completer.future.whenComplete(() {
+      if (identical(_writeChains[key], next)) {
+        _writeChains.remove(key);
+      }
+    });
+  }
+
   Future<void> saveToSqlite() async {
-    // Persistence contains awaits; snapshot first so a read/open/delete
-    // event cannot structurally modify the live map during iteration.
-    final snapshot = records.values.toList(growable: false);
-    for (final r in snapshot) {
-      await dbUpsertRecord(
-        record: ReadRecordDto(
-          key: r.key,
-          sourceId: r.sourceId,
-          sourceType: r.sourceType,
-          path: r.path,
-          title: r.title,
-          lastPage: r.lastPage,
-          readCount: r.readCount,
-          lastReadAt: r.lastReadAt,
-        ),
-      );
-    }
+    // 先固定本时刻的 DTO 快照并同步登记到每个 key 的队列，再等待全部写入；
+    // 这样循环期间新来的翻页写入一定排在旧全量快照之后，不会被旧值盖掉。
+    final dtos = records.values.map(_dtoOf).toList(growable: false);
+    final futures = dtos.map(_enqueueDto).toList(growable: false);
+    await Future.wait(futures);
   }
 
   /// 单条记录写入 SQLite（高频更新路径）。
-  Future<void> saveOneToSqlite(ReadRecord r) async {
-    await dbUpsertRecord(
-      record: ReadRecordDto(
-        key: r.key,
-        sourceId: r.sourceId,
-        sourceType: r.sourceType,
-        path: r.path,
-        title: r.title,
-        lastPage: r.lastPage,
-        readCount: r.readCount,
-        lastReadAt: r.lastReadAt,
-      ),
-    );
+  Future<void> saveOneToSqlite(ReadRecord r) =>
+      _enqueueDto(_dtoOf(r));
+
+  /// 等待所有已入队的阅读记录写入完成（测试与退出前使用）。
+  Future<void> flushPendingWrites() async {
+    final pending = _writeChains.values.toList(growable: false);
+    if (pending.isEmpty) return;
+    await Future.wait(pending.map((future) => future.catchError((_) {})));
   }
 
   // ---- JSON ----

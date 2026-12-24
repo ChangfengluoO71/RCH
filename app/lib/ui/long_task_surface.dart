@@ -86,6 +86,7 @@ class _LongTaskSurfaceState extends State<LongTaskSurface> {
     String message,
     String settingsTitle,
   ) async {
+    if (mounted) setState(() => _panelOpen = false);
     final ctx = _dialogContext();
     if (ctx == null) return;
     final go = await showRchDialog<bool>(
@@ -153,6 +154,7 @@ class _LongTaskSurfaceState extends State<LongTaskSurface> {
       await _showConfigGuide('尚未完成 E站工作流配置', issue.message, issue.settingsTitle);
       return;
     }
+    if (mounted) setState(() => _panelOpen = false);
     final result = await runner.runManual(
       confirmCloudWrite: (message) async {
         final ctx = _dialogContext();

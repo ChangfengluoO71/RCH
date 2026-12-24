@@ -1,20 +1,21 @@
 # RCH 当前项目状态
 
-> 当前状态唯一入口。最后核验：2026-12-24（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.4 收口记录见 [release notes](../releases/release_notes_v0.7.4.md)、[收藏任务](../../.trellis/tasks/12-24-book-favorites/implement.md) 与 [115 重登封面恢复任务](../../.trellis/tasks/12-24-cover-relogin-recovery/implement.md)；v0.7.3 收口记录见 [release notes](../releases/release_notes_v0.7.3.md)、[扫描/海报墙快路径任务](../../.trellis/tasks/12-22-scan-poster-fast-path/implement.md) 与 [EH/115 长任务与增量清理任务](../../.trellis/tasks/12-23-eh115-subscription-resilience/implement.md)。
+> 当前状态唯一入口。最后核验：2026-12-24（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.5 收口记录见 [release notes](../releases/release_notes_v0.7.5.md)；v0.7.4 收口记录见 [release notes](../releases/release_notes_v0.7.4.md)、[收藏任务](../../.trellis/tasks/12-24-book-favorites/implement.md) 与 [115 重登封面恢复任务](../../.trellis/tasks/12-24-cover-relogin-recovery/implement.md)；v0.7.3 收口记录见 [release notes](../releases/release_notes_v0.7.3.md)、[扫描/海报墙快路径任务](../../.trellis/tasks/12-22-scan-poster-fast-path/implement.md) 与 [EH/115 长任务与增量清理任务](../../.trellis/tasks/12-23-eh115-subscription-resilience/implement.md)。
 
 ## 版本与代码基线
 
-- 当前发布版本：**v0.7.4**（仓库 `app/pubspec.yaml` 为 `0.7.4+100704`；Release 工作流按 tag 计算 Android versionCode = `100000 + major*10000 + minor*100 + patch`，`0.7.4 → 100704`）。
-- 当前发布基线：`master` 上的 v0.7.4 发布提交；v0.7.4 包含漫画收藏（保留标签「收藏」、详情页按钮、封面书签角标、批量加入/取消收藏、标签管理置顶）、115 重新登录后旧封面阻塞恢复、删除书源回收孤儿封面 blob 文件，并继承 v0.7.3 的云端扫描/海报墙封面快路径、书源小卡片精简、EH 订阅增量扫描+7 天全量、115 任务快照查重/归档终态/自动清理与长任务稳定性修复。
-- 上一发布：v0.7.3（2026-12-23，云端扫描/封面快路径、EH 订阅增量与 115 自动清理）。v0.7.3 已验证：Flutter 668 通过 / 1 跳过；Rust lib 隔离 624 通过 / 6 忽略；Windows/Android debug 构建成功；MuMu 115 真实账号 50 页批处理与 76 个归档种子自动清理。
+- 当前发布版本：**v0.7.5**（仓库 `app/pubspec.yaml` 为 `0.7.5+100705`；Release 工作流按 tag 计算 Android versionCode = `100000 + major*10000 + minor*100 + patch`，`0.7.5 → 100705`）。
+- 当前发布基线：`master` 上的 v0.7.5 发布提交；v0.7.5 包含全格式流式加载优先级、条漫布局/阅读历史修复、首页随机与详情路径修复、任务进度浮层后台运行入口与 EH 每日运行时间，并继承 v0.7.4 的漫画收藏、115 重登封面恢复、删源孤儿封面回收及 v0.7.3 的扫描/封面快路径、EH 增量、115 自动清理。
+- 上一发布：v0.7.4（2026-12-24，漫画收藏、115 重登封面恢复、孤儿封面 blob 回收）；v0.7.3（2026-12-23，云端扫描/封面快路径、EH 订阅增量与 115 自动清理）。v0.7.3 已验证：Flutter 668 通过 / 1 跳过；Rust lib 隔离 624 通过 / 6 忽略；Windows/Android debug 构建成功；MuMu 115 真实账号 50 页批处理与 76 个归档种子自动清理。
+- v0.7.5 已验证：Flutter 全量 674 通过 / 1 跳过；Rust lib 隔离 634 通过 / 6 忽略；`flutter analyze` 无问题；Android debug APK 构建并在 MuMu 实测（115 6541 页长 ZIP 流式跳页、条漫恢复 4997/4998 无转圈、阅读历史写入、长按进详情、末页退出详情、任务条目运行/配置引导、EH 时间选择器）；Windows 安装包由 tag 触发 Release 工作流构建。
 - v0.7.4 已验证：Rust lib 隔离 627 通过 / 6 忽略；Flutter 全量 671 通过 / 1 跳过；`flutter analyze` 无问题；远程封面契约 7 个目标 71 项全部通过；Windows debug 与 Android x86_64 debug APK 构建成功（Android 在 MuMu 实测）；MuMu 115 真实账号重新扫码后 7 个旧 generation blocked 全部恢复 ready（354 本可用 319/354、失败 35、blocked 0）；收藏详情/海报墙/标签管理置顶/批量加入与取消跨重启保持。Windows 安装包由 tag 触发的 Release 工作流构建。
-- 仍缺：Windows DWM/DPI/多屏与浅色标题栏实拍、实体平板/折叠姿态、500/5000 大库性能采样；移动云盘仅验证个人云只读、未做大量目录/多书压力测试；PDF 翻页性能仍待单独优化；115 已受理新任务的云端下载完成与 RCH 书源识别未确认；115 Cookie Web/SSP 写入路线仍属实验性。
+- 仍缺：Windows DWM/DPI/多屏与浅色标题栏实拍、实体平板/折叠姿态、500/5000 大库性能采样；移动云盘仅验证个人云只读、未做大量目录/多书压力测试；PDF 页表线性读取仍待单独优化（本轮只修全格式优先级）；139/夸克真机流式优先级对比未跑（当前 MuMu 仅 115 书源）；EH 自动工作流到点后台唤醒与未配置的自动刮削/EH 工作流真实运行未跑（NOT_RUN）；115 已受理新任务的云端下载完成与 RCH 书源识别未确认；115 Cookie Web/SSP 写入路线仍属实验性。
 
 ## 核心功能状态
 
 | 能力 | 实现状态 | 自动化测试 | 真实设备 / Provider 验收 | 发布状态 | 证据来源 |
 |---|---|---|---|---|---|
-| 本地与远程漫画阅读 | 已实现：统一 Document 与 ByteSource，远程按需读取 | Rust 文档/来源测试及 Flutter Reader 测试通过 | 2026-10-30 本地 OpenList 4.2.4 只读打开 SMB/SFTP/WebDAV/FTP/S3 多本漫画；未逐格式验收 | v0.7.0 候选 | `app/rust/src/document/`、`app/rust/src/source/`、`app/rust/src/reader.rs` |
+| 本地与远程漫画阅读 | 已实现：统一 Document 与 ByteSource，远程按需读取；v0.7.5 起前台优先预取、115 CDN 后台在途 1/严格前台、FTP/SMB 优先级锁与跨格式取消；条漫统一高度表与稳定页历史提交 | Rust 文档/来源/优先级取消测试及 Flutter Reader 测试通过 | 2026-10-30 本地 OpenList 五协议打开多本漫画；2026-12-24 MuMu 115 2.08GB/6541 页 ZIP 流式跳页 51→3101 与条漫 4997/4998 实测；139/夸克真机优先级 NOT_RUN | v0.7.5 | `app/rust/src/document/`、`app/rust/src/source/gate.rs`、`app/rust/src/reader.rs`、`app/lib/ui/reader_page.dart` |
 | SMB / SFTP / FTP / S3 书源 | 已实现：SMB2/3 只读、SFTP 主机密钥与私钥、FTP REST/RETR、S3 SigV4 + Range | 对应 provider 测试、S3 单元测试与远端扫描契约通过 | 本地 OpenList 4.2.4：五协议均能列目录并打开多本漫画；S3 封面 240/240 | v0.7.0 候选 | `app/rust/src/source/smb.rs`、`sftp.rs`、`ftp.rs`、`s3.rs`、`app/lib/store/*_session.dart` |
 | 移动云盘（139）书源 | 已实现只读个人云 `personal_new`：二维码扫码登录、登录态自动续期、选择文件夹、目录/扫描/封面/Range 流式阅读与 raw 回退 | Rust 627 通过/6 忽略；Flutter 671 通过/1 跳过；live 扫码公钥/等待态冒烟通过 | 2026-12-22 MuMu 真实账号：扫码登录→保存二维码→选「漫画」文件夹→添加源→扫描 1 本 128.6MB zip→封面→阅读首页 | v0.7.2 | `app/rust/src/source/mobile139.rs`、`app/lib/ui/mobile139_qr_scan.dart` |
 | 远程阅读「自动」策略 | 已实现：缓存 → 流式 → 失败回退下载；显式「优先下载整本」保留进度 | 历史 Reader/策略测试通过 | 本轮 `cache\raw` 不增长，确认五协议流式 | v0.6.0 起；v0.7.0 覆盖 FTP/S3 | `app/lib/store/reader_source_policy.dart`、`reader_page.dart` |
@@ -25,12 +26,23 @@
 | Windows / 平板双页 | 已实现：相邻原始页并排显示 | Reader 模型/Widget 测试通过 | 本轮无 Windows 平板操作验收 | v0.6.5 起发布 | Reader 代码、v0.6.5 CHANGELOG |
 | 本地/云端刮削与元数据导入 | 已实现：本地 Catalog-only 识别与独立 E 站导入 | Rust parser/match/import 测试通过 | 无真实 E 站账户验收；M8 真样本闭环未完成 | E 站导入 v0.6.2 起发布 | `app/rust/src/scraper.rs`、`eh_import.rs` |
 | WebDAV 状态同步 | 已实现：快照、三方合并、落库和同步历史 | Merge/history 自动化通过 | 本轮未连真实同步 Provider；建连失败仍不生成 `sync_history` | v0.7.0 候选 | `app/lib/store/sync_engine.dart`、`app/rust/src/sync/`、ADR-027 |
-| EH 订阅与每日扫描 | 已实现：增量扫描（连续 2 页已知提前结束、7 天全量、全量页数默认 50 可改）、gdata 全已知画廊跳过探测、长任务重试/软跳过、自动清理已归档种子默认开启、手动工作流和 Windows Daily 默认关闭；Android 后台可选默认关闭 | EH 定向、增量/全量状态、自动清理与 Flutter/Rust 全套通过 | MuMu 经代理真实 E 站：50 页全量约 7 分钟、增量 2/50 页约 25 秒、重启复测与改页数触发全量通过；旧版 Android WorkManager 未真机验收 | v0.7.3（每日工作流仍默认关闭） | `app/rust/src/eh_subscription.rs`、`app/lib/store/eh_subscription_store.dart`、`app/lib/store/cloud115_bt_daily_workflow.dart` |
+| EH 订阅与每日扫描 | 已实现：增量扫描（连续 2 页已知提前结束、7 天全量、全量页数默认 50 可改）、gdata 全已知画廊跳过探测、长任务重试/软跳过、自动清理已归档种子默认开启、手动工作流运行按钮位于任务浮层、每日运行时间可设置、Windows/Android Daily 默认关闭 | EH 定向、增量/全量状态、自动清理、时间门槛/调度与 Flutter/Rust 全套通过 | MuMu 经代理真实 E 站：50 页全量约 7 分钟、增量 2/50 页约 25 秒、重启复测与改页数触发全量通过；v0.7.5 真机验证设置页时间选择器与未配置指引；到点后台唤醒 NOT_RUN | v0.7.5（每日工作流仍默认关闭） | `app/rust/src/eh_subscription.rs`、`app/lib/store/eh_subscription_store.dart`、`app/lib/store/eh_daily_coordinator.dart`、`app/lib/ui/long_task_surface.dart` |
 | 115 Cookie Web BT | 已实现：Torrent 上传/解析、BT 提交、任务列表快照查重、批次账本、归档终态（含异目录）、归档监视清理与自动清理本地种子 | Mock/SSP/Batch/FFI/快照/清理测试覆盖 | 2026-12-23 MuMu 真实账号：任务列表 2467 项、50 页批次 28 项（1 新任务受理/14 同目录已有/13 异目录归档）约 75 秒，0 待核对/0 失败，76 个归档种子自动清理；已受理任务下载完成/书源识别未确认 | v0.7.3，实验性 | `app/rust/src/source/cloud115_offline.rs`、`app/lib/store/cloud115_bt_batch.dart`、`app/lib/store/cloud115_bt_monitor.dart` |
 | Windows AI 超分 | 已实现 Windows 执行器与模型资产 | 有限单测；本轮未运行推理 | 本轮无真实图片推理验收 | Windows 组件随当前版本提供 | `app/lib/store/ai_upscale_manager.dart`、`app/rust/src/ai/` |
 | Windows / Android 更新器 | 已实现下载、SHA-256 校验、重试和安装交接 | 更新器、下载交接测试通过 | Android MuMu 0.6.1→0.6.2 有历史安装验证；Windows UAC/安装 GUI 尚未完成 | v0.6.7 | `app/lib/store/update_manager.dart`、`app/test/update_manager_test.dart` |
 
 **标记规则：**用户亲自报告只记作 `USER_REPORTED`，不替代独立测试、GUI 录像或 Provider 证据。历史 CI 结果不是本轮重跑结果。
+
+## v0.7.5 验证记录（2026-12-24）
+
+- Flutter：`flutter test --no-pub` 674 通过 / 1 跳过 / 0 失败；`flutter analyze --no-pub` 无问题。
+- Rust：`cargo test --lib --target x86_64-pc-windows-msvc -- --test-threads=1`（隔离 APPDATA）634 通过 / 6 忽略 / 0 失败。
+- 构建：Android x86_64 debug APK 构建成功并安装到 MuMu；Windows 安装包由 tag 触发的 Release 工作流产出。
+- 115 流式优先级：MuMu 115《美麗新世界 1-262話》2.08GB ZIP（6541 页，直接流式）首开 connect 163ms / book_open 745ms / first_page 2181ms；跳 51→201→401→601→1001→2001→3001→3051→3101 每次 1.5 秒窗口内显示目标页，期间全量扫描运行；再开从 3051 打开后跳 3101 成功。
+- 阅读历史/条漫：分页跳 31 首页显示 31；条漫恢复精确 31/60；条漫滚动 31→32 首页与 DB 一致；115 大书条漫从 4997 页继续准确显示 4997/6541，下滑到 4998 无转圈，DB last_page=4997、read_count=6。
+- 首页与阅读器：长按「上次阅读」弹出“是否进入漫画详细页？”并可进入详情；从首页继续阅读跳到 6541 页末页提示，点「退出到漫画详情页」落到当前漫画详情页（从详情进入时返回原详情页）；手机最近页随机图标常显，历史标题行显示文字「随机一本」。
+- 后台任务：空闲展开任务进度浮层显示 4 个常驻条目及运行按钮；点「智能刮削（重新刮削）」真机完成 1/1（可确认 1、自动写入 1、需复核 0）；同步/E站自动刮削/EH 工作流未配置时分别弹出指引并可跳到「同步与备份」「书源与采集」「EH 订阅与自动化」；EH 设置显示并可打开「每日运行时间」时间选择器；自动刮削只手动运行，自动同步只同步。
+- 未验证（NOT_RUN）：139/夸克真机流式优先级（MuMu 只有 115 源）；EH 自动工作流/E站自动刮削的到点后台唤醒与真实运行；Windows 本地 debug 构建；Windows DWM/DPI/多屏/浅色标题栏、实体平板、500/5000 大库、PDF 页表优化。
 
 ## v0.7.4 验证记录（2026-12-24）
 

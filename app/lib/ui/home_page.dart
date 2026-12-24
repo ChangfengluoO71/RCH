@@ -841,7 +841,7 @@ class _HomePageState extends State<HomePage> {
                   const PopupMenuItem(value: 'close', child: Text('清除并收起')),
               ],
             ),
-          if (_section == 'recent' && _hasReadableIndexedComics())
+          if (_section == 'recent')
             IconButton(
               tooltip: '随机一本',
               constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
@@ -1569,6 +1569,18 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ---- 本地视图结果（最近/最多） ----
+  void _openComicDetails(BookSource source, String path, String title) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => BookDetailPage(
+          source: source,
+          path: path,
+          title: title,
+        ),
+      ),
+    );
+  }
+
   /// 从完整的已索引书库中随机挑一本并打开。
   bool _hasReadableIndexedComics() {
     final catalog = LibraryCatalogStore.instance;
@@ -1744,10 +1756,27 @@ class _HomePageState extends State<HomePage> {
         if (history.isNotEmpty)
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Text(
-                '阅读历史',
-                style: Theme.of(context).textTheme.titleSmall,
+              padding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
+              child: Row(
+                children: [
+                  Text(
+                    '阅读历史',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const Spacer(),
+                  TextButton.icon(
+                    key: const ValueKey('compact-random-book-button'),
+                    onPressed: _randomPicking ? null : _randomPickFrom,
+                    icon: _randomPicking
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.casino_outlined, size: 18),
+                    label: Text(_randomPicking ? '正在挑选…' : '随机一本'),
+                  ),
+                ],
               ),
             ),
           ),
@@ -1779,6 +1808,12 @@ class _HomePageState extends State<HomePage> {
     final theme = Theme.of(context);
     final source = LibraryStore.instance.sourceById(record.sourceId);
     final canRead = source != null && !source.remoteOnly;
+    void details() {
+      if (source != null) {
+        _openComicDetails(source, record.path, record.title);
+      }
+    }
+
     final coverWidth = (MediaQuery.sizeOf(context).width * 0.24)
         .clamp(72.0, 96.0)
         .toDouble();
@@ -1807,10 +1842,16 @@ class _HomePageState extends State<HomePage> {
           )
         : cover;
 
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
+    return comicDetailContextMenu(
+      context,
+      onDetails: details,
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onLongPress: () => showComicDetailPrompt(context, onDetails: details),
+        child: Card(
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
@@ -1871,6 +1912,8 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         ),
+      ),
+    ),
       ),
     );
   }
@@ -2053,13 +2096,43 @@ class _HomePageState extends State<HomePage> {
         if (latest != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-            child: WideContinueReading(
-              title: latest.title,
-              page: latest.lastPage + 1,
-              onOpen: () {
-                final source = store.sourceById(latest.sourceId);
-                if (source == null || source.remoteOnly) return;
-                openBook(context, source, latest.path, latest.title);
+            child: Builder(
+              builder: (cardContext) {
+                final latestSource = store.sourceById(latest.sourceId);
+                void details() {
+                  if (latestSource != null) {
+                    _openComicDetails(
+                      latestSource,
+                      latest.path,
+                      latest.title,
+                    );
+                  }
+                }
+
+                return comicDetailContextMenu(
+                  cardContext,
+                  onDetails: details,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onLongPress: () =>
+                        showComicDetailPrompt(cardContext, onDetails: details),
+                    child: WideContinueReading(
+                      title: latest.title,
+                      page: latest.lastPage + 1,
+                      onOpen: () {
+                        if (latestSource == null || latestSource.remoteOnly) {
+                          return;
+                        }
+                        openBook(
+                          context,
+                          latestSource,
+                          latest.path,
+                          latest.title,
+                        );
+                      },
+                    ),
+                  ),
+                );
               },
             ),
           ),

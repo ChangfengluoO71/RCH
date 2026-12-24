@@ -10,6 +10,7 @@ import 'package:app/store/mobile139_session.dart'
     show isMobile139AuthExpiredError;
 import 'package:app/store/quark_session.dart' show isQuarkCookieExpiredError;
 import 'package:app/store/remote_scan_models.dart';
+import 'package:app/ui/book_detail_page.dart';
 import 'package:app/ui/opener.dart';
 import 'package:app/store/models.dart';
 import 'package:app/store/reader_display.dart';
@@ -57,6 +58,9 @@ class ReaderPage extends StatefulWidget {
   final int initialPage;
   final bool skipAiCache;
   final ReaderPageServices? services;
+  /// True when this reader route was pushed on top of the same book's
+  /// BookDetailPage, so exiting to details only needs to pop.
+  final bool openedFromDetails;
   ReaderPage({
     super.key,
     required String path,
@@ -66,6 +70,7 @@ class ReaderPage extends StatefulWidget {
     this.initialPage = 0,
     this.skipAiCache = false,
     this.services,
+    this.openedFromDetails = false,
   }) : path = normalizeLocalFilesystemPath(
          path,
          isLocalFs: source?.isLocalFs ?? (webdavSession == null),
@@ -3227,8 +3232,25 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         );
         return;
       }
-      if (action == _EndPromptAction.exitToDetails || action == null) {
-        // 退出到漫画详情页：关闭阅读器
+      if (action == _EndPromptAction.exitToDetails) {
+        final source = widget.source;
+        final navigator = Navigator.of(context);
+        if (source != null && !widget.openedFromDetails) {
+          navigator.pushReplacement(
+            MaterialPageRoute(
+              builder: (_) => BookDetailPage(
+                source: source,
+                path: widget.path,
+                title: widget.title,
+              ),
+            ),
+          );
+        } else {
+          navigator.pop();
+        }
+        return;
+      }
+      if (action == null) {
         Navigator.of(context).pop();
       }
     } finally {

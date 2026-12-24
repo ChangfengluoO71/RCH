@@ -9,18 +9,20 @@ Future<void> openBook(
   BuildContext context,
   BookSource source,
   String path,
-  String title,
-) async =>
-    _open(context, source, path, title, false);
+  String title, {
+  bool openedFromDetails = false,
+}) async =>
+    _open(context, source, path, title, false, openedFromDetails);
 
 /// Open a book without using an AI-upscaled page cache.
 Future<void> openBookNoAi(
   BuildContext context,
   BookSource source,
   String path,
-  String title,
-) async =>
-    _open(context, source, path, title, true);
+  String title, {
+  bool openedFromDetails = false,
+}) async =>
+    _open(context, source, path, title, true, openedFromDetails);
 
 Future<void> _open(
   BuildContext context,
@@ -28,6 +30,7 @@ Future<void> _open(
   String path,
   String title,
   bool skipAiCache,
+  bool openedFromDetails,
 ) async {
   final store = LibraryStore.instance;
   final initialPage = store.recordOf(source, path)?.lastPage ?? 0;
@@ -40,6 +43,7 @@ Future<void> _open(
         source: source,
         initialPage: initialPage,
         skipAiCache: skipAiCache,
+        openedFromDetails: openedFromDetails,
       ),
     ),
   );

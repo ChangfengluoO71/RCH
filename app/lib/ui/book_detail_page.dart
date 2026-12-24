@@ -896,6 +896,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
                     widget.source,
                     widget.path,
                     widget.title,
+                    openedFromDetails: true,
                   ),
                   icon: const Icon(Icons.menu_book),
                   label: const Text('开始阅读'),

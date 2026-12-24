@@ -589,6 +589,133 @@ fn blocked_is_only_cleared_by_its_own_blocker_type() {
     );
 }
 
+#[test]
+fn session_ready_clears_and_rebinds_blocks_from_older_generations() {
+    let conn = connection();
+    conn.execute(
+        "INSERT OR REPLACE INTO book_sources(id,type,fingerprint) VALUES('source','115','fp')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO remote_scan_state(source_id,status,mode,generation)
+         VALUES('source','Succeeded','Snapshot',2)",
+        [],
+    )
+    .unwrap();
+    bind_epoch(&conn, "source", 1, "e1", 41);
+    bind_epoch(&conn, "source", 2, "e2", 42);
+
+    let auth = job_key("source", "old-auth");
+    seed_job(&conn, &auth, CoverJobState::Blocked, 1, "e1", 0);
+    conn.execute(
+        "UPDATE remote_cover_job SET error_code='authExpired' WHERE job_key=?1",
+        [auth.encode()],
+    )
+    .unwrap();
+    let legacy_forbidden = job_key("source", "old-forbidden");
+    seed_job(&conn, &legacy_forbidden, CoverJobState::Blocked, 1, "e1", 0);
+    conn.execute(
+        "UPDATE remote_cover_job SET error_code='forbidden' WHERE job_key=?1",
+        [legacy_forbidden.encode()],
+    )
+    .unwrap();
+    for key in [&auth, &legacy_forbidden] {
+        conn.execute(
+            "INSERT OR REPLACE INTO remote_cover_variant(
+                 source_id,asset_id,content_revision,selection_revision,profile,state,revision,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'blocked',1,0)",
+            params![
+                key.source_id,
+                key.asset_id,
+                key.content_revision,
+                key.selection_revision,
+                key.profile
+            ],
+        )
+        .unwrap();
+    }
+
+    let report = cover_store::reconcile_cover_compensation_for_source_on(
+        &conn,
+        "source",
+        42,
+        10_000,
+        budget(64),
+    )
+    .unwrap();
+    assert_eq!(report.blocker_cleared, 2);
+    assert!(report.claimable_work);
+    for key in [&auth, &legacy_forbidden] {
+        let (state, error, generation, epoch): (String, Option<String>, i64, String) = conn
+            .query_row(
+                "SELECT state,error_code,generation,session_epoch FROM remote_cover_job WHERE job_key=?1",
+                [key.encode()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "pending");
+        assert_eq!(error, None);
+        assert_eq!(generation, 2, "must rebind to the active session generation");
+        assert_eq!(epoch, "e2");
+        let variant: String = conn
+            .query_row(
+                "SELECT state FROM remote_cover_variant
+                  WHERE source_id=?1 AND asset_id=?2 AND content_revision=?3
+                    AND selection_revision=?4 AND profile=?5",
+                params![
+                    key.source_id,
+                    key.asset_id,
+                    key.content_revision,
+                    key.selection_revision,
+                    key.profile
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(variant, "pending");
+    }
+    let claimed = cover_store::claim_next_job_for_source_session_on(
+        &conn,
+        "source",
+        "worker",
+        10_000,
+        60_000,
+        42,
+        "340x480@1",
+    )
+    .unwrap();
+    assert!(claimed.is_some(), "rebound blocked job must be claimable by the new session");
+}
+
+#[test]
+fn non_115_forbidden_blocks_stay_blocked_on_session_ready() {
+    let conn = connection();
+    conn.execute(
+        "INSERT OR REPLACE INTO book_sources(id,type,fingerprint) VALUES('source','webdav','fp')",
+        [],
+    )
+    .unwrap();
+    bind_epoch(&conn, "source", 1, "e1", 42);
+    let key = job_key("source", "forbidden-asset");
+    seed_job(&conn, &key, CoverJobState::Blocked, 1, "e1", 0);
+    conn.execute(
+        "UPDATE remote_cover_job SET error_code='forbidden' WHERE job_key=?1",
+        [key.encode()],
+    )
+    .unwrap();
+    let report = cover_store::reconcile_cover_compensation_for_source_on(
+        &conn,
+        "source",
+        42,
+        10_000,
+        budget(64),
+    )
+    .unwrap();
+    assert_eq!(report.blocker_cleared, 0);
+    assert_eq!(state_of(&conn, &key), "blocked");
+}
+
 // ---------------------------------------------------------------------------
 // 9. library replenishment（round 12–16）
 // ---------------------------------------------------------------------------

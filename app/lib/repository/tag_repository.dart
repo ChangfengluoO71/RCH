@@ -25,8 +25,18 @@ class TagRepository extends ChangeNotifier {
 
   static final TagRepository instance = TagRepository._();
 
+  /// Reserved tag used for bookmarks/favorites. It is stored in the normal
+  /// tags/book_tags tables so tag filtering, tag-detail and cross-device sync
+  /// work without a parallel schema, but it is protected from rename/delete
+  /// and pinned in the tag manager.
+  static const String favoriteTagName = '收藏';
+  static String get favoriteTagId => _tagId(favoriteTagName);
+  static bool isFavoriteTagName(String name) =>
+      name.trim().toLowerCase() == favoriteTagName.toLowerCase();
+
   final Map<String, Tag> _tags = {}; // tagId → Tag
   final Set<BookTag> _bookTags = {}; // BookTag 关联集合
+  Set<String>? _favoriteBookKeysCache;
 
   bool _loaded = false;
   int _revision = 0;
@@ -37,9 +47,33 @@ class TagRepository extends ChangeNotifier {
 
   @override
   void notifyListeners() {
+    _favoriteBookKeysCache = null;
     _revision++;
     super.notifyListeners();
   }
+
+  /// Favorite book keys (normalized) for badge / detail projections.
+  /// Cached until the next mutation notification to avoid per-card scans.
+  Set<String> get favoriteBookKeys {
+    final cached = _favoriteBookKeysCache;
+    if (cached != null) return cached;
+    final id = favoriteTagId;
+    final result = _bookTags
+        .where((bt) => bt.tagId == id)
+        .map((bt) => normalizePersistedBookKey(bt.bookKey))
+        .toSet();
+    _favoriteBookKeysCache = result;
+    return result;
+  }
+
+  bool isFavoriteBook(String bookKey) =>
+      favoriteBookKeys.contains(normalizePersistedBookKey(bookKey));
+
+  bool linkFavorite(String bookKey) =>
+      linkMany([(bookKey: bookKey, tagName: favoriteTagName)]);
+
+  bool unlinkFavorite(String bookKey) =>
+      unlinkMany([(bookKey: bookKey, tagName: favoriteTagName)]);
 
   /// Whether a tag belongs in the user-facing tag manager. Resource semantics
   /// with stable user value (for example `Chinese` and `无修正`) remain visible;
@@ -173,6 +207,7 @@ class TagRepository extends ChangeNotifier {
 
       // 向后兼容：旧 hash ID → 新 name ID 合并归一化
       _normalizeTagIds();
+      _ensureFavoriteTag();
     } catch (e) {
       debugPrint('[TagRepository] load failed: $e');
     }
@@ -226,6 +261,7 @@ class TagRepository extends ChangeNotifier {
 
     // 归一化：旧版 hash 算法残留的旧 ID 合并到新 DJB2 ID
     _normalizeTagIds();
+    _ensureFavoriteTag();
 
     notifyListeners();
   }
@@ -411,6 +447,24 @@ class TagRepository extends ChangeNotifier {
     return changed;
   }
 
+  /// Removes a group of links and notifies once after the whole group.
+  bool unlinkMany(
+    Iterable<({String bookKey, String tagName})> links, {
+    bool notify = true,
+  }) {
+    var changed = false;
+    for (final link in links) {
+      if (link.tagName.isEmpty) continue;
+      final bookKey = normalizePersistedBookKey(link.bookKey);
+      final tagId = _tagId(link.tagName);
+      if (_bookTags.remove(BookTag(bookKey: bookKey, tagId: tagId))) {
+        changed = true;
+      }
+    }
+    if (changed && notify) notifyListeners();
+    return changed;
+  }
+
   void notifyBatchMutation() => notifyListeners();
 
   /// 将标签从一本书移除。
@@ -488,6 +542,7 @@ class TagRepository extends ChangeNotifier {
     final orphanIds = candidateIds.difference(linkedIds);
     final orphanNames = <String>[];
     for (final id in orphanIds) {
+      if (id == favoriteTagId) continue;
       final tag = _tags.remove(id);
       if (tag != null && tag.name.trim().isNotEmpty) {
         orphanNames.add(tag.name);
@@ -520,6 +575,7 @@ class TagRepository extends ChangeNotifier {
   /// 标签重命名（所有关联自动更新）。
   void rename(String oldName, String newName) {
     if (oldName == newName || newName.isEmpty) return;
+    if (isFavoriteTagName(oldName) || isFavoriteTagName(newName)) return;
     final oldId = _tagId(oldName);
     final tag = _tags.remove(oldId);
     if (tag == null) return;
@@ -537,6 +593,7 @@ class TagRepository extends ChangeNotifier {
 
   /// 删除标签及所有关联。
   void delete(String name) {
+    if (isFavoriteTagName(name)) return;
     final id = _tagId(name);
     _tags.remove(id);
     _bookTags.removeWhere((bt) => bt.tagId == id);
@@ -801,5 +858,12 @@ class TagRepository extends ChangeNotifier {
   }
 
   /// 标签名即 ID — trim 后小写，与 Rust `db::tag_id()` 完全一致。
+  void _ensureFavoriteTag() {
+    _tags.putIfAbsent(
+      favoriteTagId,
+      () => Tag(id: favoriteTagId, name: favoriteTagName),
+    );
+  }
+
   static String _tagId(String name) => name.trim().toLowerCase();
 }

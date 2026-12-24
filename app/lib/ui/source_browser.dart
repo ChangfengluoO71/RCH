@@ -17,6 +17,7 @@ import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_index_service.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/models.dart';
+import 'package:app/repository/tag_repository.dart';
 import 'package:app/store/mobile139_session.dart';
 import 'package:app/store/quark_session.dart';
 import 'package:app/store/remote_listing.dart';
@@ -102,7 +103,9 @@ class _TabletSourceToolbarMenuState extends State<_TabletSourceToolbarMenu> {
 
   void _removeAfterFrame(Route<Object?> route, NavigatorState owner) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (owner.mounted && identical(route.navigator, owner) && route.isActive) {
+      if (owner.mounted &&
+          identical(route.navigator, owner) &&
+          route.isActive) {
         owner.removeRoute<Object?>(route);
       }
     });
@@ -116,9 +119,11 @@ class _TabletSourceToolbarMenuState extends State<_TabletSourceToolbarMenu> {
         !_routes.add(route)) {
       return;
     }
-    unawaited(route.popped.then<void>((_) {
-      _routes.remove(route);
-    }));
+    unawaited(
+      route.popped.then<void>((_) {
+        _routes.remove(route);
+      }),
+    );
     if (_retired) _removeAfterFrame(route, owner);
   }
 
@@ -310,6 +315,11 @@ class _SourceBrowserState extends State<SourceBrowser>
 
   /// 漫画文件夹检测结果：path → 封面形态（纯本地判定，不发网盘请求）。
   final Map<String, _FolderCoverKind> _folderKinds = {};
+
+  late final Listenable _browserStoreListenable = Listenable.merge([
+    LibraryStore.instance,
+    TagRepository.instance,
+  ]);
 
   /// 复用列表预检测与批量标签展开之间的同一路径扫描结果。
   final _comicFolderChecker = MemoizedBatchTagComicFolderChecker(
@@ -678,9 +688,7 @@ class _SourceBrowserState extends State<SourceBrowser>
         );
         if (!mounted) return;
         if (auth == null || auth.trim().isEmpty) {
-          _safeSetState(
-            () => _error = scanError ?? '移动云盘扫码已取消，未更换登录信息。',
-          );
+          _safeSetState(() => _error = scanError ?? '移动云盘扫码已取消，未更换登录信息。');
           return;
         }
         src.cookie = auth;
@@ -1711,7 +1719,10 @@ class _SourceBrowserState extends State<SourceBrowser>
       return;
     }
     final metaSet = store.metaTagNames();
-    final all = store.allTags();
+    final all = store
+        .allTags()
+        .where((tag) => !TagRepository.isFavoriteTagName(tag))
+        .toList();
     if (!mounted) return;
     final ctrl = TextEditingController();
     _BatchTagChoice? choice;
@@ -1957,6 +1968,137 @@ class _SourceBrowserState extends State<SourceBrowser>
     );
   }
 
+  /// 批量加入/取消收藏：复用批量标签的目录展开、分块与进度，只写 tags/book_tags。
+  Future<void> _batchFavoriteFromSelection({required bool favorite}) async {
+    if (_selectedPaths.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('请先勾选漫画或文件夹')));
+      }
+      return;
+    }
+    final store = LibraryStore.instance;
+    final expanded = await ForegroundWorkCoordinator.instance.runForeground(
+      () => collectBatchTagTargets(
+        selectedPaths: _selectedPaths,
+        currentEntries: _entries,
+        effectiveRootPath: widget.source.effectiveRootPath,
+        isLocalFs: widget.source.isLocalFs,
+        listDirectory: _listForBatchTag,
+        isComicFolder: _comicFolderChecker.call,
+        isComicEntry: _isComicEntry,
+      ),
+    );
+    if (expanded.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('所选路径下没有漫画文件')));
+      }
+      return;
+    }
+    if (!mounted) return;
+    final progress = ValueNotifier<BatchTagProgress?>(null);
+    final progressTitle = favorite ? '批量加入收藏' : '批量取消收藏';
+    final progressDialog = showRchDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => ValueListenableBuilder<BatchTagProgress?>(
+        valueListenable: progress,
+        builder: (context, current, _) {
+          final phaseLabel = switch (current?.phase) {
+            BatchTagPhase.indexing => '正在建立离线索引',
+            BatchTagPhase.persisting => favorite ? '正在写入收藏' : '正在移除收藏',
+            BatchTagPhase.complete => '$progressTitle处理完成',
+            null => '正在准备批量操作',
+          };
+          final progressText = current == null
+              ? ''
+              : '${current.processed}/${current.total}';
+          return PopScope(
+            canPop: current?.phase == BatchTagPhase.complete,
+            child: AlertDialog(
+              title: Text(progressTitle),
+              content: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2.5),
+                  ),
+                  const SizedBox(width: 14),
+                  Flexible(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(phaseLabel),
+                        if (progressText.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(progressText),
+                        ],
+                        if (current != null) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            '成功 ${current.succeeded} · 跳过 ${current.skipped} · 失败 ${current.failed}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+
+    BatchTagResult? result;
+    try {
+      result = await store.batchFavorite(
+        widget.source,
+        expanded,
+        favorite: favorite,
+        onProgress: (value) => progress.value = value,
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${favorite ? '加入收藏' : '取消收藏'}失败：${error.runtimeType}',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      await progressDialog;
+      progress.dispose();
+    }
+
+    if (result == null || !mounted) return;
+    if (result.failed == 0) {
+      _selectedPaths.clear();
+      _selectMode = false;
+    }
+    _safeSetState(() {});
+    final action = favorite ? '加入收藏' : '取消收藏';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          result.failed == 0
+              ? '$action：已处理 ${result.processed}/${result.total}，成功 ${result.succeeded}，跳过 ${result.skipped}'
+              : '$action未完全完成：成功 ${result.succeeded}，跳过 ${result.skipped}，失败 ${result.failed}；可保留选择后重试',
+        ),
+      ),
+    );
+  }
+
   void _onCompactToolbarAction(String action) {
     switch (action) {
       case 'sort_alpha':
@@ -1996,6 +2138,12 @@ class _SourceBrowserState extends State<SourceBrowser>
       case 'selection_tag':
         _batchTagFromSelection();
         return;
+      case 'selection_favorite_add':
+        _batchFavoriteFromSelection(favorite: true);
+        return;
+      case 'selection_favorite_remove':
+        _batchFavoriteFromSelection(favorite: false);
+        return;
       case 'selection_exit':
         _safeSetState(() {
           _selectedPaths.clear();
@@ -2010,10 +2158,7 @@ class _SourceBrowserState extends State<SourceBrowser>
   ) {
     if (_selectMode) {
       return [
-        PopupMenuItem(
-          value: 'selection_all',
-          child: mark(const Text('全选')),
-        ),
+        PopupMenuItem(value: 'selection_all', child: mark(const Text('全选'))),
         PopupMenuItem(
           value: 'selection_clear',
           enabled: _selectedPaths.isNotEmpty,
@@ -2023,6 +2168,16 @@ class _SourceBrowserState extends State<SourceBrowser>
           value: 'selection_tag',
           enabled: _selectedPaths.isNotEmpty,
           child: const Text('批量打标签'),
+        ),
+        PopupMenuItem(
+          value: 'selection_favorite_add',
+          enabled: _selectedPaths.isNotEmpty,
+          child: const Text('加入收藏'),
+        ),
+        PopupMenuItem(
+          value: 'selection_favorite_remove',
+          enabled: _selectedPaths.isNotEmpty,
+          child: const Text('取消收藏'),
         ),
         const PopupMenuDivider(),
         const PopupMenuItem(value: 'selection_exit', child: Text('退出选择')),
@@ -2088,7 +2243,7 @@ class _SourceBrowserState extends State<SourceBrowser>
       // 避让状态栏，≥600dp 宿主(home 无 AppBar)下顶栏会与状态栏重叠 → 整体包 SafeArea。
       body: SafeArea(
         child: ListenableBuilder(
-          listenable: LibraryStore.instance,
+          listenable: _browserStoreListenable,
           builder: (context, _) => Stack(
             children: [
               Column(
@@ -2154,6 +2309,28 @@ class _SourceBrowserState extends State<SourceBrowser>
                                     icon: const Icon(Icons.label),
                                     tooltip: '批量打标签',
                                     onPressed: _batchTagFromSelection,
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(
+                                      Icons.bookmark_add_outlined,
+                                    ),
+                                    tooltip: '加入收藏',
+                                    onPressed: _selectedPaths.isEmpty
+                                        ? null
+                                        : () => _batchFavoriteFromSelection(
+                                            favorite: true,
+                                          ),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(
+                                      Icons.bookmark_remove_outlined,
+                                    ),
+                                    tooltip: '取消收藏',
+                                    onPressed: _selectedPaths.isEmpty
+                                        ? null
+                                        : () => _batchFavoriteFromSelection(
+                                            favorite: false,
+                                          ),
                                   ),
                                   IconButton(
                                     icon: const Icon(Icons.close),
@@ -2515,6 +2692,9 @@ class _SourceBrowserState extends State<SourceBrowser>
           remoteAssetId: remoteEntry?.assetId,
           remoteSession: _session,
           preferUnifiedRemote: !widget.source.isLocalFs,
+          isFavorite: TagRepository.instance.isFavoriteBook(
+            bookKeyOf(widget.source.type, widget.source.id, e.path),
+          ),
           onTap: _selectMode
               ? () {}
               : comicTapHandler(
@@ -2619,6 +2799,9 @@ class _SourceBrowserState extends State<SourceBrowser>
           ? remoteEntry?.assetId
           : remoteEntry?.representativeAssetId,
       remoteSession: _session,
+      isFavorite: TagRepository.instance.isFavoriteBook(
+        bookKeyOf(widget.source.type, widget.source.id, bookPath),
+      ),
       onLongPress:
           !_selectMode && kind == _FolderCoverKind.book && isCompact(context)
           ? () => showComicDetailPrompt(context, onDetails: details)
@@ -2745,7 +2928,27 @@ class _SourceBrowserState extends State<SourceBrowser>
                   ),
                 )
               : Icon(Icons.menu_book),
-          title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          title: Row(
+            children: [
+              if (TagRepository.instance.isFavoriteBook(
+                bookKeyOf(widget.source.type, widget.source.id, e.path),
+              )) ...[
+                const Icon(
+                  Icons.bookmark,
+                  size: 15,
+                  color: kFavoriteAccentColor,
+                ),
+                const SizedBox(width: 4),
+              ],
+              Expanded(
+                child: Text(
+                  e.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
           subtitle: Text(fmtSize(e.size)),
           onTap: _selectMode
               ? () => _safeSetState(
@@ -2820,6 +3023,7 @@ class _ComicFolderCoverCard extends StatefulWidget {
   final String? firstComicFile;
   final String? remoteAssetId;
   final BigInt? remoteSession;
+  final bool isFavorite;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
 
@@ -2832,6 +3036,7 @@ class _ComicFolderCoverCard extends StatefulWidget {
     this.firstComicFile,
     this.remoteAssetId,
     this.remoteSession,
+    this.isFavorite = false,
     required this.onTap,
     this.onLongPress,
   });
@@ -2889,7 +3094,20 @@ class _ComicFolderCoverCardState extends State<_ComicFolderCoverCard> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Expanded(child: _buildCover()),
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  _buildCover(),
+                  if (widget.isFavorite)
+                    const Positioned(
+                      left: 8,
+                      top: 8,
+                      child: FavoriteBookmarkBadge(),
+                    ),
+                ],
+              ),
+            ),
             Container(
               color: compact
                   ? colorScheme.surfaceContainerHighest

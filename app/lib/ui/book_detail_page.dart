@@ -818,6 +818,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
     final hasReadTag = TagRepository.instance
         .bookKeysForTag('已读')
         .contains(bookKey);
+    final hasFavoriteTag = TagRepository.instance.isFavoriteBook(bookKey);
     final hasAiTag = TagRepository.instance
         .bookKeysForTag('AI超分')
         .contains(bookKey);
@@ -836,7 +837,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
     final identifiedTags = <String>{
       ..._meta.metaTags,
       ...TagRepository.instance.tagsForBook(bookKey),
-    }.toList();
+    }.where((tag) => !TagRepository.isFavoriteTagName(tag)).toList();
     final visibleTags = _showEhImportedTags
         ? identifiedTags
         : identifiedTags
@@ -951,6 +952,33 @@ class _BookDetailPageState extends State<BookDetailPage> {
                     color: hasReadTag
                         ? Theme.of(context).colorScheme.primary
                         : null,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            // 收藏（保留标签，详情页唯一单本收藏入口）
+            SizedBox(
+              width: 220,
+              child: OutlinedButton.icon(
+                key: const ValueKey('book-favorite-toggle'),
+                onPressed: () {
+                  setState(() {
+                    LibraryStore.instance.setFavorite(bookKey, !hasFavoriteTag);
+                  });
+                },
+                icon: Icon(
+                  hasFavoriteTag ? Icons.bookmark : Icons.bookmark_border,
+                  size: 18,
+                  color: hasFavoriteTag
+                      ? kFavoriteAccentColor
+                      : Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+                label: Text(
+                  hasFavoriteTag ? '已收藏' : '收藏',
+                  style: TextStyle(
+                    color: hasFavoriteTag ? kFavoriteAccentColor : null,
+                    fontWeight: hasFavoriteTag ? FontWeight.w600 : null,
                   ),
                 ),
               ),
@@ -1090,8 +1118,14 @@ class _BookDetailPageState extends State<BookDetailPage> {
             ListenableBuilder(
               listenable: TagRepository.instance,
               builder: (context, _) {
-                final all = LibraryStore.instance.allTags();
-                final bookTags = TagRepository.instance.tagsForBook(bookKey);
+                final all = LibraryStore.instance
+                    .allTags()
+                    .where((tag) => !TagRepository.isFavoriteTagName(tag))
+                    .toList();
+                final bookTags = TagRepository.instance
+                    .tagsForBook(bookKey)
+                    .where((tag) => !TagRepository.isFavoriteTagName(tag))
+                    .toList();
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [

@@ -866,11 +866,10 @@ pub fn resolve_cover_wake_session(
 pub const DEFAULT_SELECTION_REVISION: &str = "default";
 pub const DEFAULT_COVER_PROFILE: &str = "340x480@1";
 
-/// 只有这些 blocker 属于"auth/session 类"——新的有效 session 可以解除它们。
+/// 属于 session 类、可由新有效 session 解除的 blocker 码。
 ///
-/// 这是对**代码自身写入的明确 blocker 码**做类型判断（`error_code()` 中
-/// `Unauthorized → "authExpired"`），不是从字符串反推 retryability。
-/// 其余 blocker（`forbidden` 权限、网络关闭、provider cooldown）一律不因 session-ready 解除。
+/// 115 旧版会把 CDN「直链失效」误写成 `forbidden`，因此 115 的 session 清理会同时
+/// 接收 `forbidden`；非 115 的 `forbidden` 仍按真实权限阻塞处理，不因 session 解除。
 pub const SESSION_BLOCKER_CODES: &[&str] = &["authExpired"];
 
 /// 长期补偿的最短等待：`failed` 后满 6 小时才获得自动补偿**资格**。
@@ -1080,50 +1079,64 @@ pub fn reconcile_cover_compensation_for_source_on(
         }
     }
 
-    // (2) 阻塞解除：仅限 auth/session 类 blocker。码值来自本模块常量（非外部输入），
-    //     因此直接内联进 IN 列表，避免动态绑定参数。
-    if spent < budget.max_jobs && started.elapsed().as_millis() as i64 <= budget.max_wall_time_ms {
-        let codes = SESSION_BLOCKER_CODES
-            .iter()
-            .map(|code| format!("'{code}'"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let remaining = budget.max_jobs - spent;
-        let sql = format!(
-            "SELECT job.job_key FROM remote_cover_job job
-              WHERE job.source_id=?1 AND job.state='blocked'
-                AND job.error_code IN ({codes})
-                AND EXISTS (SELECT 1 FROM remote_scan_epoch epoch
-                             WHERE epoch.source_id=job.source_id
-                               AND epoch.generation=job.generation
-                               AND epoch.session_token=?2)
-              ORDER BY job.updated_at,job.job_key
-              LIMIT ?3"
-        );
-        let mut blocked: Vec<String> = tx
-            .prepare(&sql)?
-            .query_map(
-                params![source_id, session_token, (remaining + 1) as i64],
-                |row| row.get(0),
-            )?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        if blocked.len() > remaining {
-            report.truncated = true;
-            blocked.truncate(remaining);
-        }
-        for job_key in blocked {
-            let changed = tx.execute(
-                "UPDATE remote_cover_job SET state='pending',updated_at=?1,
-                        session_epoch=(SELECT epoch.session_epoch FROM remote_scan_epoch epoch
-                                        WHERE epoch.source_id=remote_cover_job.source_id
-                                          AND epoch.generation=remote_cover_job.generation
-                                          AND epoch.session_token=?3)
-                  WHERE job_key=?2 AND state='blocked'",
-                params![now, job_key, session_token],
+    // (2) 阻塞解除：source 级清理，不要求 blocked job 属于新 session 当前 epoch。
+    // 只要该 source 有绑定当前 session 的 epoch，就把历史 blocked（含旧 generation）
+    // 重挂到该 epoch，交给新会话重试；批处理覆盖全部匹配行（SQL 单语句，成本有界）。
+    if started.elapsed().as_millis() as i64 <= budget.max_wall_time_ms {
+        let target_epoch: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT e.generation,e.session_epoch
+                 FROM remote_scan_epoch e
+                 LEFT JOIN remote_scan_state s ON s.source_id=e.source_id
+                 WHERE e.source_id=?1 AND e.session_token=?2
+                 ORDER BY CASE WHEN s.generation=e.generation THEN 0 ELSE 1 END,
+                          e.generation DESC
+                 LIMIT 1",
+                params![source_id, session_token],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((target_generation, target_session_epoch)) = target_epoch {
+            let source_is_115: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM book_sources WHERE id=?1 AND type='115')",
+                    [source_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            // 旧版把 115 CDN 403 归类为 forbidden 并落成 blocked；重新登录后必须能恢复。
+            // 非 115 的真实 forbidden 仍按权限阻塞处理，不由 session 事件解除。
+            let job_filter = if source_is_115 {
+                "error_code IN ('authExpired','forbidden')"
+            } else {
+                "error_code IN ('authExpired')"
+            };
+            let variant_filter = job_filter.replace("error_code", "job.error_code");
+            let variant_sql = format!(
+                "UPDATE remote_cover_variant SET state='pending',updated_at=?1
+                 WHERE source_id=?2 AND state='blocked' AND EXISTS (
+                   SELECT 1 FROM remote_cover_job job
+                   WHERE job.source_id=remote_cover_variant.source_id
+                     AND job.asset_id=remote_cover_variant.asset_id
+                     AND job.content_revision=remote_cover_variant.content_revision
+                     AND job.selection_revision=remote_cover_variant.selection_revision
+                     AND job.profile=remote_cover_variant.profile
+                     AND job.state='blocked' AND {variant_filter})"
+            );
+            tx.execute(&variant_sql, params![now, source_id])?;
+            let job_sql = format!(
+                "UPDATE remote_cover_job
+                    SET state='pending',error_code=NULL,attempt=0,next_attempt_at=NULL,
+                        lease_owner=NULL,lease_until=NULL,long_retry_pending=0,
+                        long_retry_consumed=0,long_retry_not_before=NULL,
+                        generation=?1,session_epoch=?2,updated_at=?3
+                  WHERE source_id=?4 AND state='blocked' AND {job_filter}"
+            );
+            let cleared = tx.execute(
+                &job_sql,
+                params![target_generation, target_session_epoch, now, source_id],
             )?;
-            if changed == 1 {
-                report.blocker_cleared += 1;
-            }
+            report.blocker_cleared += cleared;
         }
     }
 
@@ -1221,7 +1234,13 @@ pub fn reconcile_cover_compensation_for_source_on(
     if report.compensation_promoted > 0 || report.blocker_cleared > 0 {
         let generation: Option<i64> = tx
             .query_row(
-                "SELECT generation FROM remote_scan_epoch WHERE source_id=?1 AND session_token=?2",
+                "SELECT e.generation
+                   FROM remote_scan_epoch e
+                   LEFT JOIN remote_scan_state s ON s.source_id=e.source_id
+                  WHERE e.source_id=?1 AND e.session_token=?2
+                  ORDER BY CASE WHEN s.generation=e.generation THEN 0 ELSE 1 END,
+                           e.generation DESC
+                  LIMIT 1",
                 params![source_id, session_token],
                 |row| row.get(0),
             )

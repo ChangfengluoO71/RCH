@@ -4,11 +4,13 @@
 // 不整载 library_index；滚动到底加载更多。
 
 import 'package:app/src/rust/api/library.dart' as frb;
+import 'package:app/repository/tag_repository.dart';
 import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/models.dart';
 import 'package:app/ui/book_detail_page.dart';
 import 'package:app/ui/book_navigation.dart';
+import 'package:app/ui/comic_cover.dart';
 import 'package:app/ui/common.dart';
 import 'package:app/ui/opener.dart';
 import 'package:flutter/material.dart';
@@ -59,7 +61,18 @@ class _GlobalSearchResultsState extends State<GlobalSearchResults> {
   @override
   void initState() {
     super.initState();
+    TagRepository.instance.addListener(_onFavoritesChanged);
     _load(clear: true);
+  }
+
+  void _onFavoritesChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    TagRepository.instance.removeListener(_onFavoritesChanged);
+    super.dispose();
   }
 
   @override
@@ -218,11 +231,27 @@ class _GlobalSearchResultsState extends State<GlobalSearchResults> {
               LibraryCatalogStore.statusEmoji(b.status),
               style: const TextStyle(fontSize: 16),
             ),
-            title: Text(
-              b.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 14),
+            title: Row(
+              children: [
+                if (TagRepository.instance.isFavoriteBook(
+                  bookKeyOf(b.sourceType, b.sourceId, b.path),
+                )) ...[
+                  const Icon(
+                    Icons.bookmark,
+                    size: 15,
+                    color: kFavoriteAccentColor,
+                  ),
+                  const SizedBox(width: 4),
+                ],
+                Expanded(
+                  child: Text(
+                    b.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 14),
+                  ),
+                ),
+              ],
             ),
             subtitle: Text(
               '${b.deviceName} / ${b.sourceName} / ${b.path}'

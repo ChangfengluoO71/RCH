@@ -775,7 +775,15 @@ pub fn remote_cover_reset_to_current_profile() -> Result<RemoteCoverResetDto, St
                 SET state='pending',attempt=0,error_code=NULL,next_attempt_at=NULL,
                     lease_owner=NULL,lease_until=NULL,long_retry_pending=0,
                     long_retry_consumed=0,long_retry_not_before=NULL,updated_at=?1
-              WHERE profile=?2 AND state='failed'",
+              WHERE profile=?2 AND (
+                    state='failed'
+                    OR (state='blocked' AND (
+                        error_code='authExpired'
+                        OR (error_code='forbidden' AND source_id IN (
+                            SELECT id FROM book_sources WHERE type='115'
+                        ))
+                    ))
+              )",
             params![now, profile],
         )
         .map_err(|error| error.to_string())? as u32;

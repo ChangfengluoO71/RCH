@@ -114,52 +114,56 @@ class _SettingsGroup extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
         child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (icon != null) ...[
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Icon(icon, size: 18, color: theme.colorScheme.primary),
-                ),
-                const SizedBox(width: 8),
-              ],
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.1,
-                      ),
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (icon != null) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Icon(
+                      icon,
+                      size: 18,
+                      color: theme.colorScheme.primary,
                     ),
-                    if (subtitle != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          subtitle!,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.1,
                         ),
                       ),
-                  ],
+                      if (subtitle != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(
+                            subtitle!,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
-          ),
-          Padding(
-            padding: childPadding,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: children,
+              ],
             ),
-          ),
-        ],
+            Padding(
+              padding: childPadding,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: children,
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -226,10 +230,8 @@ class HomePage extends StatefulWidget {
 
   /// Exercise the real Home layout with only in-memory completion names.
   @visibleForTesting
-  const HomePage.forLayoutTesting({
-    super.key,
-    required List<String> tagNames,
-  }) : _layoutFixtureTags = tagNames;
+  const HomePage.forLayoutTesting({super.key, required List<String> tagNames})
+    : _layoutFixtureTags = tagNames;
 
   final List<String>? _layoutFixtureTags;
 
@@ -247,8 +249,12 @@ class _HomePageState extends State<HomePage> {
   final TextEditingController _searchCtrl = TextEditingController();
   final _scrollingSearchKey = GlobalKey();
   final _tabletSearchKey = GlobalKey(debugLabel: 'tablet sidebar search');
-  final _scrollingSearchFocus = FocusNode(debugLabel: 'scrolling sidebar search');
-  final _stationaryHomeSearchFocus = FocusNode(debugLabel: 'Windows Home search');
+  final _scrollingSearchFocus = FocusNode(
+    debugLabel: 'scrolling sidebar search',
+  );
+  final _stationaryHomeSearchFocus = FocusNode(
+    debugLabel: 'Windows Home search',
+  );
   final _stationaryHomeSearchKey = GlobalKey(debugLabel: 'Windows Home search');
   final _windowsHeaderMenu = MenuController();
   FocusManager? _homeSearchShortcutManager;
@@ -296,7 +302,9 @@ class _HomePageState extends State<HomePage> {
     LibraryStore.instance.addListener(_onLayoutSettingsChanged);
     if (_supportsHomeSearchShortcut) {
       _homeSearchShortcutManager = FocusManager.instance;
-      _homeSearchShortcutManager!.addLateKeyEventHandler(_handleHomeSearchShortcut);
+      _homeSearchShortcutManager!.addLateKeyEventHandler(
+        _handleHomeSearchShortcut,
+      );
     }
     if (widget._layoutFixtureTags == null) {
       LibraryStore.instance.load();
@@ -387,7 +395,8 @@ class _HomePageState extends State<HomePage> {
         (focusedContext.widget is EditableText ||
             focusedContext.findAncestorWidgetOfExactType<EditableText>() !=
                 null ||
-            focusedContext.findAncestorWidgetOfExactType<TextField>() != null)) {
+            focusedContext.findAncestorWidgetOfExactType<TextField>() !=
+                null)) {
       return KeyEventResult.ignored;
     }
 
@@ -425,7 +434,9 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     LibraryStore.instance.removeListener(_onLayoutSettingsChanged);
-    _homeSearchShortcutManager?.removeLateKeyEventHandler(_handleHomeSearchShortcut);
+    _homeSearchShortcutManager?.removeLateKeyEventHandler(
+      _handleHomeSearchShortcut,
+    );
     _stationaryHomeSearchFocus.dispose();
     _scrollingSearchFocus.dispose();
     _searchCtrl.dispose();
@@ -592,7 +603,8 @@ class _HomePageState extends State<HomePage> {
               const VerticalDivider(width: 1),
               Expanded(
                 child: DesktopHomeTaskLane(
-                  windows: !kIsWeb &&
+                  windows:
+                      !kIsWeb &&
                       defaultTargetPlatform == TargetPlatform.windows,
                   child: _buildContent(),
                 ),
@@ -615,12 +627,18 @@ class _HomePageState extends State<HomePage> {
     return Scaffold(
       body: Column(
         children: [
-          header ? _buildWindowsHeader(context, usable) : const SizedBox.shrink(),
+          header
+              ? _buildWindowsHeader(context, usable)
+              : const SizedBox.shrink(),
           Expanded(
             child: Row(
               children: [
-                header ? const SizedBox.shrink() : _buildWideNavigation(context),
-                header ? const SizedBox.shrink() : const VerticalDivider(width: 1),
+                header
+                    ? const SizedBox.shrink()
+                    : _buildWideNavigation(context),
+                header
+                    ? const SizedBox.shrink()
+                    : const VerticalDivider(width: 1),
                 Expanded(
                   child: DesktopHomeTaskLane(
                     windows: true,
@@ -729,10 +747,8 @@ class _HomePageState extends State<HomePage> {
     }
     return WindowsWorkspaceRail(
       panelHeight: panelHeight,
-      sidebarBuilder: (close) => _buildSidebar(
-        beforeBrowse: close,
-        scrollHeader: true,
-      ),
+      sidebarBuilder: (close) =>
+          _buildSidebar(beforeBrowse: close, scrollHeader: true),
     );
   }
 
@@ -848,9 +864,9 @@ class _HomePageState extends State<HomePage> {
               onPressed: _toggleCompactTagSearch,
             ),
           if (_section == 'tags')
-             _buildTagSortButton(
-               (sort) => setState(() => _compactTagSort = sort),
-             ),
+            _buildTagSortButton(
+              (sort) => setState(() => _compactTagSort = sort),
+            ),
         ],
       ),
       body: Column(
@@ -999,8 +1015,10 @@ class _HomePageState extends State<HomePage> {
         _buildSearchHeader(
           scrollWithSidebar: scrollHeader,
           restoreScrolledSearchFocus: scrollHeader && restoreSearchFocus,
-          stationaryWindowsSearchShortcut: _supportsHomeSearchShortcut &&
-              !scrollHeader && beforeBrowse == null,
+          stationaryWindowsSearchShortcut:
+              _supportsHomeSearchShortcut &&
+              !scrollHeader &&
+              beforeBrowse == null,
         ),
       sidebarNav(Icons.history, '最近阅读', 'recent'),
       sidebarNav(Icons.analytics, '阅读统计', 'stats'),
@@ -1015,10 +1033,7 @@ class _HomePageState extends State<HomePage> {
             child: SingleChildScrollView(
               key: const ValueKey('home-sidebar-header-scroll'),
               primary: false,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: header,
-              ),
+              child: Column(mainAxisSize: MainAxisSize.min, children: header),
             ),
           )
         else
@@ -1060,7 +1075,8 @@ class _HomePageState extends State<HomePage> {
   );
 
   Widget _completionInkSurface(Widget list) {
-    final wideTablet = isAndroidPlatform &&
+    final wideTablet =
+        isAndroidPlatform &&
         resolveLayoutProfile(context).tablet &&
         !isCompact(context);
     if (!_usesWindowsWorkspace && !wideTablet) return list;
@@ -1185,42 +1201,44 @@ class _HomePageState extends State<HomePage> {
               constraints: scrollWithSidebar
                   ? null
                   : const BoxConstraints(maxHeight: 150),
-              child: _completionInkSurface(ListView(
-                padding: EdgeInsets.zero,
-                shrinkWrap: true,
-                primary: scrollWithSidebar ? false : null,
-                physics: scrollWithSidebar
-                    ? const NeverScrollableScrollPhysics()
-                    : null,
-                children: completions
-                    .map(
-                      (t) => ListTile(
-                        dense: true,
-                        visualDensity: VisualDensity.compact,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                        ),
-                        title: Text(
-                          '#$t',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Colors.amber,
-                            fontWeight: FontWeight.w600,
+              child: _completionInkSurface(
+                ListView(
+                  padding: EdgeInsets.zero,
+                  shrinkWrap: true,
+                  primary: scrollWithSidebar ? false : null,
+                  physics: scrollWithSidebar
+                      ? const NeverScrollableScrollPhysics()
+                      : null,
+                  children: completions
+                      .map(
+                        (t) => ListTile(
+                          dense: true,
+                          visualDensity: VisualDensity.compact,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10,
                           ),
+                          title: Text(
+                            '#$t',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Colors.amber,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          onTap: () {
+                            _onTapCompletion(
+                              t,
+                              revealSidebarSearch: restoreScrolledSearchFocus,
+                            );
+                            if (revealTabletSearch) {
+                              _revealTabletSearchAfterCompletion();
+                            }
+                          },
                         ),
-                        onTap: () {
-                          _onTapCompletion(
-                            t,
-                            revealSidebarSearch: restoreScrolledSearchFocus,
-                          );
-                          if (revealTabletSearch) {
-                            _revealTabletSearchAfterCompletion();
-                          }
-                        },
-                      ),
-                    )
-                    .toList(),
-              )),
+                      )
+                      .toList(),
+                ),
+              ),
             ),
           // 已选标签 Chip
           if (_tags.isNotEmpty)
@@ -1775,6 +1793,19 @@ class _HomePageState extends State<HomePage> {
             ),
           )
         : ComicCover(source: source, path: record.path);
+    final favoriteCover = TagRepository.instance.isFavoriteBook(record.key)
+        ? Stack(
+            fit: StackFit.expand,
+            children: [
+              cover,
+              const Positioned(
+                left: 6,
+                top: 6,
+                child: FavoriteBookmarkBadge(size: 22),
+              ),
+            ],
+          )
+        : cover;
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -1787,7 +1818,7 @@ class _HomePageState extends State<HomePage> {
               borderRadius: BorderRadius.circular(8),
               child: SizedBox(
                 width: coverWidth,
-                child: AspectRatio(aspectRatio: 0.66, child: cover),
+                child: AspectRatio(aspectRatio: 0.66, child: favoriteCover),
               ),
             ),
             const SizedBox(width: 12),
@@ -1905,6 +1936,7 @@ class _HomePageState extends State<HomePage> {
         path: record.path,
         title: record.title,
         subtitle: '读到 ${record.lastPage + 1} 页 · 看过 ${record.readCount} 次',
+        isFavorite: TagRepository.instance.isFavoriteBook(record.key),
         onTap: comicTapHandler(
           context,
           canRead: !source.remoteOnly,
@@ -1970,12 +2002,14 @@ class _HomePageState extends State<HomePage> {
     if (_usesCompactHomeSearch && _section == 'recent') {
       return _buildCompactRecentResults(list);
     }
-    final showContinue = !kIsWeb &&
+    final showContinue =
+        !kIsWeb &&
         _section == 'recent' &&
         showWideContinueReading(
           defaultTargetPlatform,
           tablet: resolveLayoutProfile(context).tablet,
-          unfiltered: _textSearch.trim().isEmpty &&
+          unfiltered:
+              _textSearch.trim().isEmpty &&
               _tags.isEmpty &&
               _tagDraft.trim().isEmpty,
         );
@@ -2084,6 +2118,9 @@ class _HomePageState extends State<HomePage> {
                         title: r.title,
                         subtitle:
                             '读到 ${r.lastPage + 1} 页 · 看过 ${r.readCount} 次',
+                        isFavorite: TagRepository.instance.isFavoriteBook(
+                          r.key,
+                        ),
                         onTap: comicTapHandler(
                           c,
                           canRead: !s.remoteOnly,
@@ -3218,19 +3255,31 @@ class _HomePageState extends State<HomePage> {
           )
           .toList(growable: false);
       final compactTagEditor = !_usesWindowsWorkspace && isCompact(c);
-      final q = (compactTagEditor ? _compactTagQuery : _textSearch).toLowerCase();
+      final q = (compactTagEditor ? _compactTagQuery : _textSearch)
+          .toLowerCase();
       final desktopSort = _usesWindowsWorkspace
           ? (_windowsTagSort ?? (windowsHeader ? 'count' : null))
           : null;
+      final favoriteStat = stats
+          .where((s) => TagRepository.isFavoriteTagName(s.$1))
+          .toList();
+      final favoriteRow = (
+        TagRepository.favoriteTagName,
+        TagRepository.instance.favoriteBookKeys.length,
+        favoriteStat.isEmpty ? 0 : favoriteStat.first.$3,
+      );
       final filtered =
           (q.isEmpty
                   ? stats
                   : stats.where((s) => s.$1.toLowerCase().contains(q)))
+              .where((s) => !TagRepository.isFavoriteTagName(s.$1))
               .toList();
       if (compactTagEditor) {
         filtered.sort(_compareCompactTagRows);
       } else if (desktopSort != null) {
-        filtered.sort((a, b) => _compareCompactTagRows(a, b, sort: desktopSort));
+        filtered.sort(
+          (a, b) => _compareCompactTagRows(a, b, sort: desktopSort),
+        );
       }
       final metaTags = filtered.where((s) => metaSet.contains(s.$1)).toList();
       final normalTags = filtered
@@ -3355,18 +3404,20 @@ class _HomePageState extends State<HomePage> {
             child: filtered.isEmpty
                 ? _buildTagManagerEmptyState(
                     c,
-                    showNoResults: (compactTagEditor || windowsHeader) &&
-                         q.isNotEmpty && stats.isNotEmpty,
-                     onClear: () {
-                       if (compactTagEditor) {
-                         _compactTagSearchCtrl.clear();
-                         setState(() => _compactTagQuery = '');
-                       } else {
-                         _searchCtrl.clear();
-                         _onSearch('');
-                       }
-                     },
-                   )
+                    showNoResults:
+                        (compactTagEditor || windowsHeader) &&
+                        q.isNotEmpty &&
+                        stats.isNotEmpty,
+                    onClear: () {
+                      if (compactTagEditor) {
+                        _compactTagSearchCtrl.clear();
+                        setState(() => _compactTagQuery = '');
+                      } else {
+                        _searchCtrl.clear();
+                        _onSearch('');
+                      }
+                    },
+                  )
                 : ListView(
                     key: isCompact(c)
                         ? const PageStorageKey<String>('compact-tags-v2')
@@ -3375,6 +3426,27 @@ class _HomePageState extends State<HomePage> {
                       horizontal: isCompact(c) ? 16 : 0,
                     ),
                     children: [
+                      if (q.isEmpty || favoriteRow.$1.toLowerCase().contains(q))
+                        ListTile(
+                          key: const ValueKey('tag-favorite-pinned'),
+                          leading: const Icon(
+                            Icons.bookmark,
+                            size: 20,
+                            color: kFavoriteAccentColor,
+                          ),
+                          title: Text(
+                            '收藏 (${favoriteRow.$2} 本 · ${favoriteRow.$3} 次阅读)',
+                            style: const TextStyle(
+                              color: kFavoriteAccentColor,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          onTap: () => setState(() {
+                            _detailTag = TagRepository.favoriteTagName;
+                            _tagDetailFutureKey = null;
+                            _tagDetailFuture = null;
+                          }),
+                        ),
                       ...orderedGroups.map(
                         (g) => PageStorage(
                           // Expansion state is owned by _metaExpandedGroups;
@@ -3465,11 +3537,22 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
           child: Row(
             children: [
+              if (TagRepository.isFavoriteTagName(tag)) ...[
+                const Icon(
+                  Icons.bookmark,
+                  size: 18,
+                  color: kFavoriteAccentColor,
+                ),
+                const SizedBox(width: 4),
+              ],
               Text(
-                '标签: $tag',
-                style: const TextStyle(
+                TagRepository.isFavoriteTagName(tag) ? '收藏' : '标签: $tag',
+                style: TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w600,
+                  color: TagRepository.isFavoriteTagName(tag)
+                      ? kFavoriteAccentColor
+                      : null,
                 ),
               ),
               const Spacer(),
@@ -3541,6 +3624,9 @@ class _HomePageState extends State<HomePage> {
                             title: r.title,
                             subtitle:
                                 '读到 ${r.lastPage + 1} 页 · 看过 ${r.readCount} 次',
+                            isFavorite: TagRepository.instance.isFavoriteBook(
+                              r.key,
+                            ),
                             onTap: comicTapHandler(
                               c,
                               canRead: !s.remoteOnly,
@@ -3908,7 +3994,9 @@ class _HomePageState extends State<HomePage> {
                     child: Material(
                       color: s.bookOpenStrategy == st
                           ? Theme.of(context).colorScheme.primaryContainer
-                          : Theme.of(context).colorScheme.surfaceContainerHighest
+                          : Theme.of(context)
+                                .colorScheme
+                                .surfaceContainerHighest
                                 .withValues(alpha: 0.45),
                       borderRadius: BorderRadius.circular(12),
                       clipBehavior: Clip.antiAlias,
@@ -3928,9 +4016,9 @@ class _HomePageState extends State<HomePage> {
                                 size: 20,
                                 color: s.bookOpenStrategy == st
                                     ? Theme.of(context).colorScheme.primary
-                                    : Theme.of(context)
-                                          .colorScheme
-                                          .onSurfaceVariant,
+                                    : Theme.of(
+                                        context,
+                                      ).colorScheme.onSurfaceVariant,
                               ),
                               const SizedBox(width: 10),
                               Expanded(
@@ -4345,7 +4433,12 @@ class _HomePageState extends State<HomePage> {
         ], icon: Icons.palette_outlined),
         section('显示', [
           if (dynamicColorsAvailable) ...[
-            Text('配色来源', style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+            Text(
+              '配色来源',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -4382,7 +4475,12 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 12),
           ],
           if (showRchPalettes) ...[
-            Text('配色方案', style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+            Text(
+              '配色方案',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
             const SizedBox(height: 8),
             LayoutBuilder(
               builder: (context, constraints) {
@@ -4424,7 +4522,12 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
           const SizedBox(height: 18),
-          Text('应用字体', style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
+          Text(
+            '应用字体',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              fontWeight: FontWeight.w600,
+            ),
+          ),
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
             initialValue: s.appFont,
@@ -4534,9 +4637,7 @@ class _HomePageState extends State<HomePage> {
             ),
             const SizedBox(height: 6),
             Text(
-              micaSupported
-                  ? '主窗口使用云母背景。'
-                  : '需要 Windows 11 22H2 或更高版本。',
+              micaSupported ? '主窗口使用云母背景。' : '需要 Windows 11 22H2 或更高版本。',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
@@ -4825,8 +4926,7 @@ Future<Cloud115FolderChoice?> _pickMobile139RootFolder({
       context: context,
       builder: (c) => Cloud115FolderPickerDialog(
         title: '选择移动云盘漫画文件夹',
-        listDirectory: (path) =>
-            mobile139List(session: session.id, path: path),
+        listDirectory: (path) => mobile139List(session: session.id, path: path),
         initialPath: session.root,
       ),
     );

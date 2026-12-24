@@ -1219,6 +1219,39 @@ class _RemoteCoverStateException implements Exception {
 }
 
 /// 漫画卡片：封面 + 标题 + 副标题，海报墙通用。
+const Color kFavoriteAccentColor = Color(0xFF3E8E5A);
+
+/// 海报墙收藏角标：左上角绿色圆角小方块 + 白色书签。
+class FavoriteBookmarkBadge extends StatelessWidget {
+  const FavoriteBookmarkBadge({super.key, this.size = 26});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: Semantics(
+      label: '已收藏',
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: kFavoriteAccentColor,
+          borderRadius: BorderRadius.circular(size * 0.27),
+          boxShadow: const [
+            BoxShadow(
+              color: Color(0x40000000),
+              blurRadius: 4,
+              offset: Offset(0, 1),
+            ),
+          ],
+        ),
+        alignment: Alignment.center,
+        child: Icon(Icons.bookmark, size: size * 0.62, color: Colors.white),
+      ),
+    ),
+  );
+}
+
 class ComicCard extends StatelessWidget {
   final BookSource source;
   final String path;
@@ -1229,6 +1262,7 @@ class ComicCard extends StatelessWidget {
   final String? remoteAssetId;
   final BigInt? remoteSession;
   final bool preferUnifiedRemote;
+  final bool isFavorite;
 
   const ComicCard({
     super.key,
@@ -1241,6 +1275,7 @@ class ComicCard extends StatelessWidget {
     this.remoteAssetId,
     this.remoteSession,
     this.preferUnifiedRemote = false,
+    this.isFavorite = false,
   });
 
   @override
@@ -1281,7 +1316,20 @@ class ComicCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 // Keep this slot stable when the viewport switches presentation.
-                Expanded(child: cover),
+                Expanded(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      cover,
+                      if (isFavorite)
+                        const Positioned(
+                          left: 8,
+                          top: 8,
+                          child: FavoriteBookmarkBadge(),
+                        ),
+                    ],
+                  ),
+                ),
                 if (supportsAlignedCaption)
                   // Paint below InkWell's feedback, with a stable draw order
                   // even when a focused card crosses the width breakpoint.

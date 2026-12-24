@@ -1562,6 +1562,10 @@ class LibraryStore extends ChangeNotifier {
 
   void renameTag(String oldName, String newName) {
     if (newName.isEmpty || oldName == newName) return;
+    if (TagRepository.isFavoriteTagName(oldName) ||
+        TagRepository.isFavoriteTagName(newName)) {
+      return;
+    }
     for (final m in metas.values) {
       if (m.tags.contains(oldName)) {
         m.tags.remove(oldName);
@@ -1583,6 +1587,7 @@ class LibraryStore extends ChangeNotifier {
   }
 
   void deleteTag(String name) {
+    if (TagRepository.isFavoriteTagName(name)) return;
     for (final m in metas.values) {
       m.tags.remove(name);
       if (m.author == name) m.author = '';
@@ -1648,10 +1653,48 @@ class LibraryStore extends ChangeNotifier {
     () => _batchTag(src, targets, tag, onProgress: onProgress),
   );
 
+  /// Batch-add or batch-remove the reserved favorite tag. Unlike ordinary
+  /// batchTag it never writes BookMeta.tags (so favorites stay a pure tag
+  /// projection and cannot be overwritten by metadata/scraping).
+  Future<BatchTagResult> batchFavorite(
+    BookSource src,
+    Iterable<BatchTagTarget> targets, {
+    required bool favorite,
+    void Function(BatchTagProgress progress)? onProgress,
+  }) => ForegroundWorkCoordinator.instance.runForeground(
+    () => _batchTag(
+      src,
+      targets,
+      TagRepository.favoriteTagName,
+      link: favorite,
+      onProgress: onProgress,
+    ),
+  );
+
+  /// Toggle favorite for one book; updates memory immediately and schedules
+  /// the normal debounced SQLite + JSON save (same pattern as 已读).
+  bool setFavorite(String bookKey, bool favorite) {
+    final key = normalizePersistedBookKey(bookKey);
+    final changed = favorite
+        ? TagRepository.instance.linkFavorite(key)
+        : TagRepository.instance.unlinkFavorite(key);
+    var metaChanged = false;
+    final meta = metas[key];
+    if (meta != null && meta.tags.any(TagRepository.isFavoriteTagName)) {
+      meta.tags.removeWhere(TagRepository.isFavoriteTagName);
+      metaChanged = true;
+    }
+    if (!changed && !metaChanged) return false;
+    notifyListeners();
+    unawaited(saveToDisk());
+    return true;
+  }
+
   Future<BatchTagResult> _batchTag(
     BookSource src,
     Iterable<BatchTagTarget> targets,
     String tag, {
+    bool link = true,
     void Function(BatchTagProgress progress)? onProgress,
   }) async {
     final previousBatch = _batchTagTail;
@@ -1672,6 +1715,7 @@ class LibraryStore extends ChangeNotifier {
     final targetList = uniqueTargets.values.toList(growable: false);
     final duplicateCount = supplied.length - targetList.length;
     final normalizedTag = tag.trim();
+    final isFavoriteTag = TagRepository.isFavoriteTagName(normalizedTag);
     var succeeded = 0;
     var skipped = duplicateCount;
     var failed = 0;
@@ -1792,7 +1836,7 @@ class LibraryStore extends ChangeNotifier {
       indexStopwatch.stop();
 
       String? existingField;
-      if (normalizedTag != '已读') {
+      if (normalizedTag != '已读' && !isFavoriteTag) {
         for (final meta in metas.values) {
           if (meta.author == normalizedTag) {
             existingField = 'author';
@@ -1827,7 +1871,17 @@ class LibraryStore extends ChangeNotifier {
           final current = metas[key];
           BookMeta? updated;
           BookMetaDto? metaDto;
-          if (normalizedTag != '已读') {
+          if (isFavoriteTag) {
+            // Legacy data may have stored 收藏 in BookMeta.tags; strip it so
+            // unfavorite is durable and not resurrected by JSON-to-tag migration.
+            if (current != null &&
+                current.tags.any(TagRepository.isFavoriteTagName)) {
+              updated = BookMeta.fromJson(current.toJson());
+              updated.tags.removeWhere(TagRepository.isFavoriteTagName);
+              metaDto = _metaDto(updated);
+              stagedMetas[key] = updated;
+            }
+          } else if (normalizedTag != '已读') {
             updated = current == null
                 ? BookMeta(key: key)
                 : BookMeta.fromJson(current.toJson());
@@ -1891,24 +1945,38 @@ class LibraryStore extends ChangeNotifier {
               stagedMetas[key] = updated;
             }
           }
-          writes.add(
-            BatchTagWriteDto(
-              bookKey: key,
-              tagName: normalizedTag,
-              meta: metaDto,
-            ),
-          );
+          if (link) {
+            writes.add(
+              BatchTagWriteDto(
+                bookKey: key,
+                tagName: normalizedTag,
+                meta: metaDto,
+              ),
+            );
+          } else if (metaDto != null) {
+            stagedMetas.putIfAbsent(key, () => updated!);
+          }
           links.add((bookKey: key, tagName: normalizedTag));
         }
 
         try {
-          await dbApplyBatchTagWrites(writes: writes);
+          if (link) {
+            await dbApplyBatchTagWrites(writes: writes);
+          } else {
+            for (final entry in links) {
+              await dbUnlinkTag(bookKey: entry.bookKey, tagName: entry.tagName);
+            }
+            for (final entry in stagedMetas.entries) {
+              await dbUpsertMeta(meta: _metaDto(entry.value));
+            }
+          }
           for (final entry in stagedMetas.entries) {
             _books.updateMeta(entry.value);
           }
-          tagsChanged =
-              TagRepository.instance.linkMany(links, notify: false) ||
-              tagsChanged;
+          final changedLinks = link
+              ? TagRepository.instance.linkMany(links, notify: false)
+              : TagRepository.instance.unlinkMany(links, notify: false);
+          tagsChanged = changedLinks || tagsChanged;
           succeeded += chunk.length;
         } catch (error) {
           failed += chunk.length;

@@ -528,6 +528,8 @@ fn scan_error(error: anyhow::Error) -> RemoteScanError {
         || text.contains("authentication was rejected")
     {
         RemoteScanError::Unauthorized
+    } else if text.contains("直链失效") {
+        RemoteScanError::TransientNetwork("direct_link_expired".into())
     } else if text.contains("403")
         || text.contains("权限")
         || text.contains("forbidden")
@@ -572,9 +574,12 @@ fn scan_io_error(error: io::Error) -> RemoteScanError {
         || text.contains("authentication was rejected")
     {
         RemoteScanError::Unauthorized
+    } else if text.contains("直链失效") {
+        // CDN 直链过期是可恢复的：调用方会失效缓存并重取一次；即便重取后仍
+        // 失败，也应进入有界重试/长期补偿，而不是被永久 blocked。
+        RemoteScanError::TransientNetwork("direct_link_expired".into())
     } else if text.contains("403")
         || text.contains("forbidden")
-        || text.contains("直链失效")
         || text.contains("access to the smb share or path was denied")
     {
         RemoteScanError::Forbidden
@@ -600,6 +605,13 @@ fn scan_io_error(error: io::Error) -> RemoteScanError {
     } else {
         RemoteScanError::Provider("range_read_failed".into())
     }
+}
+
+fn is_direct_link_expired_io(error: &io::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    error.kind() == io::ErrorKind::PermissionDenied
+        || text.contains("直链失效")
+        || text.contains("direct link")
 }
 
 impl RemoteProviderAdapter for SessionRemoteAdapter {
@@ -699,7 +711,15 @@ impl RemoteProviderAdapter for SessionRemoteAdapter {
             }
             RemoteSessionClient::Cloud115Cookie(c) => {
                 let info = c.downurl(&provider_path).map_err(scan_error)?;
-                c.read_range_url(&info.url, offset, &mut bytes)
+                match c.read_range_url(&info.url, offset, &mut bytes) {
+                    Ok(read) => Ok(read),
+                    Err(error) if is_direct_link_expired_io(&error) => {
+                        c.invalidate_downurl(&provider_path);
+                        let refreshed = c.downurl(&provider_path).map_err(scan_error)?;
+                        c.read_range_url(&refreshed.url, offset, &mut bytes)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             RemoteSessionClient::Quark(c) => {
                 let info = c.downlink(&provider_path).map_err(scan_error)?;
@@ -998,6 +1018,25 @@ mod remote_scan_adapter_tests {
         ] {
             assert!(!sanitized.contains(secret));
         }
+    }
+
+    #[test]
+    fn expired_115_direct_link_is_transient_not_forbidden() {
+        let error = scan_io_error(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "115 直链失效，请重试",
+        ));
+        assert!(matches!(
+            error,
+            RemoteScanError::TransientNetwork(ref code) if code == "direct_link_expired"
+        ));
+        assert!(is_direct_link_expired_io(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "115 直链失效，请重试"
+        )));
+        // A real 403 without direct-link semantics is still a permission blocker.
+        let forbidden = scan_io_error(io::Error::new(io::ErrorKind::PermissionDenied, "HTTP 403 Forbidden"));
+        assert_eq!(forbidden, RemoteScanError::Forbidden);
     }
 
     #[test]

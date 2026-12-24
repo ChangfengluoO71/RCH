@@ -301,6 +301,33 @@ pub fn delete_remote_rows_for_source_on(
     source_id: &str,
     book_key_prefix: &str,
 ) -> Result<usize> {
+    // Collect cover blobs referenced by this source before deleting its
+    // variant/ref rows. Content-addressed `remote_cover_blob` has no source
+    // column, so without this they would become unreachable disk garbage.
+    let has_blob_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_cover_blob')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    let mut affected_blobs: Vec<(String, String)> = Vec::new();
+    if has_blob_table {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT b.blob_key,b.relative_path
+               FROM remote_cover_blob b
+              WHERE EXISTS(SELECT 1 FROM remote_cover_ref r
+                            WHERE r.blob_key=b.blob_key AND r.source_id=?1)
+                 OR EXISTS(SELECT 1 FROM remote_cover_variant v
+                            WHERE v.blob_key=b.blob_key AND v.source_id=?1)",
+        ) {
+            if let Ok(rows) = stmt.query_map([source_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                affected_blobs = rows.filter_map(Result::ok).collect();
+            }
+        }
+    }
     let mut removed = 0usize;
     for table in REMOTE_SOURCE_SCOPED_TABLES {
         removed += conn.execute(
@@ -313,6 +340,47 @@ pub fn delete_remote_rows_for_source_on(
             &format!("DELETE FROM {table} WHERE book_key LIKE ?1"),
             params![format!("{book_key_prefix}%")],
         )?;
+    }
+    let mut orphan_paths: Vec<String> = Vec::new();
+    for (blob_key, relative_path) in affected_blobs {
+        let still_referenced: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM remote_cover_ref WHERE blob_key=?1)
+                     OR EXISTS(SELECT 1 FROM remote_cover_variant WHERE blob_key=?1)",
+                [&blob_key],
+                |row| row.get(0),
+            )
+            .unwrap_or(true);
+        if still_referenced {
+            continue;
+        }
+        if conn
+            .execute(
+                "DELETE FROM remote_cover_blob WHERE blob_key=?1",
+                [&blob_key],
+            )
+            .unwrap_or(0)
+            == 1
+        {
+            removed += 1;
+            if !relative_path.trim().is_empty() {
+                orphan_paths.push(relative_path);
+            }
+        }
+    }
+    if !orphan_paths.is_empty() {
+        let root = crate::cache::cache_root();
+        for relative_path in orphan_paths {
+            let path = std::path::Path::new(&relative_path);
+            if path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                continue;
+            }
+            let _ = std::fs::remove_file(root.join(path));
+        }
     }
     Ok(removed)
 }
@@ -2991,6 +3059,68 @@ mod orphan_cleanup_tests {
 
         // 幂等：再跑一次不再有可删行。
         assert_eq!(purge_orphan_remote_rows_on(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn deleting_a_source_reclaims_its_orphan_cover_blobs_and_files() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO book_sources(id,type,fingerprint,path,root_id)
+             VALUES('doomed','115','fp2','/','/')",
+            [],
+        )
+        .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "rch_orphan_cover_blob_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("cache/cover")).unwrap();
+        crate::cache::set_custom_cache_root(root.to_str().unwrap());
+        std::fs::write(root.join("cache/cover/doomed-a.cover-v2"), b"a").unwrap();
+        std::fs::write(root.join("cache/cover/doomed-b.cover-v2"), b"b").unwrap();
+        std::fs::write(root.join("cache/cover/alive.cover-v2"), b"c").unwrap();
+        conn.execute_batch(
+            "INSERT INTO remote_cover_blob(
+                 blob_key,relative_path,format,byte_size,width,height,checksum,storage_version)
+             VALUES('blob-doomed-a','cache/cover/doomed-a.cover-v2','rgba',1,1,1,'a',2),
+                   ('blob-doomed-b','cache/cover/doomed-b.cover-v2','rgba',1,1,1,'b',2),
+                   ('blob-alive','cache/cover/alive.cover-v2','rgba',1,1,1,'c',2);
+             INSERT INTO remote_cover_ref(
+                 owner_key,blob_key,role,source_id,asset_id,dependency_revision)
+             VALUES('owner-doomed','blob-doomed-a','variant','doomed','asset-a','cr'),
+                   ('owner-alive','blob-alive','variant','alive','asset-c','cr');
+             INSERT INTO remote_cover_variant(
+                 source_id,asset_id,content_revision,selection_revision,profile,
+                 blob_key,state,revision,is_previous_revision,updated_at)
+             VALUES('doomed','asset-b','cr','default','340x480@1',
+                    'blob-doomed-b','ready',1,0,1);",
+        )
+        .unwrap();
+
+        delete_remote_rows_for_source_on(&conn, "doomed", "115|doomed|").unwrap();
+
+        let doomed_blobs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM remote_cover_blob WHERE blob_key LIKE 'blob-doomed-%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(doomed_blobs, 0, "deleted source's blob rows must be reclaimed");
+        let alive_blobs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM remote_cover_blob WHERE blob_key='blob-alive'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(alive_blobs, 1, "other sources' blobs must survive");
+        assert!(!root.join("cache/cover/doomed-a.cover-v2").exists());
+        assert!(!root.join("cache/cover/doomed-b.cover-v2").exists());
+        assert!(root.join("cache/cover/alive.cover-v2").exists());
+        crate::cache::set_custom_cache_root("");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 删除某个源时，其 remote_* 行（含 `book_key` 前缀关联的两张表）必须一次清干净。

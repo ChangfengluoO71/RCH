@@ -85,6 +85,10 @@ struct DeviceCodeData {
 
 #[derive(Debug, Deserialize)]
 struct QrStatusData {
+    // 115 在“尚未扫码”时返回 `{"code":0,"data":{}}`（缺省 status=0）；
+    // 只有扫码/确认后才带 status（1/2/-1/-2）。缺 default 会让正常等待态
+    // 被判成 JSON 解析失败。
+    #[serde(default)]
     status: i32,
 }
 
@@ -2297,6 +2301,17 @@ mod tests {
         *client.waf_cooldown_until.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
         assert!(client.ensure_web_request_allowed().is_ok());
         assert!(client.waf_cooldown_until.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn web_qr_status_accepts_empty_data_while_waiting() {
+        let waiting: AuthResp<QrStatusData> =
+            serde_json::from_str(r#"{"state":1,"code":0,"message":"","data":{}}"#).unwrap();
+        assert_eq!(waiting.data.map(|d| d.status).unwrap_or(0), 0);
+        let scanned: AuthResp<QrStatusData> =
+            serde_json::from_str(r#"{"state":1,"code":0,"message":"","data":{"status":1}}"#)
+                .unwrap();
+        assert_eq!(scanned.data.map(|d| d.status).unwrap_or(0), 1);
     }
 
     #[test]

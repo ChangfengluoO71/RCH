@@ -10,6 +10,35 @@ All notable changes to RCH will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.4] — 2026-12-24
+
+### Added
+
+- 漫画收藏：把「收藏」作为保留标签复用现有 `tags` / `book_tags`（不新增表、字段或同步实体），在详情页新增「收藏 / 已收藏」书签按钮；封面左上角显示绿色圆角块 + 白色书签角标（不挡点击/长按，不依赖封面是否加载成功），列表布局显示小书签图标；覆盖书源海报墙、标签详情、首页最近/历史与本地结果、全局搜索。
+- 标签管理置顶固定绿色「收藏」行（`收藏 (N 本 · M 次阅读)`），排在作者/类别/系列/AI 超分/状态之前；不可改名、不可删除；搜索时仅关键词匹配才显示；收藏详情复用标签详情海报墙，未读收藏同样显示，空收藏显示空状态。
+- 书源海报墙批量选择菜单新增「加入收藏」「取消收藏」，复用文件夹递归展开、进度弹窗与结果统计；收藏不写 `BookMeta.tags`，沿用「已读」的保留标签特判；旧 `BookMeta.tags` 中的「收藏」转成标签关联并在批量操作时持久清理；已有同名「收藏」标签自动合并；加载时自动确保保留标签存在（同步端误删可补回）。
+- 删除书源回收孤儿封面缓存：`delete_remote_rows_for_source_on` 删除源数据前收集该源 ref/variant 引用的 `remote_cover_blob`，删完 source/book_key 表后删除仍未被任何 ref/variant 引用的 blob 行及 `cache_root()` 下文件；拒绝绝对路径与 `..`，其它源仍引用的 blob 保留。
+
+### Changed
+
+- 115 封面直链失效（CDN 403「115 直链失效，请重试」）归为可重试的瞬时错误 `direct_link_expired`，不再落 `blocked/forbidden`；115 Cookie 读取 Range 遇到直链失效时先使 `downurl` 缓存失效并重取一次，再进入有界重试/补偿。
+- 115 登录就绪后的封面补偿改为源级清理：只要该源有绑定当前 session 的 epoch，就把该源所有旧 generation 的 `blocked/authExpired` 与 115 历史误写的 `blocked/forbidden` 任务及 variant 批量重挂到当前 generation/epoch，清空 error/attempt/lease 并 bump revision；非 115 的真实权限 `forbidden` 保持阻塞。
+- `remote_cover_reset_to_current_profile` 重排队同时包含 `authExpired` blocked 与 115 legacy `forbidden` blocked。
+- 115 扫码轮询等待态返回 `{"code":0,"data":{}}`（无 `status`）时按等待处理，不再报解析失败（`QrStatusData.status` 加 `serde(default)`）。
+
+### Fixed
+
+- 修复 115 在其它设备重新登录后，旧会话封面长期显示“暂不可用”且旧 generation 阻塞无法解除的问题；MuMu 115 真实账号预置 7 个旧 generation blocked（3 `forbidden` + 4 `authExpired`），重新扫码后 `cleared=7`，全量扫描 354 本后 7 个全部恢复 ready，可用 319/354、失败 35、blocked 0。
+- 修复 115 扫码等待态被误报“解析 115 扫码状态失败”。
+- 修复删除书源后仅被该源引用的封面 blob 缓存文件残留在磁盘的问题；补回归测试覆盖孤儿清理与其它源保留。
+
+### Tests
+
+- `flutter analyze --no-pub` 无问题；Flutter 全量 671 通过 / 1 跳过；Rust lib 隔离套件 627 通过 / 6 忽略。
+- 远程封面契约 7 个目标 71 项全部通过：compensation 17、nested_wake 5、progress 8、reconcile_wake 1、revision 12、stream 10、remote_scan 18。
+- 新增/更新测试：保留标签不可改名删除与缓存收藏键集合、详情页收藏切换、`ComicCard` 角标；115 直链失效为瞬时错误、115 扫码等待空 data；session-ready 清除旧 generation 阻塞、非 115 `forbidden` 保持阻塞；删源回收孤儿 blob 文件。
+- Windows debug 与 Android x86_64 debug 构建成功（Android 在 MuMu 实测收藏与 115 重登恢复）；Windows 安装包由 tag 触发的 Release 工作流产出。
+
 ## [0.7.3] — 2026-12-23
 
 ### Added

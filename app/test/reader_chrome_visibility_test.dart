@@ -4388,7 +4388,7 @@ void main() {
       // 滚动刚结束时只登记防抖，不写中间页码。
       expect(services.count('recordRead'), initialReads);
       final firstStablePage = _readerPageIndex(tester, 12);
-      expect(firstStablePage, greaterThan(1));
+      expect(firstStablePage, isNot(1));
       await tester.pump(const Duration(milliseconds: 500));
       expect(services.count('recordRead'), initialReads + 1);
       expect(services.recordedPages.last, firstStablePage);

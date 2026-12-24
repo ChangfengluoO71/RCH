@@ -501,6 +501,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   void _beginWebtoonMultiTouch() {
     if (!_webtoonMultiTouchLocked) {
       _webtoonMultiTouchLocked = true;
+      _cancelWebtoonTargetStabilize();
       _attachWebtoonPointerRoute();
       _webtoonNavigation.cancelPendingForUserGesture();
       _webtoonScrollGeneration++;
@@ -908,6 +909,10 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   /// 条漫程序化滚动(底部按钮/键盘)进行中:期间不做锚点补偿,避免与滚动动画互相拉扯。
   bool _webtoonProgrammaticScroll = false;
   bool _webtoonUserScrollActive = false;
+  double _webtoonDisplayWidth = 0;
+  Timer? _webtoonStabilizeTimer;
+  int? _webtoonStabilizeTarget;
+  int _webtoonStabilizeAttempts = 0;
 
   /// 保留显式远跳目标，直到其首帧布局完成，避免布局期间把预取窗口移回列表起点。
   int? _webtoonLoadTarget;
@@ -965,6 +970,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     _webtoonScrollGeneration++;
     _webtoonProgrammaticScroll = false;
     _webtoonUserScrollActive = false;
+    _cancelWebtoonTargetStabilize();
     _webtoonLoadTarget = _mode == ReadMode.webtoon && !_bytes.containsKey(_page)
         ? _page
         : null;
@@ -1222,6 +1228,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     _webtoonScrollGeneration++;
     _webtoonProgrammaticScroll = false;
     _webtoonUserScrollActive = false;
+    _cancelWebtoonTargetStabilize();
     _webtoonLoadTarget = null;
     _webtoonPendingAttachPage = null;
     _prefetchDirection = 0;
@@ -1680,6 +1687,46 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     return source == null
         ? bookKeyOf('local', 'local', widget.path)
         : bookKeyOf(source.type, source.id, widget.path);
+  }
+
+  /// 条漫页在 SliverVariedExtentList 里必须先有确定的显示高度：
+  /// 从图片头读出宽高，按当前列表宽度换算成逻辑高度，再交给高度模型和
+  /// itemExtentBuilder，保证 ListView 的布局偏移与模型始终一致。
+  Future<double?> _measureWebtoonImageHeight(
+    Uint8List bytes,
+    int page,
+    double displayWidth,
+  ) async {
+    if (displayWidth <= 0) return null;
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final width = descriptor.width;
+      final height = descriptor.height;
+      if (width <= 0 || height <= 0) return null;
+      final pages = _webtoonDisplayPages(page);
+      if (pages.length <= 1) {
+        return displayWidth * height / width;
+      }
+      final turns = pages.first.quarterTurns % 4;
+      final orientedWidth = turns.isOdd ? height : width;
+      final orientedHeight = turns.isOdd ? width : height;
+      var total = 0.0;
+      for (final displayPage in pages) {
+        final cropWidth =
+            orientedWidth * (displayPage.cropRight - displayPage.cropLeft);
+        if (cropWidth <= 0) return null;
+        total += displayWidth * orientedHeight / cropWidth;
+      }
+      return total;
+    } catch (_) {
+      return null;
+    } finally {
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
   }
 
   Future<({int width, int height, Uint8List rgba})?> _decodeWidePreview(
@@ -2219,6 +2266,9 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     }
 
     if (!isCurrent()) return;
+    final webtoonDisplayWidth = _webtoonDisplayWidth > 0
+        ? _webtoonDisplayWidth
+        : MediaQuery.sizeOf(context).width;
     if (currentState?.status != _PageLoadStatus.loading ||
         currentState?.attempts != attempt) {
       setState(() {
@@ -2250,18 +2300,25 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
             );
       if (!prefetch) _logPageLoadTiming('success', watch.elapsedMilliseconds);
       if (!isCurrent()) return;
+      final previousHeight =
+          _mode == ReadMode.webtoon ? _webtoonNavigation.heightFor(page) : 0.0;
+      if (_mode == ReadMode.webtoon) {
+        final measuredHeight = await _measureWebtoonImageHeight(
+          original,
+          page,
+          webtoonDisplayWidth,
+        );
+        if (!isCurrent()) return;
+        if (measuredHeight != null &&
+            measuredHeight.isFinite &&
+            measuredHeight > 0) {
+          _webtoonNavigation.measure(page, measuredHeight);
+        }
+        _webtoonAnchor.announceGrowth(page, previousHeight);
+      }
       if (page == _page) {
         _observeCurrentCompletion();
       }
-      final previousHeight = page < _webtoonHeights.length
-          ? _webtoonHeights[page]
-          : 0.0;
-      _webtoonAnchor.announceGrowth(
-        page,
-        previousHeight > 0
-            ? previousHeight
-            : _webtoonNavigation.heightFor(page),
-      );
       setState(() {
         _bytes[page] = original;
         _loadedSourceWidths[page] = targetWidth;
@@ -2666,6 +2723,46 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     });
   }
 
+  void _cancelWebtoonTargetStabilize() {
+    _webtoonStabilizeTimer?.cancel();
+    _webtoonStabilizeTimer = null;
+    _webtoonStabilizeTarget = null;
+    _webtoonStabilizeAttempts = 0;
+  }
+
+  void _scheduleWebtoonTargetStabilize(int page) {
+    _webtoonStabilizeTarget = page;
+    _webtoonStabilizeAttempts = 0;
+    _scheduleWebtoonStabilizeTimer();
+  }
+
+  void _scheduleWebtoonStabilizeTimer() {
+    _webtoonStabilizeTimer?.cancel();
+    _webtoonStabilizeTimer = Timer(const Duration(milliseconds: 350), () {
+      _webtoonStabilizeTimer = null;
+      if (!mounted ||
+          _mode != ReadMode.webtoon ||
+          _book == null ||
+          !_webtoonCtrl.hasClients ||
+          _webtoonMultiTouchLocked) {
+        return;
+      }
+      final target = _webtoonStabilizeTarget;
+      if (target == null) return;
+      final pending = _webtoonNavigation.pendingTarget;
+      if (pending != null && pending != target) return;
+      if (_webtoonStabilizeAttempts < 2 &&
+          (_page != target || pending != target)) {
+        _webtoonStabilizeAttempts++;
+        _scrollWebtoonToPage(target, stabilize: false);
+        _scheduleWebtoonStabilizeTimer();
+      } else {
+        _webtoonStabilizeTarget = null;
+        _webtoonStabilizeAttempts = 0;
+      }
+    });
+  }
+
   double _webtoonCenteredOffset(WebtoonNavigationIntent intent) {
     final position = _webtoonCtrl.position;
     final top = _webtoonNavigation.offsetForIntent(intent);
@@ -2676,7 +2773,8 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         .toDouble();
   }
 
-  void _scrollWebtoonToPage(int page) {
+  void _scrollWebtoonToPage(int page, {bool stabilize = true}) {
+    if (stabilize) _scheduleWebtoonTargetStabilize(page);
     final generation = ++_webtoonScrollGeneration;
     _webtoonProgrammaticScroll = false;
     _webtoonNavigation.freezeUnknownHeight();
@@ -3232,6 +3330,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     _flushPendingReadProgress(commitCurrentPage: true);
+    _cancelWebtoonTargetStabilize();
     _programmaticViewTarget = null;
     _paneMenuSession?.dismiss();
     _paneMenuSession = null;
@@ -3819,6 +3918,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     _schedulePendingWebtoonJumpAfterAttach();
     return LayoutBuilder(
       builder: (context, constraints) {
+        _webtoonDisplayWidth = constraints.maxWidth;
         final decodeWidth =
             (constraints.maxWidth * MediaQuery.devicePixelRatioOf(context))
                 .ceil()
@@ -3839,6 +3939,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                 }
                 if (notification.dragDetails != null) {
                   _webtoonUserScrollActive = true;
+                  _cancelWebtoonTargetStabilize();
                   _webtoonNavigation.cancelPendingForUserGesture();
                   _webtoonScrollGeneration++;
                   _webtoonProgrammaticScroll = false;
@@ -3866,6 +3967,11 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                   ? const NeverScrollableScrollPhysics()
                   : null,
               itemCount: book.pageCount,
+              // 用同一张高度表决定每项布局高度；否则 SliverList 会用已构建项
+              // 的平均高度估算远跳位置，和 WebtoonNavigationModel 的估算偏移
+              // 越差越远，视图落到未请求的页上变成永久转圈。
+              itemExtentBuilder: (index, _) =>
+                  _webtoonNavigation.heightFor(index),
               itemBuilder: (context, page) {
                 final bytes = _bytes[page];
                 late final Widget item;
@@ -3903,6 +4009,29 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                         );
                       }
                       _webtoonHeights[page] = height;
+
+                      // 安全兜底：如果 Sliver 因估算差异把未加载页建在了视口附近，
+                      // 不能因为页号超出模型窗口就永远不请求它。
+                      if (bytes == null) {
+                        final viewportCtx = _webtoonListKey.currentContext;
+                        final viewportObj = viewportCtx?.findRenderObject();
+                        if (viewportObj is RenderBox) {
+                          final top = viewportObj
+                              .globalToLocal(
+                                renderObject.localToGlobal(Offset.zero),
+                              )
+                              .dy;
+                          if (top <
+                                  viewportObj.size.height +
+                                      webtoonPageLoadRadius *
+                                          webtoonPlaceholderHeight &&
+                              top + height >
+                                  -webtoonPageLoadRadius *
+                                      webtoonPlaceholderHeight) {
+                            _ensure(page);
+                          }
+                        }
+                      }
 
                       // A placeholder is only a layout estimate. It must
                       // not be fed back into the measured image heights.

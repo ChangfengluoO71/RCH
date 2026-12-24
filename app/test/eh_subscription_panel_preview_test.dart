@@ -163,11 +163,8 @@ void main() {
     // 兜底断言：确认面板确实渲染了关键控件（防止"截了个空白图"）。
     // 注意主按钮文案随状态变化（运行中为「扫描中…」，空闲为「开始扫描」）。
     expect(find.text('EH 订阅与自动化'), findsOneWidget);
-    final primary = tester.widget<FilledButton>(
-      find.byType(FilledButton).first,
-    );
     expect(
-      find.text(primary.onPressed == null ? '扫描中…' : '立即运行完整工作流'),
+      find.byKey(const ValueKey('eh-daily-time-picker')),
       findsOneWidget,
     );
     expect(find.text('高级选项'), findsOneWidget);

@@ -24,6 +24,7 @@ enum EhDailyCoordinatorStatus {
   waitingForOutputDirectory,
   waitingForCurrentRun,
   waitingForNextDate,
+  waitingForScheduledTime,
   persistenceFailed,
   claimed,
   running,
@@ -161,12 +162,15 @@ class EhDailyRunRecord {
 class EhDailyAutomationState {
   const EhDailyAutomationState({
     this.dailyEnabled = false,
+    this.dailyTimeMinutes = 0,
     this.lastAutoAttemptDate,
     this.lastRun,
     this.lastAutoRun,
   });
 
   final bool dailyEnabled;
+  /// 每天计划时间（本地分钟数 0..1439）。
+  final int dailyTimeMinutes;
   final String? lastAutoAttemptDate;
   final EhDailyRunRecord? lastRun;
 
@@ -180,11 +184,13 @@ class EhDailyAutomationState {
 
   EhDailyAutomationState copyWith({
     bool? dailyEnabled,
+    int? dailyTimeMinutes,
     Object? lastAutoAttemptDate = _unchanged,
     Object? lastRun = _unchanged,
     Object? lastAutoRun = _unchanged,
   }) => EhDailyAutomationState(
     dailyEnabled: dailyEnabled ?? this.dailyEnabled,
+    dailyTimeMinutes: (dailyTimeMinutes ?? this.dailyTimeMinutes).clamp(0, 1439),
     lastAutoAttemptDate: identical(lastAutoAttemptDate, _unchanged)
         ? this.lastAutoAttemptDate
         : lastAutoAttemptDate as String?,
@@ -198,6 +204,7 @@ class EhDailyAutomationState {
 
   Map<String, Object?> toJson() => {
     'daily_enabled': dailyEnabled,
+    'daily_time_minutes': dailyTimeMinutes,
     'last_auto_attempt_date': lastAutoAttemptDate,
     'last_run': lastRun?.toJson(),
     'last_auto_run': lastAutoRun?.toJson(),
@@ -208,6 +215,8 @@ class EhDailyAutomationState {
     final rawAutoRun = json['last_auto_run'];
     return EhDailyAutomationState(
       dailyEnabled: json['daily_enabled'] as bool? ?? false,
+      dailyTimeMinutes: ((json['daily_time_minutes'] as num?)?.toInt() ?? 0)
+          .clamp(0, 1439),
       lastAutoAttemptDate: json['last_auto_attempt_date'] as String?,
       lastRun: rawRun is Map
           ? EhDailyRunRecord.fromJson(Map<String, Object?>.from(rawRun))
@@ -408,7 +417,10 @@ class EhDailyCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> _syncBackgroundSchedule() async {
     if (!_isAndroid || headless) return true;
     try {
-      await _backgroundScheduler.sync(host.dailyAutomation.dailyEnabled);
+      await _backgroundScheduler.sync(
+        host.dailyAutomation.dailyEnabled,
+        minuteOfDay: host.dailyAutomation.dailyTimeMinutes,
+      );
       return true;
     } catch (_) {
       _setStatus(
@@ -479,6 +491,14 @@ class EhDailyCoordinator extends ChangeNotifier with WidgetsBindingObserver {
           _setStatus(EhDailyCoordinatorStatus.claimed);
           await _launchPendingClaim(lease);
         });
+        return;
+      }
+    }
+    if (lastAttempt == null || today.compareTo(lastAttempt) > 0) {
+      final now = clock.nowLocal();
+      final scheduledMinutes = automation.dailyTimeMinutes.clamp(0, 1439);
+      if (now.hour * 60 + now.minute < scheduledMinutes) {
+        _setStatus(EhDailyCoordinatorStatus.waitingForScheduledTime);
         return;
       }
     }
@@ -705,9 +725,33 @@ class EhDailyCoordinator extends ChangeNotifier with WidgetsBindingObserver {
       _wakeTimer.cancel();
       return;
     }
-    _wakeTimer.schedule(clock.untilNextLocalMidnight(), () {
+    final minutes = host.dailyAutomation.dailyTimeMinutes.clamp(0, 1439);
+    // 0 点沿用原午夜边界计算，保留 DST 日长处理；自定义时间按本地时钟计算。
+    final delay = minutes == 0
+        ? clock.untilNextLocalMidnight()
+        : _untilNextScheduledLocalTime();
+    _wakeTimer.schedule(delay, () {
       unawaited(wake());
     });
+  }
+
+  Duration _untilNextScheduledLocalTime() {
+    final now = clock.nowLocal();
+    final minutes = host.dailyAutomation.dailyTimeMinutes.clamp(0, 1439);
+    var target = DateTime(
+      now.year,
+      now.month,
+      now.day,
+      minutes ~/ 60,
+      minutes % 60,
+    );
+    if (!target.isAfter(now)) {
+      target = target.add(const Duration(days: 1));
+    }
+    final delay = target.difference(now);
+    return delay.isNegative || delay == Duration.zero
+        ? const Duration(seconds: 1)
+        : delay;
   }
 
   void _setStatus(EhDailyCoordinatorStatus value, [String? detail]) {

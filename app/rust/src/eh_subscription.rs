@@ -119,6 +119,8 @@ impl EhNetworkSettings {
 #[serde(default)]
 pub struct EhAutomationSettings {
     pub daily_enabled: bool,
+    /// 用户选择的每日运行时间（本地分钟数 0..1439）；缺省 0 兼容旧规则。
+    pub daily_time_minutes: u16,
     pub last_auto_attempt_date: Option<String>,
     pub last_run: Option<EhAutomationRun>,
     pub last_auto_run: Option<EhAutomationRun>,
@@ -128,6 +130,7 @@ impl Default for EhAutomationSettings {
     fn default() -> Self {
         Self {
             daily_enabled: false,
+            daily_time_minutes: 0,
             last_auto_attempt_date: None,
             last_run: None,
             last_auto_run: None,

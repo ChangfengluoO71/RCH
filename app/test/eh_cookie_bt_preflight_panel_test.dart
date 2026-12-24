@@ -36,6 +36,7 @@ void main() {
           home: Scaffold(
             body: SingleChildScrollView(
               child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
                 storeOverride: store,
                 btSourcesOverride: [_cookieSource()],
                 btBatchPreferencesLoader: () async =>
@@ -78,6 +79,7 @@ void main() {
       expect(find.textContaining('确认批量处理'), findsOneWidget);
       await tester.tap(find.text('确认开始批次').last);
       await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 100));
 
       expect(batchCalls, 1);
       expect(store.dailyAutomation.dailyEnabled, isFalse);
@@ -115,6 +117,7 @@ void main() {
           home: Scaffold(
             body: SingleChildScrollView(
               child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
                 storeOverride: store,
                 btSourcesOverride: [_cookieSource()],
                 btBatchPreferencesLoader: () async =>
@@ -185,6 +188,7 @@ void main() {
         home: Scaffold(
           body: SingleChildScrollView(
             child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
               storeOverride: _store(),
               btSourcesOverride: [source],
               btTargetSelectionOverride: _targetSelection,
@@ -258,6 +262,7 @@ void main() {
         home: Scaffold(
           body: SingleChildScrollView(
             child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
               storeOverride: store,
               btSourcesOverride: [_cookieSource()],
               btTargetSelectionOverride: _targetSelection,
@@ -287,6 +292,7 @@ void main() {
         home: Scaffold(
           body: SingleChildScrollView(
             child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
               storeOverride: _store(),
               btSourcesOverride: [_cookieSource()],
               btTargetSelectionOverride: _targetSelection,
@@ -322,6 +328,7 @@ void main() {
         home: Scaffold(
           body: SingleChildScrollView(
             child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
               storeOverride: _store(),
               btSourcesOverride: [_cookieSource()],
               btTargetSelectionOverride: _targetSelection,
@@ -367,6 +374,7 @@ void main() {
       home: Scaffold(
         body: SingleChildScrollView(
           child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
             storeOverride: _store(),
             btSourcesOverride: [first, second],
             btBatchPreferencesLoader: () async => savedPreferences,
@@ -463,6 +471,7 @@ void main() {
         home: Scaffold(
           body: SingleChildScrollView(
             child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
               storeOverride: store,
               btSourcesOverride: [source],
               btTargetSelectionOverride: _targetSelection,
@@ -609,6 +618,7 @@ void main() {
           home: Scaffold(
             body: SingleChildScrollView(
               child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
                 storeOverride: store,
                 btSourcesOverride: [_cookieSource()],
                 btTargetSelectionOverride: _targetSelection,
@@ -669,6 +679,7 @@ void main() {
         home: Scaffold(
           body: SingleChildScrollView(
             child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
               storeOverride: _store(),
               btSourcesOverride: [_cookieSource()],
               btTargetSelectionOverride: _targetSelection,
@@ -699,6 +710,7 @@ void main() {
         home: Scaffold(
           body: SingleChildScrollView(
             child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
               storeOverride: _store(),
               btSourcesOverride: [source],
               btBatchPreferencesLoader: () async =>
@@ -760,6 +772,7 @@ void main() {
           home: Scaffold(
             body: SingleChildScrollView(
               child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
                 storeOverride: store,
                 btSourcesOverride: [source],
                 btTargetSelectionOverride: _targetSelection,
@@ -801,6 +814,7 @@ void main() {
           home: Scaffold(
             body: SingleChildScrollView(
               child: EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
                 storeOverride: store,
                 btSourcesOverride: [source],
                 btBatchPreferencesLoader: () async =>
@@ -854,6 +868,7 @@ void main() {
                 key: const PageStorageKey<String>('compact-settings'),
                 children: [
                   EhSubscriptionPanel(
+              legacyRunButtonForTest: true,
                     storeOverride: store,
                     btSourcesOverride: [_cookieSource()],
                     btBatchPreferencesLoader: () async =>
@@ -889,12 +904,7 @@ void main() {
       await tester.ensureVisible(advanced);
       await tester.tap(advanced);
       await tester.pumpAndSettle();
-      final run = find.byKey(const ValueKey('eh-full-workflow-run'));
-      await tester.ensureVisible(run);
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(run);
-      await tester.pumpAndSettle();
-      await tester.tap(run);
+      await tester.tap(find.byKey(const ValueKey('eh-full-workflow-run')));
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
       await tester.tap(find.text('确认开始批次').last);

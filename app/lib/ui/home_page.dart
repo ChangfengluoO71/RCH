@@ -43,6 +43,7 @@ import 'package:app/ui/eh_torrent_summary_card.dart';
 import 'package:app/ui/eh_subscription_panel.dart';
 import 'package:app/ui/global_search.dart';
 import 'package:app/ui/opener.dart';
+import 'package:app/ui/settings_navigation.dart';
 import 'package:app/ui/poster_grid.dart';
 import 'package:app/ui/remote_scan_status.dart';
 import 'package:app/ui/source_browser.dart';
@@ -51,7 +52,6 @@ import 'package:app/ui/sync_panel.dart';
 import 'package:app/ui/tablet_home_viewport.dart';
 import 'package:app/ui/tablet_sidebar_presentation.dart';
 import 'package:app/ui/sftp_host_key_dialog.dart';
-import 'package:app/ui/scrape_panel.dart';
 import 'package:app/ui/update_panel.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:app/ui/rch_overlay.dart';
@@ -295,6 +295,7 @@ class _HomePageState extends State<HomePage> {
     // Keep one merged listenable for the lifetime of the page. Recreating
     // Listenable.merge on every parent rebuild causes needless detach/attach
     // work in the tag manager, especially while the search field is active.
+    SettingsNavigation.register(_openSettingsCategoryByTitle);
     _tagManagerListenable = Listenable.merge([
       LibraryStore.instance,
       TagRepository.instance,
@@ -433,6 +434,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    SettingsNavigation.unregister(_openSettingsCategoryByTitle);
     LibraryStore.instance.removeListener(_onLayoutSettingsChanged);
     _homeSearchShortcutManager?.removeLateKeyEventHandler(
       _handleHomeSearchShortcut,
@@ -3800,7 +3802,6 @@ class _HomePageState extends State<HomePage> {
       buildChildren: (s) => [
         _remoteSources(s),
         _localComics(s),
-        const ScrapePanel(),
         const SizedBox(height: 20),
         const _SettingsSurface(child: EhAutoScrapePanel()),
       ],
@@ -3855,6 +3856,16 @@ class _HomePageState extends State<HomePage> {
       buildChildren: (_) => [const _SettingsSurface(child: UpdatePanel())],
     ),
   ];
+
+  void _openSettingsCategoryByTitle(String title) {
+    final categories = _settingsCategories();
+    for (final category in categories) {
+      if (category.title == title) {
+        _openSettingsCategory(category);
+        return;
+      }
+    }
+  }
 
   void _openSettingsCategory(_SettingsCategorySpec category) {
     final theme = Theme.of(context);

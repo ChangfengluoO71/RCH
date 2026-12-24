@@ -32,8 +32,20 @@ object EhDailyBackgroundScheduler {
                             result.error("bad_args", "enabled is required", null)
                             return@setMethodCallHandler
                         }
+                        val minuteOfDay = (call.argument<Int>("minuteOfDay") ?: 0)
+                            .coerceIn(0, 1439)
                         val operation = if (enabled) {
+                            val now = java.util.Calendar.getInstance()
+                            val next = java.util.Calendar.getInstance().apply {
+                                set(java.util.Calendar.HOUR_OF_DAY, minuteOfDay / 60)
+                                set(java.util.Calendar.MINUTE, minuteOfDay % 60)
+                                set(java.util.Calendar.SECOND, 0)
+                                set(java.util.Calendar.MILLISECOND, 0)
+                                if (!after(now)) add(java.util.Calendar.DAY_OF_YEAR, 1)
+                            }
+                            val initialDelay = (next.timeInMillis - now.timeInMillis).coerceAtLeast(0L)
                             val request = PeriodicWorkRequestBuilder<EhDailyWorker>(6, TimeUnit.HOURS)
+                                .setInitialDelay(initialDelay, TimeUnit.MILLISECONDS)
                                 .setConstraints(
                                     Constraints.Builder()
                                         .setRequiredNetworkType(NetworkType.CONNECTED)

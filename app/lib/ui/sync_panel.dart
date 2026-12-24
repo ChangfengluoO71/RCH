@@ -90,16 +90,6 @@ class _SyncPanelState extends State<SyncPanel> {
     if (mounted) _snack(r);
   }
 
-  Future<void> _syncNow() async {
-    await AutomationCoordinator.instance.runCycle(trigger: 'manual-sync');
-    final m = AutomationCoordinator.instance.lastStatus;
-    if (mounted) {
-      setState(() {});
-      await _refreshMeta();
-      _snack(m);
-    }
-  }
-
   Widget _configField(
     String label,
     TextEditingController ctrl, {
@@ -192,11 +182,6 @@ class _SyncPanelState extends State<SyncPanel> {
               onPressed: _testWebdav,
               icon: const Icon(Icons.wifi_tethering, size: 18),
               label: const Text('测试连接'),
-            ),
-            TextButton.icon(
-              onPressed: _syncNow,
-              icon: const Icon(Icons.sync, size: 18),
-              label: const Text('同步并生成 proposal'),
             ),
             Row(
               mainAxisSize: MainAxisSize.min,

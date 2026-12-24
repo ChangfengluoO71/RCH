@@ -521,4 +521,21 @@ void main() {
 
     AiUpscaleManager.instance.debugSetTasks([]);
   });
+  testWidgets('空闲时任务面板仍常驻后台任务条目和运行按钮', (tester) async {
+    final registry = LongTaskRegistry();
+    AiUpscaleManager.instance.debugSetTasks([]);
+    await tester.pumpWidget(_host(LongTaskSurface(registry: registry)));
+    await tester.pump();
+    await _openPanel(tester);
+    expect(find.text('暂无可显示的任务'), findsNothing);
+    for (final key in ['sync', 'scrape', 'eh_auto_scrape', 'eh_workflow']) {
+      expect(find.byKey(ValueKey('long_task_action_$key')), findsOneWidget);
+      expect(
+        find.byKey(ValueKey('long_task_action_${key}_run')),
+        findsOneWidget,
+      );
+    }
+    await _unmount(tester);
+  });
+
 }

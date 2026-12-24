@@ -367,6 +367,31 @@ void main() {
       },
     );
 
+    test('custom daily time waits until the scheduled local minute', () async {
+      final host = _FakeHost(
+        state: const EhDailyAutomationState(
+          dailyEnabled: true,
+          dailyTimeMinutes: 10 * 60,
+        ),
+      );
+      final wakeTimer = _FakeWakeTimer();
+      final coordinator = _coordinator(
+        host,
+        now: DateTime(2026, 10, 11, 9, 0),
+        wakeTimer: wakeTimer,
+      );
+
+      await coordinator.start();
+
+      expect(host.runCalls, 0);
+      expect(
+        coordinator.status,
+        EhDailyCoordinatorStatus.waitingForScheduledTime,
+      );
+      expect(wakeTimer.delay, const Duration(hours: 1));
+      coordinator.dispose();
+    });
+
     test('fall-back DST day uses the 25-hour local boundary', () async {
       final host = _FakeHost(
         state: const EhDailyAutomationState(dailyEnabled: true),
@@ -499,7 +524,7 @@ class _FakeClock implements EhDailyClock {
 class _FakeBackgroundScheduler implements EhDailyBackgroundScheduler {
   final changes = <bool>[];
   @override
-  Future<void> sync(bool enabled) async => changes.add(enabled);
+  Future<void> sync(bool enabled, {int minuteOfDay = 0}) async => changes.add(enabled);
 }
 
 class _FakeWakeTimer implements EhDailyWakeTimer {

@@ -115,10 +115,8 @@ void main() {
         ),
       ),
     );
-    await tester.ensureVisible(
-      find.byKey(const ValueKey('eh-full-workflow-run')),
-    );
-    await tester.tap(find.byKey(const ValueKey('eh-full-workflow-run')));
+    // 运行按钮已迁移到任务进度浮层；这里验证同一 store 的手动运行失败仍会显示。
+    await store.run(source: EhDailyRunSource.manual);
     await tester.pumpAndSettle();
 
     expect(collectCalls, 1);

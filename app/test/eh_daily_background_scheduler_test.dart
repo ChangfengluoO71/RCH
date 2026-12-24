@@ -34,8 +34,8 @@ void main() {
     await scheduler.sync(false);
     expect(calls.map((call) => call.method), ['setEnabled', 'setEnabled']);
     expect(calls.map((call) => call.arguments), [
-      {'enabled': true},
-      {'enabled': false},
+      {'enabled': true, 'minuteOfDay': 0},
+      {'enabled': false, 'minuteOfDay': 0},
     ]);
   });
 

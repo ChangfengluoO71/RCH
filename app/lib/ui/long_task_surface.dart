@@ -1,5 +1,14 @@
+import 'dart:async';
+
 import 'package:app/store/ai_upscale_manager.dart';
+import 'package:app/store/automation_coordinator.dart';
+import 'package:app/store/eh_auto_scrape_runner.dart';
+import 'package:app/store/eh_subscription_store.dart';
+import 'package:app/store/eh_workflow_runner.dart';
 import 'package:app/store/long_task_registry.dart';
+import 'package:app/store/sync_manager.dart';
+import 'package:app/ui/rch_overlay.dart';
+import 'package:app/ui/settings_navigation.dart';
 import 'package:flutter/material.dart';
 
 /// 全局长任务浮层。
@@ -60,6 +69,134 @@ class _LongTaskSurfaceState extends State<LongTaskSurface> {
     setState(() => _drag += details.delta);
   }
 
+  static const _managedKinds = <String>{
+    'manual_catalog_scrape',
+    'manual_sync_scrape',
+    'automation_cycle',
+    'eh_auto_scrape',
+    'eh_subscription_scan',
+    'eh_daily_subscription',
+  };
+
+  BuildContext? _dialogContext() =>
+      AiUpscaleManager.navigatorKey.currentContext;
+
+  Future<void> _showConfigGuide(
+    String title,
+    String message,
+    String settingsTitle,
+  ) async {
+    final ctx = _dialogContext();
+    if (ctx == null) return;
+    final go = await showRchDialog<bool>(
+      context: ctx,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('去设置'),
+          ),
+        ],
+      ),
+    );
+    if (go == true) {
+      if (mounted) setState(() => _panelOpen = false);
+      SettingsNavigation.open(settingsTitle);
+    }
+  }
+
+  Future<void> _runSync() async {
+    if (SyncManager.instance.webdavUrl.trim().isEmpty) {
+      await _showConfigGuide(
+        '尚未配置同步',
+        '请先到设置 → 同步与备份 配置 WebDAV 地址、账号和密码，再回来运行同步并生成 proposal。',
+        '同步与备份',
+      );
+      return;
+    }
+    unawaited(
+      AutomationCoordinator.instance.runCycle(
+        trigger: 'manual-sync',
+        includeScrape: true,
+      ),
+    );
+  }
+
+  Future<void> _runScrape() async {
+    unawaited(AutomationCoordinator.instance.runScrapeNow());
+  }
+
+  Future<void> _runEhAutoScrape() async {
+    final runner = EhAutoScrapeRunner.instance;
+    await runner.ensureLoaded();
+    if (!runner.isConfigured) {
+      await _showConfigGuide(
+        '尚未配置 E站自动刮削',
+        '请先到设置 → 书源与采集 → E站自动刮削 选择书源（可选填文件夹前缀和每轮上限），再回来运行。',
+        '书源与采集',
+      );
+      return;
+    }
+    unawaited(runner.run());
+  }
+
+  Future<void> _runEhWorkflow() async {
+    final runner = EhWorkflowRunner.instance;
+    final issue = await runner.configIssue();
+    if (issue != null) {
+      await _showConfigGuide('尚未完成 E站工作流配置', issue.message, issue.settingsTitle);
+      return;
+    }
+    final result = await runner.runManual(
+      confirmCloudWrite: (message) async {
+        final ctx = _dialogContext();
+        if (ctx == null) return false;
+        final ok = await showRchDialog<bool>(
+          context: ctx,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('确认运行 E站完整工作流'),
+            content: Text(message),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('确认开始批次'),
+              ),
+            ],
+          ),
+        );
+        return ok == true;
+      },
+    );
+    if (!result.ok) {
+      final ctx = _dialogContext();
+      if (ctx != null && ctx.mounted) {
+        await showRchDialog<void>(
+          context: ctx,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('E站完整工作流'),
+            content: Text(result.message),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('知道了'),
+              ),
+            ],
+          ),
+        );
+      }
+    }
+  }
+
   /// 面板高度上限：不超过屏幕 60%，且不超过 420。
   /// 任务再多也不能铺满整屏遮住应用（超出则在面板内滚动）。
   double _panelMaxHeight(BuildContext context) {
@@ -70,20 +207,109 @@ class _LongTaskSurfaceState extends State<LongTaskSurface> {
 
   @override
   Widget build(BuildContext context) {
+    final listenable = Listenable.merge([
+      _registry,
+      AutomationCoordinator.instance,
+      EhAutoScrapeRunner.instance,
+      EhWorkflowRunner.instance,
+      EhSubscriptionStore.instance,
+    ]);
     return AnimatedBuilder(
-      animation: _registry,
+      animation: listenable,
       builder: (context, _) {
         final tasks = _registry.snapshot();
+        final managedActive = tasks
+            .where(
+              (task) =>
+                  _managedKinds.contains(task.kind) &&
+                  !widget.excludeKinds.contains(task.kind),
+            )
+            .toList(growable: false);
+        final regularTasks = tasks
+            .where((task) => !_managedKinds.contains(task.kind))
+            .toList(growable: false);
         final liveIds = {for (final task in tasks) task.id};
         // 任务结束后 id 不会复用，顺手清掉失效的显示状态。
         _dismissed.retainWhere(liveIds.contains);
-        final visible = tasks
+        final visible = regularTasks
             .where(
               (task) =>
                   !_dismissed.contains(task.id) &&
                   !widget.excludeKinds.contains(task.kind),
             )
             .toList(growable: false);
+        LongTaskSnapshot? activeOf(Set<String> kinds) {
+          for (final task in managedActive) {
+            if (kinds.contains(task.kind)) return task;
+          }
+          return null;
+        }
+
+        final scrapeActive = activeOf(const {'manual_catalog_scrape'});
+        final syncActive = activeOf(const {
+          'manual_sync_scrape',
+          'automation_cycle',
+        });
+        final ehAutoRunner = EhAutoScrapeRunner.instance;
+        final ehAutoActive = activeOf(const {'eh_auto_scrape'});
+        final ehWorkflowRunner = EhWorkflowRunner.instance;
+        final ehStore = EhSubscriptionStore.instance;
+        final ehWorkflowActive = activeOf(const {
+          'eh_subscription_scan',
+          'eh_daily_subscription',
+        });
+        final actions = <LongTaskAction>[
+          LongTaskAction(
+            keyName: 'sync',
+            title: '同步并生成 proposal',
+            icon: Icons.sync,
+            running: syncActive != null,
+            phase: syncActive?.phase ?? '',
+            progress: syncActive?.progress,
+            status: AutomationCoordinator.instance.lastSyncStatus,
+            onRun: _runSync,
+          ),
+          LongTaskAction(
+            keyName: 'scrape',
+            title: '智能刮削（重新刮削）',
+            icon: Icons.refresh,
+            running: scrapeActive != null,
+            phase: scrapeActive?.phase ?? '',
+            progress: scrapeActive?.progress,
+            status: AutomationCoordinator.instance.lastScrapeStatus,
+            onRun: _runScrape,
+          ),
+          LongTaskAction(
+            keyName: 'eh_auto_scrape',
+            title: 'E站自动刮削',
+            icon: Icons.travel_explore,
+            running: ehAutoActive != null || ehAutoRunner.running,
+            phase: ehAutoActive?.phase ?? '',
+            progress: ehAutoActive?.progress,
+            status: ehAutoRunner.lastStatus,
+            onRun: _runEhAutoScrape,
+            onStop: ehAutoRunner.running ? ehAutoRunner.cancel : null,
+          ),
+          LongTaskAction(
+            keyName: 'eh_workflow',
+            title: 'E站订阅完整工作流',
+            icon: Icons.rss_feed,
+            running:
+                ehWorkflowActive != null ||
+                ehWorkflowRunner.running ||
+                ehStore.busy,
+            phase: ehWorkflowActive?.phase ??
+                (ehWorkflowRunner.running ? ehWorkflowRunner.phase : ''),
+            progress: ehWorkflowActive?.progress,
+            status: ehWorkflowRunner.running
+                ? (ehStore.progress.message.isNotEmpty
+                    ? ehStore.progress.message
+                    : ehWorkflowRunner.phase)
+                : ehWorkflowRunner.lastStatus,
+            onRun: _runEhWorkflow,
+            onStop: ehStore.busy ? ehStore.cancel : null,
+          ),
+        ];
 
         // 用 Transform 而不是 Positioned：只改绘制位置、不改布局，
         // 拖完不会引起上层重排，点击区域也会跟着走。
@@ -108,19 +334,12 @@ class _LongTaskSurfaceState extends State<LongTaskSurface> {
               ),
               if (_panelOpen) ...[
                 const SizedBox(height: 8),
-                if (visible.isNotEmpty)
-                  LongTaskPanel(
-                    tasks: visible,
-                    onDismiss: _dismiss,
-                    maxHeight: _panelMaxHeight(context),
-                  )
-                else
-                  const Material(
-                    child: Padding(
-                      padding: EdgeInsets.all(12),
-                      child: Text('暂无可显示的任务'),
-                    ),
-                  ),
+                LongTaskPanel(
+                  tasks: visible,
+                  actions: actions,
+                  onDismiss: _dismiss,
+                  maxHeight: _panelMaxHeight(context),
+                ),
               ],
             ],
           ),
@@ -287,11 +506,13 @@ class LongTaskPanel extends StatelessWidget {
     super.key,
     required this.tasks,
     required this.onDismiss,
+    this.actions = const [],
     this.maxHeight = 420,
   });
 
   final List<LongTaskSnapshot> tasks;
   final void Function(int id) onDismiss;
+  final List<LongTaskAction> actions;
   final double maxHeight;
 
   @override
@@ -325,6 +546,11 @@ class LongTaskPanel extends StatelessWidget {
                 // 出现两次：上面一张「AI 超分队列」卡，下面又一块
                 // 「AI 超分任务」。现在只有这一个面板。
                 if (tasks[i].kind == 'ai_upscale') const _AiQueueRows(),
+              ],
+              for (var i = 0; i < actions.length; i++) ...[
+                if (tasks.isNotEmpty || i > 0)
+                  Divider(height: 1, color: scheme.outlineVariant),
+                _PersistentTaskCard(action: actions[i]),
               ],
             ],
           ),
@@ -447,6 +673,126 @@ class LongTaskCard extends StatelessWidget {
           padding: const EdgeInsets.all(2),
           child: Icon(Icons.close, size: 15, color: scheme.onSurfaceVariant),
         ),
+      ),
+    );
+  }
+}
+
+
+class LongTaskAction {
+  const LongTaskAction({
+    required this.keyName,
+    required this.title,
+    required this.icon,
+    required this.running,
+    required this.phase,
+    required this.progress,
+    required this.status,
+    required this.onRun,
+    this.onStop,
+  });
+
+  final String keyName;
+  final String title;
+  final IconData icon;
+  final bool running;
+  final String phase;
+  final double? progress;
+  final String status;
+  final VoidCallback onRun;
+  final VoidCallback? onStop;
+}
+
+class _PersistentTaskCard extends StatelessWidget {
+  const _PersistentTaskCard({required this.action});
+  final LongTaskAction action;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final status = action.running
+        ? (action.phase.trim().isEmpty ? '运行中' : action.phase.trim())
+        : action.status.trim();
+    return Padding(
+      key: ValueKey('long_task_action_${action.keyName}'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(action.icon, size: 16, color: scheme.primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  action.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: scheme.onSurface,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              if (action.running)
+                SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: Padding(
+                    padding: const EdgeInsets.all(3),
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      value: action.progress,
+                    ),
+                  ),
+                ),
+              if (action.running && action.onStop != null)
+                IconButton(
+                  key: ValueKey('long_task_action_${action.keyName}_stop'),
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  padding: EdgeInsets.zero,
+                  onPressed: action.onStop,
+                  icon: Icon(Icons.stop, size: 17, color: scheme.error),
+                ),
+              IconButton(
+                key: ValueKey('long_task_action_${action.keyName}_run'),
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: EdgeInsets.zero,
+                onPressed: action.running ? null : action.onRun,
+                icon: Icon(
+                  Icons.play_arrow_rounded,
+                  size: 20,
+                  color: action.running
+                      ? scheme.onSurfaceVariant.withValues(alpha: 0.4)
+                      : scheme.primary,
+                ),
+              ),
+            ],
+          ),
+          if (status.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2, right: 36),
+              child: Text(
+                status,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 11),
+              ),
+            ),
+          if (action.running && action.progress != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 5, right: 36),
+              child: LinearProgressIndicator(
+                value: action.progress,
+                minHeight: 3,
+                backgroundColor: scheme.outlineVariant,
+              ),
+            ),
+        ],
       ),
     );
   }

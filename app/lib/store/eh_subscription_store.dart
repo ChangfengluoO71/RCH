@@ -741,6 +741,25 @@ class EhSubscriptionStore extends ChangeNotifier implements EhDailyHost {
     }
   }
 
+  Future<void> setDailyTime(int minuteOfDay) async {
+    final current = dailyAutomation;
+    final updated = current.copyWith(
+      dailyTimeMinutes: minuteOfDay.clamp(0, 1439),
+    );
+    final previous = _rules;
+    _rules = {..._rules, 'automation': updated.toJson()};
+    _encodeRules();
+    notifyListeners();
+    try {
+      await saveRules();
+    } catch (_) {
+      _rules = previous;
+      _encodeRules();
+      notifyListeners();
+      rethrow;
+    }
+  }
+
   @override
   Future<void> setDailyEnabled(bool enabled) async {
     final path = _rulesPath;

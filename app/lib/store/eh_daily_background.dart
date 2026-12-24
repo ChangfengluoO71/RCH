@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 /// the in-process coordinator. WorkManager may delay a check until its
 /// network and operating-system constraints are met.
 abstract interface class EhDailyBackgroundScheduler {
-  Future<void> sync(bool enabled);
+  Future<void> sync(bool enabled, {int minuteOfDay = 0});
 }
 
 class AndroidEhDailyBackgroundScheduler implements EhDailyBackgroundScheduler {
@@ -15,8 +15,11 @@ class AndroidEhDailyBackgroundScheduler implements EhDailyBackgroundScheduler {
   final MethodChannel channel;
 
   @override
-  Future<void> sync(bool enabled) =>
-      channel.invokeMethod<void>('setEnabled', {'enabled': enabled});
+  Future<void> sync(bool enabled, {int minuteOfDay = 0}) =>
+      channel.invokeMethod<void>('setEnabled', {
+        'enabled': enabled,
+        'minuteOfDay': minuteOfDay.clamp(0, 1439),
+      });
 
   Future<EhDailyBackgroundStatus> status() async {
     final raw = await channel.invokeMapMethod<String, Object?>('status');

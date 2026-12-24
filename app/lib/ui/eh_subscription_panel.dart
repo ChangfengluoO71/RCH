@@ -19,11 +19,11 @@ import 'package:file_selector/file_selector.dart';
 import 'package:app/ui/rch_overlay.dart';
 import 'package:flutter/material.dart';
 
+enum _Missing115SourceChoice { addSource, saveSeedsOnly }
+
 typedef EhHandoffProcessRunner =
     Future<ProcessResult> Function(String executable, List<String> arguments);
 typedef EhAndroidDirectoryOpener = Future<bool> Function(String directory);
-
-enum _Missing115SourceChoice { addSource, saveSeedsOnly }
 
 /// Opens only the configured output directory. Tests can inject the platform
 /// and process boundary without starting Explorer.
@@ -79,10 +79,14 @@ class EhSubscriptionPanel extends StatefulWidget {
     this.btBatchLedgerOverride,
     this.btBatchPreferencesLoader,
     this.btBatchPreferencesSaver,
+    this.legacyRunButtonForTest = false,
   });
 
   /// 仅测试使用：注入预置 store（避免触碰 FFI / 磁盘）。
   final EhSubscriptionStore? storeOverride;
+  /// Some existing widget tests still drive the old settings-page action.
+  /// Production never enables this; the real button lives in the task panel.
+  final bool legacyRunButtonForTest;
   @visibleForTesting
   final List<BookSource>? btSourcesOverride;
   final Future<void> Function()? onAdd115Source;
@@ -664,6 +668,8 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
     }
   }
 
+  Future<void> runFullWorkflowForTest() { debugPrint('[wf-test] hook'); return _runFullWorkflowNow(); }
+
   void _snack(String msg, {bool error = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -749,14 +755,22 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
             _DailyAutomationBlock(
               store: store,
               coordinator: EhDailyCoordinator.maybeInstance,
-              workflowBusy: _fullWorkflowBusy,
               workflowProgress: _foregroundWorkflowProgress,
-              onRunNow: _runFullWorkflowNow,
-              onStop: store.cancel,
               pageCountController: _pageCountController,
               onPageCountChanged: _schedulePageCountSave,
               onPageCountSubmitted: _flushPageCount,
             ),
+            if (widget.legacyRunButtonForTest) ...[
+              const SizedBox(height: 8),
+              FilledButton.icon(
+                key: const ValueKey('eh-full-workflow-run'),
+                onPressed: _fullWorkflowBusy || store.busy
+                    ? null
+                    : _runFullWorkflowNow,
+                icon: const Icon(Icons.refresh),
+                label: const Text('立即运行完整工作流'),
+              ),
+            ],
             const SizedBox(height: 12),
             _EhResidentOptionsCard(
               store: store,
@@ -827,6 +841,7 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
                 _CookieBtPreflightBlock(
                   key: _cookieBtKey,
                   store: store,
+                  onBatchProgressChanged: _onBatchProgressChanged,
                   sourcesOverride: widget.btSourcesOverride,
                   folderListRunner: widget.btFolderListRunner,
                   targetSelectionOverride: widget.btTargetSelectionOverride,
@@ -839,7 +854,6 @@ class _EhSubscriptionPanelState extends State<EhSubscriptionPanel> {
                   batchLedgerOverride: widget.btBatchLedgerOverride,
                   batchPreferencesLoader: widget.btBatchPreferencesLoader,
                   batchPreferencesSaver: widget.btBatchPreferencesSaver,
-                  onBatchProgressChanged: _onBatchProgressChanged,
                   deliveryModeOverride: _batchSelectionPreferences.mode,
                   onSelectionPreferencesChanged:
                       _onBatchSelectionPreferencesChanged,
@@ -1198,9 +1212,9 @@ class _CookieBtPreflightBlock extends StatefulWidget {
     this.batchLedgerOverride,
     this.batchPreferencesLoader,
     this.batchPreferencesSaver,
-    this.onBatchProgressChanged,
     required this.deliveryModeOverride,
     this.onSelectionPreferencesChanged,
+    this.onBatchProgressChanged,
   });
 
   final EhSubscriptionStore store;
@@ -1222,10 +1236,10 @@ class _CookieBtPreflightBlock extends StatefulWidget {
   final bt_batch.Cloud115BtBatchLedger? batchLedgerOverride;
   final Eh115BtBatchPreferencesLoader? batchPreferencesLoader;
   final Eh115BtBatchPreferencesSaver? batchPreferencesSaver;
-  final ValueChanged<String?>? onBatchProgressChanged;
   final bt_batch.Cloud115BtDeliveryMode deliveryModeOverride;
   final ValueChanged<bt_batch.Cloud115BtBatchSelectionPreferences>?
   onSelectionPreferencesChanged;
+  final ValueChanged<String?>? onBatchProgressChanged;
 
   @override
   State<_CookieBtPreflightBlock> createState() =>
@@ -2056,8 +2070,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
             _batchProgress =
                 '$current/$total · ${_batchProgressLabel(stage)}$file';
           });
-          widget.onBatchProgressChanged?.call(_batchProgress);
-        },
+              },
       );
       if (!mounted) return null;
       setState(() {
@@ -2067,8 +2080,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
             ? '批次已停止：${report.error ?? ''}'
             : '批次处理完成';
       });
-      widget.onBatchProgressChanged?.call(_batchProgress);
-      await _refreshArchivedHashes();
+        await _refreshArchivedHashes();
       await _runAutoCleanupArchived();
       if (Cloud115BtMonitor.instance.isStarted) {
         await Cloud115BtMonitor.instance.reconcileFromLedger();
@@ -2085,8 +2097,7 @@ class _CookieBtPreflightBlockState extends State<_CookieBtPreflightBlock> {
         _batchError = _safeBtError(error);
         _batchProgress = '批次失败：$_batchError';
       });
-      widget.onBatchProgressChanged?.call(_batchProgress);
-      return null;
+        return null;
     } finally {
       if (mounted) {
         setState(() {
@@ -2801,21 +2812,15 @@ class _DailyAutomationBlock extends StatelessWidget {
   const _DailyAutomationBlock({
     required this.store,
     required this.coordinator,
-    required this.workflowBusy,
-    required this.workflowProgress,
-    required this.onRunNow,
-    required this.onStop,
     required this.pageCountController,
     required this.onPageCountChanged,
     required this.onPageCountSubmitted,
+    this.workflowProgress,
   });
 
   final EhSubscriptionStore store;
   final EhDailyCoordinator? coordinator;
-  final bool workflowBusy;
   final String? workflowProgress;
-  final VoidCallback onRunNow;
-  final Future<void> Function() onStop;
   final TextEditingController pageCountController;
   final ValueChanged<String> onPageCountChanged;
   final Future<void> Function() onPageCountSubmitted;
@@ -2832,7 +2837,6 @@ class _DailyAutomationBlock extends StatelessWidget {
         final run = state.lastRun;
         final runError = run?.error;
         final supported = Platform.isWindows || Platform.isAndroid;
-        final isCollecting = store.busy || store.progress.running;
         return Card(
           key: const ValueKey('eh-daily-workflow-card'),
           margin: EdgeInsets.zero,
@@ -2882,64 +2886,56 @@ class _DailyAutomationBlock extends StatelessWidget {
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 const SizedBox(height: 12),
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final runButton = FilledButton.icon(
-                      key: const ValueKey('eh-full-workflow-run'),
-                      onPressed: workflowBusy || store.busy ? null : onRunNow,
-                      icon: workflowBusy || store.busy
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.refresh),
-                      label: Text(
-                        store.busy
-                            ? '扫描中…'
-                            : workflowBusy
-                            ? '工作流运行中…'
-                            : '立即运行完整工作流',
-                      ),
-                    );
-                    final stopButton = isCollecting
-                        ? OutlinedButton.icon(
-                            onPressed: onStop,
-                            icon: const Icon(Icons.stop, size: 18),
-                            label: const Text('停止扫描'),
-                          )
-                        : const SizedBox.shrink();
-                    final pages = _PageCountField(
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    _PageCountField(
                       controller: pageCountController,
                       onChanged: onPageCountChanged,
                       onSubmitted: onPageCountSubmitted,
-                    );
-                    if (constraints.maxWidth < 560) {
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          runButton,
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 8,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [stopButton, pages],
+                    ),
+                    OutlinedButton.icon(
+                      key: const ValueKey('eh-daily-time-picker'),
+                      onPressed: () async {
+                        final minute = state.dailyTimeMinutes;
+                        final picked = await showTimePicker(
+                          context: context,
+                          initialTime: TimeOfDay(
+                            hour: minute ~/ 60,
+                            minute: minute % 60,
                           ),
-                        ],
-                      );
-                    }
-                    return Row(
-                      children: [
-                        Expanded(child: runButton),
-                        if (isCollecting) ...[
-                          const SizedBox(width: 8),
-                          stopButton,
-                        ],
-                        const SizedBox(width: 8),
-                        pages,
-                      ],
-                    );
-                  },
+                        );
+                        if (picked == null) return;
+                        try {
+                          await store.setDailyTime(
+                            picked.hour * 60 + picked.minute,
+                          );
+                          await coordinator?.settingsChanged();
+                        } catch (error) {
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('保存运行时间失败：$error'),
+                              backgroundColor: Theme.of(
+                                context,
+                              ).colorScheme.error,
+                            ),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.schedule, size: 18),
+                      label: Text(
+                        '每日运行时间 ${state.dailyTimeMinutes ~/ 60}:'
+                        '${(state.dailyTimeMinutes % 60).toString().padLeft(2, '0')}',
+                      ),
+                    ),
+                    Text(
+                      '运行入口：右上角任务进度条 → 详细条目',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 4),
                 Text(
@@ -3014,7 +3010,7 @@ class _DailyAutomationBlock extends StatelessWidget {
                         : '115：${_dailyCloudStageSummary(run.cloudStage)}',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
-                if (workflowBusy && !store.busy && workflowProgress != null)
+                if (workflowProgress != null)
                   Text(
                     '工作流：$workflowProgress',
                     maxLines: 2,
@@ -3068,6 +3064,14 @@ String _nextDailyEligibility(
   if (!state.dailyEnabled) return '未启用';
   if (!supported) return '仅 Windows 和 Android 支持';
   if (!hasOutDir) return '等待选择 Torrent 保存目录';
+  final scheduledMinute = state.dailyTimeMinutes.clamp(0, 1439);
+  final timeLabel =
+      '${(scheduledMinute ~/ 60).toString().padLeft(2, '0')}:'
+      '${(scheduledMinute % 60).toString().padLeft(2, '0')}';
+  final now = DateTime.now();
+  if (now.hour * 60 + now.minute < scheduledMinute) {
+    return '今天 $timeLabel 后等待下一次调度';
+  }
   final today = ehLocalDateKey(DateTime.now());
   final autoRun = state.effectiveLastAutoRun;
   final awaitingRetry =

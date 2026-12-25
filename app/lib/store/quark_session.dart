@@ -39,6 +39,12 @@ Future<BigInt> quarkSessionFor(BookSource source) async {
   return s.id;
 }
 
+/// 添加书源时的验证连接已经拿到 session：直接复用，避免再连一次。
+void seedQuarkSession(BookSource source, BigInt sessionId) {
+  _quarkSessions[source.id] = sessionId;
+  remoteSessionSuccessHub.emit(source, sessionId);
+}
+
 /// 书源被编辑（Cookie 变更）/删除后使会话失效（下次自动重连）。
 void clearQuarkSession(String sourceId) {
   _quarkSessions.remove(sourceId);

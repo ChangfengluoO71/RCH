@@ -1566,6 +1566,55 @@ fn replace_verified_children_on(
     Ok(())
 }
 
+/// First-scan progressive publication: a completed directory page becomes
+/// durable immediately (with the same listing/session proof as a terminal
+/// publish), so random reading/search can use real indexed books while the
+/// full tree is still being discovered. The staged row is intentionally kept
+/// for resume; the terminal `publish_staged_generation` idempotently verifies
+/// and cleans the complete generation.
+pub fn publish_first_scan_listing(
+    conn: &Connection,
+    source_id: &str,
+    path: &str,
+    entries: &[RemoteEntry],
+    generation: i64,
+    fingerprint: &str,
+    asset_kind: RemoteAssetKind,
+) -> Result<()> {
+    if !current_generation_is_active(conn, source_id, generation, "Running")? {
+        return Ok(());
+    }
+    let normalized = super::model::normalize_path(path);
+    let tx = conn.unchecked_transaction()?;
+    upsert_listing_on(
+        &tx,
+        source_id,
+        &normalized,
+        entries,
+        generation,
+        fingerprint,
+        true,
+    )?;
+    let paths = entries
+        .iter()
+        .map(|entry| super::model::normalize_path(&entry.logical_path))
+        .collect::<Vec<_>>();
+    replace_verified_children_on(&tx, source_id, &normalized, &paths, generation, true)?;
+    tx.execute(
+        "UPDATE library_index SET asset_kind=?1,content_fingerprint=?2,scan_generation=?3,listing_complete=1,updated_at=?4 WHERE source_id=?5 AND path=?6",
+        params![
+            format!("{asset_kind:?}"),
+            fingerprint,
+            generation,
+            crate::db::now_ms(),
+            source_id,
+            normalized
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn publish_staged_generation(
     conn: &Connection,
     source_id: &str,
@@ -2315,6 +2364,47 @@ mod verified_remote_deletion_tests {
             params![status, generation],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn first_scan_progressive_publication_writes_durable_listing_proof() {
+        let conn = deletion_db();
+        set_scan_state(&conn, 1, "Running");
+        let entries = vec![RemoteEntry {
+            name: "book.zip".into(),
+            logical_path: "/book.zip".into(),
+            provider_path: Some("fid-book".into()),
+            is_dir: false,
+            size: Some(123),
+            mtime: Some(1),
+            asset_kind: RemoteAssetKind::ArchiveFile,
+        }];
+        publish_first_scan_listing(
+            &conn,
+            "source",
+            "/",
+            &entries,
+            1,
+            "fp-root",
+            RemoteAssetKind::ContainerDir,
+        )
+        .unwrap();
+        let (deleted, listing_complete, generation): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT deleted,listing_complete,scan_generation FROM library_index WHERE source_id='source' AND path='/book.zip'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((deleted, listing_complete, generation), (0, 1, 1));
+        let (complete, state_gen): (i64, i64) = conn
+            .query_row(
+                "SELECT listing_complete,scan_generation FROM remote_listing_state WHERE source_id='source' AND logical_path='/'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((complete, state_gen), (1, 1));
     }
 
     #[test]

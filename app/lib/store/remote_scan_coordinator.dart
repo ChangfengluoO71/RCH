@@ -174,6 +174,7 @@ class RemoteScanCoordinator {
     RemoteScanControl? cancelCall,
     RemoteScanStatusLoader? statusCall,
     RemoteSessionSuccessHub? sessionHub,
+    Future<BigInt?> Function(BookSource)? sessionResolver,
     bool Function()? automaticEnabled,
     bool Function()? coverFetchEnabled,
     Listenable? settingsListenable,
@@ -191,6 +192,7 @@ class RemoteScanCoordinator {
        _resume = resumeCall ?? _nativeResume,
        _cancel = cancelCall ?? _nativeCancel,
        _status = statusCall ?? _nativeStatus,
+       _sessionResolver = sessionResolver ?? remoteSessionFor,
        _automaticEnabled = automaticEnabled ?? (() => automaticStartsEnabled()),
        _coverFetchEnabled =
            coverFetchEnabled ??
@@ -225,6 +227,7 @@ class RemoteScanCoordinator {
   final RemoteScanControl _resume;
   final RemoteScanControl _cancel;
   final RemoteScanStatusLoader _status;
+  final Future<BigInt?> Function(BookSource) _sessionResolver;
   final bool Function() _automaticEnabled;
   final bool Function() _coverFetchEnabled;
   final Listenable _settingsListenable;
@@ -435,7 +438,7 @@ class RemoteScanCoordinator {
             final source = candidates[index];
             lease.update(phase: '连接已保存的书源会话 ${index + 1}/${candidates.length}');
             try {
-              final session = await remoteSessionFor(source);
+              final session = await _sessionResolver(source);
               if (session != null) {
                 await rust.notifySourceSessionReady(
                   sourceId: source.id,
@@ -491,6 +494,25 @@ class RemoteScanCoordinator {
       // session 事件走广播流异步派发；等它派发完再撤掉抑制标记。
       await Future<void>.delayed(const Duration(milliseconds: 20));
       _suppressedSessionAutoStart.removeAll(suppressedIds);
+    }
+  }
+
+  /// Called after a source has just been added. Unlike session events this
+  /// always starts the first scan, even when background auto-scan is off; the
+  /// setting only controls subsequent scheduled/automatic scans.
+  Future<void> startScanForAddedSource(BookSource source) async {
+    if (!source.needsSession || source.remoteOnly) return;
+    try {
+      final session = await _sessionResolver(source);
+      if (session == null) return;
+      unawaited(
+        ensureForSession(source, session).then<void>((_) {}, onError: (_) {}),
+      );
+    } catch (error) {
+      await appendScanDiag(
+        'add_scan_start_fail type=${source.type} '
+        'src=${_shortSourceId(source.id)} class=${_safeSessionErrorClass(error)}',
+      );
     }
   }
 

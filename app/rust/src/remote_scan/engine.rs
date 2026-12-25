@@ -298,7 +298,10 @@ impl RemoteScanEngine {
         }
         *self.active_scan.lock().unwrap() = Some((task.source_id.clone(), task.generation));
         queue.keys.insert(task.clone());
-        queue.pending.push_front(task);
+        // Breadth-first: finish shallow directories across the source before
+        // diving deep into one branch, so the first usable books appear as
+        // early as possible during an initial scan.
+        queue.pending.push_back(task);
         Ok(true)
     }
 

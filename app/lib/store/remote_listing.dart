@@ -38,6 +38,24 @@ void cacheRemoteSession(String sourceId, BigInt session) =>
 /// 清除某个书源的会话缓存（凭据变更、连接失败、断开时调用，避免复用失效会话）。
 void evictRemoteSession(String sourceId) => _sessionCache.remove(sourceId);
 
+/// Seed the shared/provider cache with a session already validated by the
+/// add-source dialog, then notify Rust so scans/covers can start immediately.
+void rememberRemoteSession(BookSource source, BigInt sessionId) {
+  _sessionCache[source.id] = sessionId;
+  switch (source.type) {
+    case 'webdav':
+      seedWebdavSession(source, sessionId);
+    case 'baidu':
+      seedBaiduSession(source, sessionId);
+    case '115':
+      seedCloud115Session(source, sessionId);
+    case 'quark':
+      seedQuarkSession(source, sessionId);
+    case '139':
+      seedMobile139Session(source, sessionId);
+  }
+}
+
 /// Clear both the provider-owned session and the shared browser/scan session
 /// after connection settings change. SMB/SFTP session stores also release
 /// their native clients when they are evicted.

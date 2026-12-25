@@ -5257,16 +5257,19 @@ class _AddDialogState extends State<AddSourceDialog> {
           username: _p.text.trim(),
           password: _s.text,
         );
-        await LibraryStore.instance.addSource(
-          BookSource(
-            id: 'webdav_${DateTime.now().millisecondsSinceEpoch}',
-            type: 'webdav',
-            name: n.isEmpty ? _u.text.trim() : n,
-            path: _b.text.trim().isEmpty ? s.root : _b.text.trim(),
-            url: _u.text.trim(),
-            username: _p.text.trim(),
-            password: _s.text,
-          ),
+        final source = BookSource(
+          id: 'webdav_${DateTime.now().millisecondsSinceEpoch}',
+          type: 'webdav',
+          name: n.isEmpty ? _u.text.trim() : n,
+          path: _b.text.trim().isEmpty ? s.root : _b.text.trim(),
+          url: _u.text.trim(),
+          username: _p.text.trim(),
+          password: _s.text,
+        );
+        await LibraryStore.instance.addSource(source);
+        rememberRemoteSession(source, s.id);
+        unawaited(
+          RemoteScanCoordinator.instance.startScanForAddedSource(source),
         );
         if (mounted) Navigator.of(context).pop();
       } catch (e) {
@@ -5320,33 +5323,35 @@ class _AddDialogState extends State<AddSourceDialog> {
               : '',
           expectedFingerprint: actualFingerprint,
         );
+        final source = BookSource(
+          id: 'sftp_${DateTime.now().millisecondsSinceEpoch}',
+          type: 'sftp',
+          name: n.isEmpty ? _u.text.trim() : n,
+          path: _b.text.trim().isEmpty ? s.root : _b.text.trim(),
+          url: _u.text.trim(),
+          username: _p.text.trim(),
+          password: _sftpAuthMethod == 'password' ? _s.text : null,
+          port: port,
+          hostKeyFingerprint: s.hostFingerprint,
+          hostKeyEndpoint: sftpEndpointKey(host, port),
+          sftpAuthMethod: _sftpAuthMethod,
+          privateKey:
+              _sftpAuthMethod != 'privateKey' || _privateKey.text.isEmpty
+              ? null
+              : _privateKey.text,
+          privateKeyPassphrase:
+              _sftpAuthMethod != 'privateKey' || _keyPassphrase.text.isEmpty
+              ? null
+              : _keyPassphrase.text,
+        );
         try {
-          await LibraryStore.instance.addSource(
-            BookSource(
-              id: 'sftp_${DateTime.now().millisecondsSinceEpoch}',
-              type: 'sftp',
-              name: n.isEmpty ? _u.text.trim() : n,
-              path: _b.text.trim().isEmpty ? s.root : _b.text.trim(),
-              url: _u.text.trim(),
-              username: _p.text.trim(),
-              password: _sftpAuthMethod == 'password' ? _s.text : null,
-              port: port,
-              hostKeyFingerprint: s.hostFingerprint,
-              hostKeyEndpoint: sftpEndpointKey(host, port),
-              sftpAuthMethod: _sftpAuthMethod,
-              privateKey:
-                  _sftpAuthMethod != 'privateKey' || _privateKey.text.isEmpty
-                  ? null
-                  : _privateKey.text,
-              privateKeyPassphrase:
-                  _sftpAuthMethod != 'privateKey' || _keyPassphrase.text.isEmpty
-                  ? null
-                  : _keyPassphrase.text,
-            ),
-          );
+          await LibraryStore.instance.addSource(source);
         } finally {
           await sftpDisconnect(id: s.id);
         }
+        unawaited(
+          RemoteScanCoordinator.instance.startScanForAddedSource(source),
+        );
         if (mounted) Navigator.of(context).pop();
       } catch (e) {
         _setError('连接失败:$e');
@@ -5375,22 +5380,24 @@ class _AddDialogState extends State<AddSourceDialog> {
           password: _s.text,
           rootPath: _b.text.trim().isEmpty ? '/' : _b.text.trim(),
         );
+        final source = BookSource(
+          id: 'ftp_${DateTime.now().millisecondsSinceEpoch}',
+          type: 'ftp',
+          name: n.isEmpty ? _u.text.trim() : n,
+          path: s.root,
+          url: _u.text.trim(),
+          username: _p.text.trim(),
+          password: _s.text,
+          port: port,
+        );
         try {
-          await LibraryStore.instance.addSource(
-            BookSource(
-              id: 'ftp_${DateTime.now().millisecondsSinceEpoch}',
-              type: 'ftp',
-              name: n.isEmpty ? _u.text.trim() : n,
-              path: s.root,
-              url: _u.text.trim(),
-              username: _p.text.trim(),
-              password: _s.text,
-              port: port,
-            ),
-          );
+          await LibraryStore.instance.addSource(source);
         } finally {
           await ftpDisconnect(id: s.id);
         }
+        unawaited(
+          RemoteScanCoordinator.instance.startScanForAddedSource(source),
+        );
         if (mounted) Navigator.of(context).pop();
       } catch (e) {
         _setError('连接失败:$e');
@@ -5424,23 +5431,25 @@ class _AddDialogState extends State<AddSourceDialog> {
           region: region,
           rootPath: _b.text.trim().isEmpty ? '/' : _b.text.trim(),
         );
+        final source = BookSource(
+          id: 's3_${DateTime.now().millisecondsSinceEpoch}',
+          type: 's3',
+          name: n.isEmpty ? _s3Bucket.text.trim() : n,
+          path: s.root,
+          url: _u.text.trim(),
+          username: _p.text.trim(),
+          password: _s.text,
+          rootId: _s3Bucket.text.trim(),
+          s3Region: region,
+        );
         try {
-          await LibraryStore.instance.addSource(
-            BookSource(
-              id: 's3_${DateTime.now().millisecondsSinceEpoch}',
-              type: 's3',
-              name: n.isEmpty ? _s3Bucket.text.trim() : n,
-              path: s.root,
-              url: _u.text.trim(),
-              username: _p.text.trim(),
-              password: _s.text,
-              rootId: _s3Bucket.text.trim(),
-              s3Region: region,
-            ),
-          );
+          await LibraryStore.instance.addSource(source);
         } finally {
           await s3Disconnect(id: s.id);
         }
+        unawaited(
+          RemoteScanCoordinator.instance.startScanForAddedSource(source),
+        );
         if (mounted) Navigator.of(context).pop();
       } catch (e) {
         _setError('连接失败:$e');
@@ -5498,6 +5507,9 @@ class _AddDialogState extends State<AddSourceDialog> {
         );
         await verifySmbSource(source);
         await LibraryStore.instance.addSource(source);
+        unawaited(
+          RemoteScanCoordinator.instance.startScanForAddedSource(source),
+        );
         if (mounted) Navigator.of(context).pop();
       } catch (e) {
         _setError('SMB 连接失败:$e');
@@ -5556,16 +5568,19 @@ class _AddDialogState extends State<AddSourceDialog> {
         clientSecret: _baiduSecret,
         root: _b.text.trim().isEmpty ? '/' : _b.text.trim(),
       );
-      await LibraryStore.instance.addSource(
-        BookSource(
-          id: 'baidu_${DateTime.now().millisecondsSinceEpoch}',
-          type: 'baidu',
-          name: n.isEmpty ? '百度网盘' : n,
-          path: s.root,
-          refreshToken: s.refreshToken,
-          clientId: _baiduKey,
-          clientSecret: _baiduSecret,
-        ),
+      final source = BookSource(
+        id: 'baidu_${DateTime.now().millisecondsSinceEpoch}',
+        type: 'baidu',
+        name: n.isEmpty ? '百度网盘' : n,
+        path: s.root,
+        refreshToken: s.refreshToken,
+        clientId: _baiduKey,
+        clientSecret: _baiduSecret,
+      );
+      await LibraryStore.instance.addSource(source);
+      rememberRemoteSession(source, s.id);
+      unawaited(
+        RemoteScanCoordinator.instance.startScanForAddedSource(source),
       );
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
@@ -5595,15 +5610,18 @@ class _AddDialogState extends State<AddSourceDialog> {
             rootId: _rootId.text.trim().isEmpty ? '0' : _rootId.text.trim(),
           ),
         );
-        await LibraryStore.instance.addSource(
-          BookSource(
-            id: '115_${DateTime.now().millisecondsSinceEpoch}',
-            type: '115',
-            name: n.isEmpty ? '115 网盘' : n,
-            path: s.root,
-            rootId: s.root,
-            cookie: s.cookie,
-          ),
+        final source = BookSource(
+          id: '115_${DateTime.now().millisecondsSinceEpoch}',
+          type: '115',
+          name: n.isEmpty ? '115 网盘' : n,
+          path: s.root,
+          rootId: s.root,
+          cookie: s.cookie,
+        );
+        await LibraryStore.instance.addSource(source);
+        rememberRemoteSession(source, s.id);
+        unawaited(
+          RemoteScanCoordinator.instance.startScanForAddedSource(source),
         );
       } else {
         final s = await withProfileTiming(
@@ -5614,16 +5632,19 @@ class _AddDialogState extends State<AddSourceDialog> {
             rootId: _rootId.text.trim().isEmpty ? '0' : _rootId.text.trim(),
           ),
         );
-        await LibraryStore.instance.addSource(
-          BookSource(
-            id: '115_${DateTime.now().millisecondsSinceEpoch}',
-            type: '115',
-            name: n.isEmpty ? '115 网盘' : n,
-            path: s.root,
-            refreshToken: s.refreshToken,
-            clientId: _appId,
-            rootId: s.root,
-          ),
+        final source = BookSource(
+          id: '115_${DateTime.now().millisecondsSinceEpoch}',
+          type: '115',
+          name: n.isEmpty ? '115 网盘' : n,
+          path: s.root,
+          refreshToken: s.refreshToken,
+          clientId: _appId,
+          rootId: s.root,
+        );
+        await LibraryStore.instance.addSource(source);
+        rememberRemoteSession(source, s.id);
+        unawaited(
+          RemoteScanCoordinator.instance.startScanForAddedSource(source),
         );
       }
       if (mounted) Navigator.of(context).pop();
@@ -5650,15 +5671,18 @@ class _AddDialogState extends State<AddSourceDialog> {
           rootId: _rootId.text.trim().isEmpty ? '0' : _rootId.text.trim(),
         ),
       );
-      await LibraryStore.instance.addSource(
-        BookSource(
-          id: 'quark_${DateTime.now().millisecondsSinceEpoch}',
-          type: 'quark',
-          name: n.isEmpty ? '夸克网盘' : n,
-          path: s.root,
-          rootId: s.root,
-          cookie: s.cookie,
-        ),
+      final source = BookSource(
+        id: 'quark_${DateTime.now().millisecondsSinceEpoch}',
+        type: 'quark',
+        name: n.isEmpty ? '夸克网盘' : n,
+        path: s.root,
+        rootId: s.root,
+        cookie: s.cookie,
+      );
+      await LibraryStore.instance.addSource(source);
+      rememberRemoteSession(source, s.id);
+      unawaited(
+        RemoteScanCoordinator.instance.startScanForAddedSource(source),
       );
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
@@ -5682,15 +5706,18 @@ class _AddDialogState extends State<AddSourceDialog> {
         'cloud_139_connect',
         () => mobile139Connect(authorization: auth, rootId: root),
       );
-      await LibraryStore.instance.addSource(
-        BookSource(
-          id: '139_${DateTime.now().millisecondsSinceEpoch}',
-          type: '139',
-          name: n.isEmpty ? '移动云盘' : n,
-          path: s.root,
-          rootId: s.root,
-          cookie: s.authorization,
-        ),
+      final source = BookSource(
+        id: '139_${DateTime.now().millisecondsSinceEpoch}',
+        type: '139',
+        name: n.isEmpty ? '移动云盘' : n,
+        path: s.root,
+        rootId: s.root,
+        cookie: s.authorization,
+      );
+      await LibraryStore.instance.addSource(source);
+      rememberRemoteSession(source, s.id);
+      unawaited(
+        RemoteScanCoordinator.instance.startScanForAddedSource(source),
       );
       if (mounted) Navigator.of(context).pop();
     } catch (e) {

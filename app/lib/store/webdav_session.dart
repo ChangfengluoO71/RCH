@@ -6,6 +6,12 @@ import 'package:app/store/remote_scan_coordinator.dart';
 /// WebDAV 会话缓存(按书源 id)，避免每次打开都重新连接。
 final Map<String, BigInt> _webdavSessions = {};
 
+/// Reuse the validated session from the add-source dialog.
+void seedWebdavSession(BookSource source, BigInt sessionId) {
+  _webdavSessions[source.id] = sessionId;
+  remoteSessionSuccessHub.emit(source, sessionId);
+}
+
 /// Discard a cached WebDAV session so an explicit reconnect opens a new client.
 void clearWebdavSession(String sourceId) {
   _webdavSessions.remove(sourceId);

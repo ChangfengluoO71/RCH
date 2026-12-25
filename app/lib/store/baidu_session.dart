@@ -38,6 +38,12 @@ Future<BigInt> baiduRefreshTokenFor(BookSource source) async {
   return baiduSessionFor(source);
 }
 
+/// 添加书源时的验证连接已经拿到 session：直接复用，避免再连一次。
+void seedBaiduSession(BookSource source, BigInt sessionId) {
+  _baiduSessions[source.id] = sessionId;
+  remoteSessionSuccessHub.emit(source, sessionId);
+}
+
 /// 书源被编辑/删除后使会话失效（下次自动重连）。
 void clearBaiduSession(String sourceId) {
   _baiduSessions.remove(sourceId);

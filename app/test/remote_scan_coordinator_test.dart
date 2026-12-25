@@ -1276,4 +1276,49 @@ void main() {
       await coordinator.dispose();
     },
   );
+
+  test('added source starts its initial scan even when auto-scan is off', () async {
+    var startCalls = 0;
+    final coordinator = RemoteScanCoordinator(
+      automaticEnabled: () => false,
+      sessionResolver: (source) async => BigInt.one,
+      progressPollInterval: const Duration(days: 1),
+      start:
+          ({
+            required source,
+            required session,
+            required rootPath,
+            required mode,
+          }) async {
+            startCalls++;
+            return RemoteScanStatus(
+              sourceId: source.id,
+              status: 'running',
+              mode: mode,
+              generation: 1,
+            );
+          },
+      statusCall: (sourceId) async => RemoteScanStatus(
+        sourceId: sourceId,
+        status: 'running',
+        mode: 'full',
+        generation: 1,
+      ),
+    );
+    final source = BookSource(
+      id: 'added-quark',
+      type: 'quark',
+      name: 'quark',
+      path: '/',
+      rootId: '0',
+      cookie: 'cookie',
+    );
+    await coordinator.startScanForAddedSource(source);
+    for (var i = 0; i < 50 && startCalls == 0; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    expect(startCalls, 1);
+    await coordinator.dispose();
+  });
+
 }

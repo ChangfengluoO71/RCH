@@ -36,6 +36,12 @@ Future<BigInt> mobile139SessionFor(BookSource source) async {
   return s.id;
 }
 
+/// 添加书源时的验证连接已经拿到 session：直接复用，避免再连一次。
+void seedMobile139Session(BookSource source, BigInt sessionId) {
+  _mobile139Sessions[source.id] = sessionId;
+  remoteSessionSuccessHub.emit(source, sessionId);
+}
+
 /// 书源被编辑（登录状态变更）/删除后使会话失效（下次自动重连）。
 void clearMobile139Session(String sourceId) {
   _mobile139Sessions.remove(sourceId);

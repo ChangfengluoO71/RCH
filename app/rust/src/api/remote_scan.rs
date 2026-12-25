@@ -1194,6 +1194,10 @@ struct SqliteScanSink {
     /// wake the shared cover worker as preview pages are discovered; the
     /// durable queue stores only the derived session epoch.
     session: u64,
+    /// No complete baseline existed when this full scan started: publish each
+    /// completed listing page directly into library_index so the first index
+    /// is usable while the full tree is still being scanned.
+    progressive_first_publish: bool,
 }
 
 impl ScanCommitSink for SqliteScanSink {
@@ -1306,6 +1310,24 @@ impl ScanCommitSink for SqliteScanSink {
             ));
             RemoteScanError::Io("preview_commit_failed".into())
         })?;
+        if self.progressive_first_publish {
+            persistence::publish_first_scan_listing(
+                &conn,
+                &directory.source_id,
+                &directory.logical_path,
+                &directory.entries,
+                directory.generation,
+                &directory.fingerprint,
+                directory.asset_kind,
+            )
+            .map_err(|_| {
+                crate::remote_scan::diag::note(&format!(
+                    "stage_failed step=first_index_publish source={} gen={}",
+                    directory.source_id, directory.generation
+                ));
+                RemoteScanError::Io("first_index_publish_failed".into())
+            })?;
+        }
         let state = RemoteScanState {
             source_id: directory.source_id,
             status: RemoteScanStatus::Running,
@@ -2936,6 +2958,7 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
     let persisted_mode = stored.as_ref().map(|(_, _, _, mode)| mode.clone());
     let has_full_baseline = persistence::has_full_scan_baseline(&conn, &config.source_id)
         .map_err(|_| "scan baseline unavailable".to_string())?;
+    let progressive_first_publish = !has_full_baseline;
     let mode = effective_scan_mode(
         &config.mode,
         persisted_status.as_deref(),
@@ -3137,6 +3160,7 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
         let _completion = ScanCompletionGuard(Arc::clone(&job.completion));
         let sink: Arc<dyn ScanCommitSink> = Arc::new(SqliteScanSink {
             session: job.config.session,
+            progressive_first_publish,
         });
         let engine = RemoteScanEngine::from_dyn(
             adapter,

@@ -18,6 +18,16 @@ final Map<String, BigInt> _cloud115CookieSessions = {};
 final Map<String, Future<BigInt>> _cloud115OpenSessionFlights = {};
 final Map<String, Future<BigInt>> _cloud115CookieSessionFlights = {};
 
+/// 添加书源时的验证连接已经拿到 session：直接复用，避免再连一次。
+void seedCloud115Session(BookSource source, BigInt sessionId) {
+  if ((source.cookie ?? '').trim().isNotEmpty) {
+    _cloud115CookieSessions[source.id] = sessionId;
+  } else {
+    _cloud115OpenSessions[source.id] = sessionId;
+  }
+  remoteSessionSuccessHub.emit(source, sessionId);
+}
+
 /// 正在自动续期（弹扫码框）的 115 书源，避免并发请求重复弹窗。
 final Set<String> _refreshing115Cookie = {};
 

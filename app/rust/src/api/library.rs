@@ -772,11 +772,47 @@ fn build_book_query(
     query: &str,
     tags: &[String],
     include_remote: bool,
+    include_preview: bool,
 ) -> String {
     let normalized_path = normalized_library_path_sql("li.path");
     let book_key_expr = format!("(s.type || '|' || s.id || '|' || {normalized_path})");
+    let catalog_cte = if include_preview {
+        let preview_predicate = preview_readable_comic_predicate_sql("p");
+        format!(
+            "WITH catalog AS (
+                SELECT id, source_id, parent_id, name, path, entry_type, asset_kind, size, modified_at, deleted
+                FROM library_index
+                UNION ALL
+                SELECT p.asset_id AS id, p.source_id, p.parent_asset_id AS parent_id,
+                       p.name, p.logical_path AS path, p.entry_type, p.asset_kind,
+                       p.size, p.modified_at, 0 AS deleted
+                FROM remote_scan_preview p
+                JOIN remote_scan_state st ON st.source_id = p.source_id
+                                         AND st.generation = p.generation
+                                         AND st.status = 'Running'
+                JOIN remote_scan_epoch e ON e.source_id = p.source_id
+                                         AND e.generation = p.generation
+                JOIN book_sources ps ON ps.id = p.source_id
+                                     AND ps.deleted = 0
+                                     AND ps.remote_only = 0
+                WHERE p.session_epoch <> ''
+                  AND p.session_epoch = e.session_epoch
+                  AND p.source_fingerprint = COALESCE(ps.fingerprint, '')
+                  AND ({preview_predicate})
+                  AND NOT EXISTS (
+                      SELECT 1 FROM library_index li2
+                      WHERE li2.source_id = p.source_id
+                        AND li2.path = p.logical_path
+                        AND li2.deleted = 0
+                  )
+            )
+            "
+        )
+    } else {
+        String::new()
+    };
     let mut sql = format!(
-        "SELECT li.id, s.id, s.name, s.type, li.path,
+        "{catalog_cte}SELECT li.id, s.id, s.name, s.type, li.path,
                 COALESCE(m.title, li.name),
                 s.remote_only, s.origin_device_id,
                 COALESCE(r.last_read_at, 0),
@@ -786,11 +822,12 @@ fn build_book_query(
                  WHERE bt.deleted = 0
                    AND bt.book_key = {book_key_expr}),
                 s.credential_ref, s.sftp_auth_method
-         FROM library_index li
+         FROM {table} li
          JOIN book_sources s ON s.id = li.source_id AND s.deleted = 0
          LEFT JOIN book_metas m ON m.key = {book_key_expr} AND m.deleted = 0
          LEFT JOIN read_records r ON r.key = {book_key_expr} AND r.deleted = 0
          WHERE li.deleted = 0",
+        table = if include_preview { "catalog" } else { "library_index" }
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(sid) = source_id {
@@ -952,7 +989,15 @@ pub fn db_search_books(
 ) -> Result<Vec<BookSearchDto>, String> {
     let conn = db::get().lock().unwrap();
     let own_id = db::get_or_create_device_id_on(&conn).map_err(|e| e.to_string())?;
-    let sql = build_book_query(None, &own_id, &query, &tags, include_remote);
+    let include_preview = remote_preview_tables_available(&conn);
+    let sql = build_book_query(
+        None,
+        &own_id,
+        &query,
+        &tags,
+        include_remote,
+        include_preview,
+    );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if !query.trim().is_empty() {
         params.push(Box::new(format!("%{}%", query.trim())));
@@ -976,7 +1021,15 @@ pub fn db_source_books(
 ) -> Result<Vec<BookSearchDto>, String> {
     let conn = db::get().lock().unwrap();
     let own_id = db::get_or_create_device_id_on(&conn).map_err(|e| e.to_string())?;
-    let sql = build_book_query(Some(&source_id), &own_id, &query, &tags, true);
+    let include_preview = remote_preview_tables_available(&conn);
+    let sql = build_book_query(
+        Some(&source_id),
+        &own_id,
+        &query,
+        &tags,
+        true,
+        include_preview,
+    );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(source_id)];
     if !query.trim().is_empty() {
         params.push(Box::new(format!("%{}%", query.trim())));

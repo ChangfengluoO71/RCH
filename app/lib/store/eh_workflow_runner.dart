@@ -3,6 +3,7 @@ import 'package:app/store/cloud115_bt_daily_workflow.dart' as bt_daily;
 import 'package:app/store/cloud115_session.dart';
 import 'package:app/store/eh_daily_coordinator.dart';
 import 'package:app/store/eh_subscription_store.dart';
+import 'package:app/store/library_store.dart';
 import 'package:flutter/foundation.dart';
 
 /// Configuration guidance details for the task-panel shortcut.
@@ -63,6 +64,16 @@ class EhWorkflowRunner extends ChangeNotifier {
         if (prefs.sourceId == null || prefs.target == null) {
           return const EhWorkflowConfigIssue(
             '已选择 115 云下载，但还没配置 115 Cookie 书源和目标目录。请先到设置 → EH 订阅与自动化 → 常驻选项中配置，或改选“仅保存种子到本地”。',
+            'EH 订阅与自动化',
+          );
+        }
+        final savedSource = LibraryStore.instance.sourceById(prefs.sourceId!);
+        if (savedSource == null ||
+            !savedSource.is115 ||
+            savedSource.remoteOnly ||
+            (savedSource.cookie ?? '').trim().isEmpty) {
+          return const EhWorkflowConfigIssue(
+            '已保存的 115 Cookie 书源不可用。请先在“书源”中登录 115，再到设置 → EH 订阅与自动化 → 高级选项重新保存 115 书源，或改选“仅保存种子到本地”。',
             'EH 订阅与自动化',
           );
         }

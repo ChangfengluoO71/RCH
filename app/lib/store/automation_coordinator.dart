@@ -39,6 +39,7 @@ class AutomationCoordinator extends ChangeNotifier {
   int _dirtyGeneration = 0;
   bool _pendingSyncPush = false;
   String? _pendingCycleTrigger;
+  bool _pendingCycleIncludeScrape = false;
   bool _pendingManualScrape = false;
   Completer<scraperapi.ScrapeRunDto?>? _pendingScrapeCompleter;
 
@@ -111,12 +112,19 @@ class AutomationCoordinator extends ChangeNotifier {
     }
 
     final trigger = _pendingCycleTrigger;
+    final includeScrape = _pendingCycleIncludeScrape;
+    _pendingCycleIncludeScrape = false;
     final dirtyDuringRun = _dirtyGeneration > startingGeneration;
     if (trigger == null && !dirtyDuringRun) return;
     _pendingCycleTrigger = null;
     _debounce?.cancel();
     _debounce = Timer(_debounceDelay, () {
-      unawaited(runCycle(trigger: trigger ?? 'local-change'));
+      unawaited(
+        runCycle(
+          trigger: trigger ?? 'local-change',
+          includeScrape: includeScrape,
+        ),
+      );
     });
   }
 
@@ -130,6 +138,7 @@ class AutomationCoordinator extends ChangeNotifier {
   }) async {
     if (_running) {
       if (trigger != 'timer') _pendingCycleTrigger = trigger;
+      if (includeScrape) _pendingCycleIncludeScrape = true;
       return lastRun;
     }
     final manualSyncScrape = includeScrape && trigger == 'manual-sync';

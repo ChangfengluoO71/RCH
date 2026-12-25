@@ -233,6 +233,34 @@ pub fn db_source_tree() -> Result<Vec<SourceTreeNodeDto>, String> {
     // 尚未完整发布的列表算作漫画。路径键复用随机阅读的别名归一化规则。
     let comic_key = random_book_key_sql("li.path");
     let comic_predicate = readable_comic_candidate_predicate_sql();
+    let preview_count_cte = if remote_preview_tables_available(&conn) {
+        let preview_key = random_book_key_sql("p.logical_path");
+        let preview_predicate = preview_readable_comic_predicate_sql("p");
+        format!(
+            ", preview_eligible AS (
+                SELECT p.source_id, {preview_key} AS comic_key
+                FROM remote_scan_preview p
+                JOIN remote_scan_state st ON st.source_id = p.source_id
+                                         AND st.generation = p.generation
+                                         AND st.status = 'Running'
+                JOIN remote_scan_epoch e ON e.source_id = p.source_id
+                                         AND e.generation = p.generation
+                JOIN book_sources s ON s.id = p.source_id
+                                    AND s.deleted = 0
+                                    AND s.remote_only = 0
+                WHERE p.session_epoch <> ''
+                  AND p.session_epoch = e.session_epoch
+                  AND p.source_fingerprint = COALESCE(s.fingerprint, '')
+                  AND ({preview_predicate})
+            ), combined AS (
+                SELECT source_id, comic_key FROM eligible
+                UNION
+                SELECT source_id, comic_key FROM preview_eligible
+            )"
+        )
+    } else {
+        ", combined AS (SELECT source_id, comic_key FROM eligible)".to_string()
+    };
     let comic_count_sql = format!(
         "WITH eligible AS (
             SELECT li.source_id, {comic_key} AS comic_key
@@ -242,9 +270,9 @@ pub fn db_source_tree() -> Result<Vec<SourceTreeNodeDto>, String> {
                                AND s.remote_only = 0
             WHERE li.deleted = 0
               AND ({comic_predicate})
-        )
+        ){preview_count_cte}
         SELECT source_id, COUNT(DISTINCT comic_key)
-        FROM eligible
+        FROM combined
         GROUP BY source_id"
     );
     let mut comic_counts: HashMap<String, i64> = HashMap::new();
@@ -496,6 +524,53 @@ fn readable_comic_candidate_predicate_sql() -> String {
     )
 }
 
+/// During an initial/ongoing scan the discovery rows live in
+/// `remote_scan_preview` until the generation is published. They are only
+/// readable when the owning directory page is still staged for the same
+/// running generation and session epoch; a cancelled/interrupted generation
+/// can therefore never leak into random reading or source counts.
+fn preview_readable_comic_predicate_sql(alias: &str) -> String {
+    let parent_path = format!(
+        "CASE \
+            WHEN rtrim(substr({alias}.logical_path, 1, length({alias}.logical_path) - length({alias}.name)), '/') = '' \
+            THEN '/' \
+            ELSE rtrim(substr({alias}.logical_path, 1, length({alias}.logical_path) - length({alias}.name)), '/') \
+            END"
+    );
+    format!(
+        "((({alias}.entry_type = 'file' AND {alias}.asset_kind = 'ArchiveFile') \
+           OR ({alias}.entry_type = 'dir' AND {alias}.asset_kind = 'ImageFolder')) \
+          AND EXISTS (
+              SELECT 1 FROM remote_scan_listing_stage stage
+              WHERE stage.source_id = {alias}.source_id
+                AND stage.generation = {alias}.generation
+                AND stage.session_epoch = {alias}.session_epoch
+                AND stage.logical_path = CASE
+                    WHEN {alias}.entry_type = 'dir' THEN {alias}.logical_path
+                    ELSE ({parent_path})
+                END
+          ))"
+    )
+}
+
+fn remote_preview_tables_available(conn: &rusqlite::Connection) -> bool {
+    let required = [
+        "remote_scan_preview",
+        "remote_scan_state",
+        "remote_scan_epoch",
+        "remote_scan_listing_stage",
+    ];
+    required.iter().all(|name| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            params![name],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            != 0
+    })
+}
+
 /// Resolve an indexed logical path to the current provider-facing identifier.
 ///
 /// Opaque providers (Baidu, 115 and Quark) expose stable catalog paths to the
@@ -595,11 +670,57 @@ pub fn db_random_library_candidates(
     limit: i64,
 ) -> Result<Vec<RandomBookCandidateDto>, String> {
     let conn = db::get().lock().map_err(|error| error.to_string())?;
+    query_random_library_candidates(
+        &conn,
+        excluded_book_keys,
+        unavailable_candidate_keys,
+        limit,
+    )
+}
+
+fn query_random_library_candidates(
+    conn: &rusqlite::Connection,
+    excluded_book_keys: Vec<String>,
+    unavailable_candidate_keys: Vec<String>,
+    limit: i64,
+) -> Result<Vec<RandomBookCandidateDto>, String> {
     let book_key = format!(
         "(s.type || '|' || s.id || '|' || {})",
         random_book_key_sql("li.path")
     );
     let comic_predicate = readable_comic_candidate_predicate_sql();
+    let preview_cte = if remote_preview_tables_available(&conn) {
+        let preview_book_key = format!(
+            "(s.type || '|' || s.id || '|' || {})",
+            random_book_key_sql("p.logical_path")
+        );
+        let preview_predicate = preview_readable_comic_predicate_sql("p");
+        format!(
+            ", preview_eligible AS (
+                SELECT {preview_book_key} AS book_key, s.id AS source_id, s.type AS source_type,
+                       p.logical_path AS path, COALESCE(NULLIF(m.title, ''), p.name) AS title
+                FROM remote_scan_preview p
+                JOIN remote_scan_state st ON st.source_id = p.source_id
+                                         AND st.generation = p.generation
+                                         AND st.status = 'Running'
+                JOIN remote_scan_epoch e ON e.source_id = p.source_id
+                                         AND e.generation = p.generation
+                JOIN book_sources s ON s.id = p.source_id AND s.deleted = 0 AND s.remote_only = 0
+                LEFT JOIN book_metas m ON m.key = {preview_book_key} AND m.deleted = 0
+                WHERE p.session_epoch <> ''
+                  AND p.session_epoch = e.session_epoch
+                  AND p.source_fingerprint = COALESCE(s.fingerprint, '')
+                  AND ({preview_predicate})
+            ), combined AS (
+                SELECT book_key, source_id, source_type, path, title FROM eligible
+                UNION
+                SELECT book_key, source_id, source_type, path, title FROM preview_eligible
+            )"
+        )
+    } else {
+        ", combined AS (SELECT book_key, source_id, source_type, path, title FROM eligible)"
+            .to_string()
+    };
     let sql = format!(
         "WITH eligible AS (
             SELECT {book_key} AS book_key, s.id AS source_id, s.type AS source_type,
@@ -608,13 +729,13 @@ pub fn db_random_library_candidates(
             JOIN book_sources s ON s.id = li.source_id AND s.deleted = 0 AND s.remote_only = 0
             LEFT JOIN book_metas m ON m.key = {book_key} AND m.deleted = 0
             WHERE li.deleted = 0
-              AND {book_key} NOT IN (SELECT value FROM json_each(?1))
-              AND {book_key} NOT IN (SELECT value FROM json_each(?2))
               AND ({comic_predicate})
-        ), unique_candidates AS (
+        ){preview_cte}, unique_candidates AS (
             SELECT book_key, MIN(source_id) AS source_id, MIN(source_type) AS source_type,
                    MIN(path) AS path, MIN(title) AS title
-            FROM eligible
+            FROM combined
+            WHERE book_key NOT IN (SELECT value FROM json_each(?1))
+              AND book_key NOT IN (SELECT value FROM json_each(?2))
             GROUP BY book_key
         )
         SELECT book_key, source_id, source_type, path, title
@@ -871,7 +992,7 @@ pub fn db_source_books(
 
 #[cfg(test)]
 mod tests {
-    use super::{cloud_has_credentials, source_status};
+    use super::{cloud_has_credentials, query_random_library_candidates, source_status};
 
     #[test]
     fn vault_backed_sftp_private_key_is_available_to_local_search() {
@@ -902,4 +1023,36 @@ mod tests {
             "needs_network"
         );
     }
+
+    #[test]
+    fn random_candidates_include_running_preview_but_not_interrupted_preview() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE book_sources(id TEXT, type TEXT, deleted INTEGER, remote_only INTEGER, fingerprint TEXT);
+             CREATE TABLE book_metas(key TEXT, title TEXT, deleted INTEGER);
+             CREATE TABLE library_index(id TEXT, source_id TEXT, parent_id TEXT, name TEXT, path TEXT, entry_type TEXT, asset_kind TEXT, scan_generation INTEGER, listing_complete INTEGER, deleted INTEGER);
+             CREATE TABLE remote_scan_state(source_id TEXT, status TEXT, generation INTEGER);
+             CREATE TABLE remote_scan_epoch(source_id TEXT, generation INTEGER, session_epoch TEXT);
+             CREATE TABLE remote_scan_listing_stage(source_id TEXT, generation INTEGER, logical_path TEXT, session_epoch TEXT);
+             CREATE TABLE remote_scan_preview(source_id TEXT, generation INTEGER, session_epoch TEXT, source_fingerprint TEXT, logical_path TEXT, name TEXT, entry_type TEXT, asset_kind TEXT);
+             CREATE TABLE remote_listing_state(source_id TEXT, logical_path TEXT, scan_generation INTEGER, listing_complete INTEGER);
+             INSERT INTO book_sources VALUES('s','115',0,0,'fp');
+             INSERT INTO remote_scan_state VALUES('s','Running',1);
+             INSERT INTO remote_scan_epoch VALUES('s',1,'epoch-1');
+             INSERT INTO remote_scan_listing_stage VALUES('s',1,'/root/books','epoch-1');
+             INSERT INTO remote_scan_preview VALUES('s',1,'epoch-1','fp','/root/books/book.zip','book.zip','file','ArchiveFile');",
+        )
+        .unwrap();
+        let rows = query_random_library_candidates(&conn, vec![], vec![], 32).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "book.zip");
+        assert_eq!(rows[0].path, "/root/books/book.zip");
+
+        conn.execute("UPDATE remote_scan_state SET status='interrupted'", [])
+            .unwrap();
+        assert!(query_random_library_candidates(&conn, vec![], vec![], 32)
+            .unwrap()
+            .is_empty());
+    }
+
 }

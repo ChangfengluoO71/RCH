@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:app/src/rust/api/remote_cover.dart' as rust_cover;
 import 'package:app/src/rust/api/remote_scan.dart' as rust;
+import 'package:app/store/library_catalog.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/long_task_registry.dart';
 import 'package:app/store/scan_diag_log.dart';
@@ -399,7 +400,9 @@ class RemoteScanCoordinator {
         if (lastSuccess != null) {
           _completedAt[source.id] = lastSuccess;
         }
-      } else if (status.status == 'running' || status.status == 'paused') {
+      } else if (status.status == 'running' ||
+          status.status == 'paused' ||
+          status.status == 'interrupted') {
         _recoveringSources.add(source.id);
       }
     }
@@ -439,6 +442,19 @@ class RemoteScanCoordinator {
                   session: session,
                 );
                 connected += 1;
+                // An app kill during the initial scan leaves the generation
+                // interrupted. Warmup suppresses normal session auto-start,
+                // so explicitly resume it here from the durable staged
+                // frontier instead of leaving the index unbuilt until the
+                // user opens the source page again.
+                final restored = _statuses[source.id]?.value;
+                if (restored?.status == 'interrupted' &&
+                    !source.remoteOnly) {
+                  unawaited(
+                    ensureForSession(source, session)
+                        .then<void>((_) {}, onError: (_) {}),
+                  );
+                }
               }
             } catch (error) {
               // 2026-09-22：过去这里只把 "type:id" 收进 failures，**却从没写进日志** ✗，
@@ -780,6 +796,7 @@ class RemoteScanCoordinator {
     'succeeded',
     'failed',
     'degraded',
+    'interrupted',
   }.contains(status.trim().toLowerCase());
 
   /// 目录发布和封面处理是两个独立阶段。目录进入终态后，只要还有
@@ -906,6 +923,16 @@ class RemoteScanCoordinator {
 
   void _setStatus(String sourceId, RemoteScanStatus status) {
     if (_disposed) return;
+    final previous = _statuses[sourceId]?.value;
+    final firstDiscovery =
+        (previous?.discoveredBooks ?? 0) == 0 &&
+        status.discoveredBooks > 0 &&
+        _isActiveScanStatus(status.status);
+    final finishedActiveScan =
+        previous != null &&
+        _isActiveScanStatus(previous.status) &&
+        !_isActiveScanStatus(status.status) &&
+        _isConfirmedTerminalStatus(status.status);
     _statuses.putIfAbsent(sourceId, () => ValueNotifier(null)).value = status;
     _viewStates
         .putIfAbsent(sourceId, () => ValueNotifier(null))
@@ -913,6 +940,15 @@ class RemoteScanCoordinator {
       status,
       coverFetchPaused: !_coverFetchEnabled(),
     );
+    // Scan results live in the preview until publication. Refresh the
+    // catalog projection when the first comic is discovered (so home/source
+    // counts and random availability update without a manual refresh) and
+    // again on terminal transitions (publish or roll back preview counts).
+    if (firstDiscovery || finishedActiveScan) {
+      unawaited(
+        LibraryCatalogStore.instance.loadTree().catchError((Object _) {}),
+      );
+    }
   }
 
   void _onSettingsChanged() {

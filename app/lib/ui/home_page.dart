@@ -1610,9 +1610,27 @@ class _HomePageState extends State<HomePage> {
       );
       if (!mounted) return;
       if (pick == null) {
+        var scanning = false;
+        var discovered = 0;
+        for (final source in store.sources) {
+          final status = RemoteScanCoordinator.instance.statusFor(source.id).value;
+          if (status == null) continue;
+          final active = status.status.trim().toLowerCase();
+          if (active == 'running' || active == 'queued') {
+            scanning = true;
+            discovered = status.discoveredBooks > discovered
+                ? status.discoveredBooks
+                : discovered;
+          }
+        }
+        final message = scanning
+            ? (discovered > 0
+                  ? '书源首次扫描进行中：已发现 $discovered 本，请稍后再点随机一本'
+                  : '书源正在扫描目录，首次扫描完成前暂无可随机阅读的漫画，请稍后再试')
+            : '索引中没有可随机阅读的漫画，请先添加书源并等待扫描完成';
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('索引中没有可随机阅读的漫画')));
+        ).showSnackBar(SnackBar(content: Text(message)));
         return;
       }
       await openBook(context, pick.source, pick.path, pick.title);

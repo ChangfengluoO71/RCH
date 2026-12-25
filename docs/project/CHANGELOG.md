@@ -10,6 +10,8 @@ All notable changes to RCH will be documented in this file.
 
 ## [Unreleased]
 
+## [0.7.6] — 2026-12-25
+
 ### Added
 
 - 添加远程书源（WebDAV/SMB/SFTP/FTP/S3/百度/115/夸克/移动云盘）成功后**立即自动启动初始扫描**：复用添加验证阶段拿到的会话（115/夸克等不再二次连接），任务条和书源状态马上显示扫描进度；即使“后台扫描远程书源”关闭，手动添加的这一次初始扫描仍会执行，该开关只约束后续自动增量/深扫。
@@ -22,6 +24,12 @@ All notable changes to RCH will be documented in this file.
 - 修复添加书源后不触发扫描、必须点进书源页才触发且会二次连接的问题。
 - 修复任务面板快捷运行 EH 工作流时未校验已保存 115 Cookie 书源可用性的问题；自动同步忙碌时挂起的手动“同步并生成 proposal”不再丢失刮削步骤。
 - 文档补充添加书源即自动扫描与首次索引说明，以及 115 登录设备/风控提醒（不要频繁重登、切换设备；多设备同步不包含 115 Cookie）。
+
+### Tests
+
+- `flutter analyze --no-pub` 无问题；Flutter 全量 675 通过 / 1 跳过；Rust lib 隔离套件 636 通过 / 6 忽略；Android debug 构建并安装成功；Windows 安装包由 tag 触发的 Release 工作流产出。
+- 自动化覆盖 Running/interrupted 预览候选、首次扫描渐进发布 listing proof、自动扫描关闭时手动添加书源仍启动初始扫描；实际数据库快照验证 273 个预览归档候选及合并搜索查询。
+- NOT_RUN：当前 MuMu 115/夸克会话过期且未清空/重登，真实“清空数据→添加夸克→扫描→随机”全流程未真机复测。
 
 ## [0.7.5] — 2026-12-24
 

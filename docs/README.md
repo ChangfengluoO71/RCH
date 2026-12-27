@@ -11,6 +11,7 @@
 
 ## 项目记录（活文档）
 
+- [项目接管指令](project/HANDOVER.md) — 接手先读：仓库现状、进行中的改造、红线
 - [当前项目状态](project/CURRENT_STATE.md) — 唯一入口：版本基线、功能状态、验证记录
 - [更新日志](project/CHANGELOG.md)
 - [目录/索引生产不变量](project/catalog-production-invariants.md)

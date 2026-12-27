@@ -1,6 +1,27 @@
 # RCH 当前项目状态
 
-> 当前状态唯一入口。最后核验：2026-12-25（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.6 收口记录见 [release notes](../releases/release_notes_v0.7.6.md)；v0.7.5 收口记录见 [release notes](../releases/release_notes_v0.7.5.md)；v0.7.4 收口记录见 [release notes](../releases/release_notes_v0.7.4.md)、[收藏任务](../../.trellis/tasks/12-24-book-favorites/implement.md) 与 [115 重登封面恢复任务](../../.trellis/tasks/12-24-cover-relogin-recovery/implement.md)；v0.7.3 收口记录见 [release notes](../releases/release_notes_v0.7.3.md)、[扫描/海报墙快路径任务](../../.trellis/tasks/12-22-scan-poster-fast-path/implement.md) 与 [EH/115 长任务与增量清理任务](../../.trellis/tasks/12-23-eh115-subscription-resilience/implement.md)。
+## 2026-12-27 远程大书源改造（P1 安全修复 + P2 逐页暂存原型，未发布）
+
+状态：**未提交、未合入、未发布**；真实设备/Provider 与 10 万条规模 NOT_RUN。独立只读复审结论为不通过（静态发现三类问题），合并冻结。
+改动位于 `D:/Projects/RCH-v071` 工作树（v0.7.6 之上，未提交）；设计与交接记录在
+[`.trellis/tasks/12-27-p1-remote-safety/`](../../.trellis/tasks/12-27-p1-remote-safety/)。
+
+- P1 第一阶段（已实施）：`dbReplaceSourceLibraryIndex` 仅允许 local 做缺席删除，远程与未知类型 fail closed、
+  拒绝远程显式墓碑；终态（正常/部分）并入受 source/generation/epoch 校验的单一写事务，失败不再吞错、
+  不产生假成功；永久失败目录不再回 pending 反复重试。
+- P1 第二批（已实施）：复审三项——续扫时把同一逻辑扫描旧 epoch 的 pending/stage/cover_stage/cover_job
+  在一个事务内改挂到新 epoch（旧 epoch 调用被拒）；缺失 ledger 时 generation 不再被局部变量遮蔽；
+  非永久错误与终态存储失败改为 fenced 持久化（DB 不可写时仅内存 degraded，重启按 interrupted 恢复）。
+- P2 原型（已实施，待设计复审）：引擎改为逐页持久化（每页一个 fenced 事务折进暂存并推进游标），
+  目录总条数不再受 20,000 累计上限约束；预览逐页追加、末页整目录收口（listing_state / library_index /
+  首次扫描索引）；仅子目录、压缩包、图片条目进入内存中的“有意义的条目”列表。
+- 验证：Rust 全量串行 645 passed / 0 failed / 6 ignored（隔离 APPDATA/TEMP、离线）；契约
+  `remote_scan_contract` 19、`remote_scan_p1_contract` 12（1 ignored）通过；假夸克源端到端
+  10,000 条（100/页、100 页）一轮 383 s 通过、二轮含 429 重试通过；100,000 条一轮在 1500 s 内未完成（NOT_RUN）。
+- 未做：P2 设计复审后的 schema/迁移（断点续扫回滚边界、旧 schema 兼容）、Dart→DLL 回归、隔离窗口、
+  Android 真机；封面按需/预算、失效条目状态机留待后续阶段。
+
+> 当前状态唯一入口。最后核验：2026-12-25（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.6 收口记录见 [release notes](../archive/releases/release_notes_v0.7.6.md)；v0.7.5 收口记录见 [release notes](../archive/releases/release_notes_v0.7.5.md)；v0.7.4 收口记录见 [release notes](../archive/releases/release_notes_v0.7.4.md)、[收藏任务](../../.trellis/tasks/12-24-book-favorites/implement.md) 与 [115 重登封面恢复任务](../../.trellis/tasks/12-24-cover-relogin-recovery/implement.md)；v0.7.3 收口记录见 [release notes](../archive/releases/release_notes_v0.7.3.md)、[扫描/海报墙快路径任务](../../.trellis/tasks/12-22-scan-poster-fast-path/implement.md) 与 [EH/115 长任务与增量清理任务](../../.trellis/tasks/12-23-eh115-subscription-resilience/implement.md)。
 
 ## 版本与代码基线
 

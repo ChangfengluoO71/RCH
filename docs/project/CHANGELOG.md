@@ -204,11 +204,11 @@ All notable changes to RCH will be documented in this file.
 
 ### Docs
 
-- 新增 `docs/releases/release_notes_v0.7.0.md`。
+- 新增 `docs/archive/releases/release_notes_v0.7.0.md`。
 - 新增远程协议可靠性、SFTP 主机密钥与 SMB 认证的规格/实施记录。
 - 更新用户手册的远程书源、流式阅读与凭据说明。
 
-完整说明见 [`docs/releases/release_notes_v0.7.0.md`](../releases/release_notes_v0.7.0.md)。
+完整说明见 [`docs/archive/releases/release_notes_v0.7.0.md`](../archive/releases/release_notes_v0.7.0.md)。
 
 ## [0.6.7] — 2026-10-17
 
@@ -228,7 +228,7 @@ All notable changes to RCH will be documented in this file.
 - 115 批处理对每个种子分别记录已处理、重复核对、未知或失败结果；未知写入结果不会盲目重试，也不会因此误删本地 Torrent。
 - 115 书源缺失时，手动运行工作流可选择添加 115 书源或只运行到本地种子保存。
 
-完整说明见 [`docs/releases/release_notes_v0.6.7.md`](../releases/release_notes_v0.6.7.md)。
+完整说明见 [`docs/archive/releases/release_notes_v0.6.7.md`](../archive/releases/release_notes_v0.6.7.md)。
 
 ## [0.6.6] — 2026-10-16
 
@@ -250,7 +250,7 @@ All notable changes to RCH will be documented in this file.
 
 > 115 Cookie Web BT 写入尚未完成 SSP 线上兼容性及 P0 真实闭环验收。每日自动写入保持关闭；界面中的相关能力仍属实验功能，不能将“已提交”当作云端下载完成。
 
-完整说明见 [`docs/releases/release_notes_v0.6.6.md`](../releases/release_notes_v0.6.6.md)。
+完整说明见 [`docs/archive/releases/release_notes_v0.6.6.md`](../archive/releases/release_notes_v0.6.6.md)。
 
 ## [0.6.5] — 2026-10-10
 
@@ -363,7 +363,7 @@ All notable changes to RCH will be documented in this file.
 > （打开成本与文件大小解耦、失败封面可重排），属于**行为与性能层面的里程碑**，用 0.6.0 更能
 > 表达其分量；后续发布继续沿用"递增补丁号"的约定。
 
-> 发布说明（含验证数据）见 [`docs/releases/release_notes_v0.6.0.md`](../releases/release_notes_v0.6.0.md)。
+> 发布说明（含验证数据）见 [`docs/archive/releases/release_notes_v0.6.0.md`](../archive/releases/release_notes_v0.6.0.md)。
 
 ### Added
 
@@ -397,7 +397,7 @@ All notable changes to RCH will be documented in this file.
 
 ## [0.5.7] — 2026-08-28
 
-> 本条为回填（该版本已发布但此前未记入本文件），内容取自 [`docs/releases/release_notes_v0.5.7.md`](../releases/release_notes_v0.5.7.md)。
+> 本条为回填（该版本已发布但此前未记入本文件），内容取自 [`docs/archive/releases/release_notes_v0.5.7.md`](../archive/releases/release_notes_v0.5.7.md)。
 
 ### Improved
 

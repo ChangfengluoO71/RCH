@@ -1,0 +1,28 @@
+{
+  "id": "exit-behavior",
+  "name": "exit-behavior",
+  "title": "活动长任务退出确认与恢复提示",
+  "description": "Show a conditional exit prompt for active local jobs and resumable Cloud115 monitoring. The historical tray/exit-mode proposal is deferred.",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "cfl",
+  "assignee": "cfl",
+  "createdAt": "2026-08-01",
+  "completedAt": "2026-10-16",
+  "branch": null,
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "priority": "P2"
+  }
+}

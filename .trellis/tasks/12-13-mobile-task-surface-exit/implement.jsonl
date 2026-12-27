@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "Frontend conventions"}
+{"file": ".trellis/spec/frontend/platform-materials.md", "reason": "Platform UI contracts"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "State ownership and tests"}
+{"file": ".trellis/spec/backend/background-work-coordination.md", "reason": "Background work semantics"}

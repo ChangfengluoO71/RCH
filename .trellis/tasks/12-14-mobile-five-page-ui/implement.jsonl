@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "Frontend layer entrypoint and required coding/quality guidance for compact mobile shell changes."}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "Flutter widget composition, target sizes, theme colors, accessibility and testable component conventions."}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "Preserve HomePage search semantics with page-scoped state; avoid build-time I/O and polling."}
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "Required Flutter testing/analyze gates and regression-test standards."}
+{"file": ".trellis/tasks/12-14-mobile-five-page-ui/research.md", "reason": "MuMu observations and empty-data limits for the approved P0 implementation."}

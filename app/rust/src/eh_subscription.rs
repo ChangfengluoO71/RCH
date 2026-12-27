@@ -1,7 +1,7 @@
 //! EH 订阅（可选插件）：按可编辑规则筛选 E-Hentai 画廊种子并保存到指定文件夹。
 //!
 //! 设计边界（与 SPEC §12「不做在线漫画站聚合」并存的插件边界，见
-//! `docs/research/eh-subscription-115-feasibility.md` §5.1）：
+//! `docs/archive/research/eh-subscription-115-feasibility.md` §5.1）：
 //! * **只读来源**：仅访问 EH 元数据接口与 `.torrent` 文件；绝不读取图片、不解析压缩包内容。
 //! * **资源输出边界**：种子与 manifest 只写入用户指定的 `<out_dir>`；运行设置与可选 Daily
 //!   状态保存在既有应用支持目录 `eh_subscription_rules.json` 配置中，不触碰阅读数据。

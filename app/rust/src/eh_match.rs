@@ -1,6 +1,6 @@
 //! 本地作品 → E 站画廊的匹配引擎（纯函数，可离线回归）。
 //!
-//! 结论来自 2026-09-22 的实测（见 `docs/research/eh-metadata-import-feasibility.md` §4）：
+//! 结论来自 2026-09-22 的实测（见 `docs/archive/research/eh-metadata-import-feasibility.md` §4）：
 //! * **锚点必须用裸词**：`artist:"…"` / `group:"…"` 这类命名空间过滤实测全部返回 0 条，
 //!   而裸词（如 `朝凪`、`Fatalpulse`）各返回 25 条且 top1 就是该画师作品。
 //! * **只能比 `title_jpn`**：gdata 的 `title` 是罗马字，与种子名/本地名比对全部失败。

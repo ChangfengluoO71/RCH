@@ -26,9 +26,30 @@ void main() {
     "缓存与存储",
     "阅读",
   ];
-  const sections = <String>["配色", "存储权限", "封面质量", "平板布局", "本地漫画", "自定义按键", "跨书源搜索", "远程书源", "阅读渲染宽度", "阅读默认", "E 站自动刮削"];
+  const sections = <String>[
+    "配色",
+    "存储权限",
+    "封面质量",
+    "平板布局",
+    "本地漫画",
+    "自定义按键",
+    "跨书源搜索",
+    "远程书源",
+    "阅读渲染宽度",
+    "阅读默认",
+    "E 站自动刮削",
+    "退出行为",
+  ];
   const panels = <String>["关于与更新", "备份", "缓存管理"];
-  const rowLabels = <String>["阅读渲染宽度", "自动转 CBZ", "下载通道", "关于与更新", "缓存管理", "直接流式", "阅读完成后删除整包（封面缓存保留）"];
+  const rowLabels = <String>[
+    "阅读渲染宽度",
+    "自动转 CBZ",
+    "下载通道",
+    "关于与更新",
+    "缓存管理",
+    "直接流式",
+    "阅读完成后删除整包（封面缓存保留）",
+  ];
   const buttons = <String>["重新刮削", "立即同步"];
 
   final validSegments = <String>{
@@ -42,7 +63,9 @@ void main() {
   final repoRoot = Directory.current.parent.path; // app/ -> 仓库根
   final docs = <String, String>{
     'README.md': File('$repoRoot/README.md').readAsStringSync(),
-    'docs/user-guide.md': File('$repoRoot/docs/user-guide.md').readAsStringSync(),
+    'docs/user-guide.md': File(
+      '$repoRoot/docs/user-guide.md',
+    ).readAsStringSync(),
   };
 
   /// 提取 `设置 → A → B …`（反引号内），返回 (文件, 原始路径, 分段)。
@@ -82,21 +105,28 @@ void main() {
         }
       }
     }
-    expect(bad, isEmpty,
-        reason: '存在失效的设置路径（请到 app/lib/ui 核对真实入口名后再写入文档）:\n${bad.join('\n')}');
+    expect(
+      bad,
+      isEmpty,
+      reason: '存在失效的设置路径（请到 app/lib/ui 核对真实入口名后再写入文档）:\n${bad.join('\n')}',
+    );
   });
 
   test('词表漂移守卫：每个标签仍能在代码中找到', () {
-    final sources = <String>[
-      'lib/ui/home_page.dart',
-      'lib/ui/cache_manager.dart',
-      'lib/ui/update_panel.dart',
-      'lib/ui/backup_panel.dart',
-      'lib/ui/scrape_panel.dart',
-      'lib/ui/eh_auto_scrape_panel.dart',
-      'lib/ui/eh_subscription_panel.dart',
-      'lib/ui/sync_panel.dart',
-    ].where((p) => File(p).existsSync()).map((p) => File(p).readAsStringSync()).join('\n');
+    final sources =
+        <String>[
+              'lib/ui/home_page.dart',
+              'lib/ui/cache_manager.dart',
+              'lib/ui/update_panel.dart',
+              'lib/ui/backup_panel.dart',
+              'lib/ui/scrape_panel.dart',
+              'lib/ui/eh_auto_scrape_panel.dart',
+              'lib/ui/eh_subscription_panel.dart',
+              'lib/ui/sync_panel.dart',
+            ]
+            .where((p) => File(p).existsSync())
+            .map((p) => File(p).readAsStringSync())
+            .join('\n');
 
     final missing = <String>[
       ...groups,
@@ -106,7 +136,10 @@ void main() {
       ...buttons,
     ].where((label) => !sources.contains(label)).toList();
 
-    expect(missing, isEmpty,
-        reason: '以下标签在 UI 代码中已找不到（可能被改名）：$missing —— 请更新本测试的词表与相关文档');
+    expect(
+      missing,
+      isEmpty,
+      reason: '以下标签在 UI 代码中已找不到（可能被改名）：$missing —— 请更新本测试的词表与相关文档',
+    );
   });
 }

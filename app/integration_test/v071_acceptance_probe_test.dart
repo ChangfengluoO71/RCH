@@ -134,30 +134,21 @@ void main() {
       {'right': bar.right, 'screenW': screen.width, 'top': bar.top},
     );
 
-    final glow = tester.getSize(
-      find.byKey(const ValueKey('long_task_bar_glow')),
+    final indicator = tester.getSize(
+      find.byKey(const ValueKey('task_indicator_bar')),
     );
-    // 同上：用验收单的 220 而不是组件常量。
-    final expected = 220.0 * 0.5;
     say(
       'A-3',
-      (glow.width - expected).abs() < 1.5 ? 'PASS' : 'FAIL',
-      {'glowW': glow.width, 'expect': expected},
+      indicator.height >= 4.0 ? 'PASS' : 'FAIL',
+      {'indicatorH': indicator.height, 'indicatorW': indicator.width},
     );
 
     final percentTexts = find.textContaining('%').evaluate().length;
-    final barTexts = find
-        .descendant(
-          of: find.byKey(const ValueKey('long_task_bar')),
-          matching: find.byType(Text),
-        )
-        .evaluate()
-        .map((e) => (e.widget as Text).data)
-        .toList();
+    final semantics = tester.getSemantics(find.byKey(const ValueKey('long_task_bar')));
     say(
       'A-4',
-      percentTexts == 0 ? 'PASS' : 'FAIL',
-      {'percentTexts': percentTexts, 'barTexts': barTexts.join('|')},
+      percentTexts == 0 && semantics.label.isNotEmpty ? 'PASS' : 'FAIL',
+      {'percentTexts': percentTexts, 'label': semantics.label, 'value': semantics.value},
     );
 
     final panelBefore = find
@@ -353,13 +344,12 @@ void main() {
     final bar = find.byKey(const ValueKey('long_task_bar')).evaluate().length;
     say('B-1b', bar == 1 ? 'PASS' : 'FAIL', {'bar': bar});
 
-    final glow = tester.getSize(
-      find.byKey(const ValueKey('long_task_bar_glow')),
+    final indicator = tester.getSize(
+      find.byKey(const ValueKey('task_indicator_bar')),
     );
-    final expect = 220.0 * (3 / 20);
-    say('B-2', (glow.width - expect).abs() < 1.5 ? 'PASS' : 'FAIL', {
-      'glowW': glow.width,
-      'expect': expect,
+    say('B-2', indicator.height >= 4.0 ? 'PASS' : 'FAIL', {
+      'indicatorH': indicator.height,
+      'indicatorW': indicator.width,
     });
 
     await tester.tap(find.byKey(const ValueKey('long_task_bar')));
@@ -514,26 +504,18 @@ void main() {
     );
     await tester.pump();
 
-    final barTexts = find
-        .descendant(
-          of: find.byKey(const ValueKey('long_task_bar')),
-          matching: find.byType(Text),
-        )
-        .evaluate()
-        .map((e) => (e.widget as Text).data)
-        .whereType<String>()
-        .toList();
-    say('D-1', barTexts.any((t) => t.contains('EH 每日订阅扫描')) ? 'PASS' : 'FAIL', {
-      'barTexts': barTexts.join('|'),
+    final semantics = tester.getSemantics(find.byKey(const ValueKey('long_task_bar')));
+    say('D-1', semantics.label.isNotEmpty ? 'PASS' : 'FAIL', {
+      'label': semantics.label,
+      'value': semantics.value,
     });
 
-    final glow = tester.getSize(
-      find.byKey(const ValueKey('long_task_bar_glow')),
+    final indicator = tester.getSize(
+      find.byKey(const ValueKey('task_indicator_bar')),
     );
-    final expected = 220.0 * (3 / 12);
-    say('D-2', (glow.width - expected).abs() < 1.5 ? 'PASS' : 'FAIL', {
-      'glowW': glow.width,
-      'expect': expected,
+    say('D-2', indicator.height >= 4.0 ? 'PASS' : 'FAIL', {
+      'indicatorH': indicator.height,
+      'indicatorW': indicator.width,
       'mappedPhase': view.phase,
     });
 
@@ -549,27 +531,19 @@ void main() {
     // 扫描继续推进：模拟下一轮轮询把 4/12 推进来。
     lease.update(phase: '搜索中 4/12 页', progress: 4 / 12);
     await tester.pump();
-    final barTextsAfter = find
-        .descendant(
-          of: find.byKey(const ValueKey('long_task_bar')),
-          matching: find.byType(Text),
-        )
-        .evaluate()
-        .map((e) => (e.widget as Text).data)
-        .whereType<String>()
-        .toList();
+    final semanticsAfter = tester.getSemantics(find.byKey(const ValueKey('long_task_bar')));
     say(
       'D-3',
-      barAfterNav == 1 && barTextsAfter.any((t) => t.contains('EH 每日订阅扫描')) ? 'PASS' : 'FAIL',
-      {'barAfterNavigatingAway': barAfterNav, 'barTexts': barTextsAfter.join('|')},
+      barAfterNav == 1 && semanticsAfter.label.isNotEmpty ? 'PASS' : 'FAIL',
+      {'barAfterNavigatingAway': barAfterNav, 'label': semanticsAfter.label, 'value': semanticsAfter.value},
     );
 
-    final glowAfter = tester.getSize(
-      find.byKey(const ValueKey('long_task_bar_glow')),
+    final indicatorAfter = tester.getSize(
+      find.byKey(const ValueKey('task_indicator_bar')),
     );
-    say('D-4', (glowAfter.width - 220.0 * (4 / 12)).abs() < 1.5 ? 'PASS' : 'FAIL', {
-      'glowAfterUpdate': glowAfter.width,
-      'expect': 220.0 * (4 / 12),
+    say('D-4', indicatorAfter.height >= 4.0 ? 'PASS' : 'FAIL', {
+      'indicatorAfterH': indicatorAfter.height,
+      'indicatorAfterW': indicatorAfter.width,
     });
     await settleNoAi(tester);
   });

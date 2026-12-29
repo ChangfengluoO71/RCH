@@ -179,6 +179,24 @@ pub fn db_cloud115_bt_monitor_summary(
 // 迁移
 // ============================================================
 
+/// Android: admit a durable database before the first DB call in either engine.
+pub fn db_prepare_android_storage(
+    data_root: String,
+    legacy_paths: Vec<String>,
+    headless: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        db::android::prepare(data_root.into(), legacy_paths, headless)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (data_root, legacy_paths, headless);
+        Err("Android storage is unavailable on this platform".into())
+    }
+}
+
 /// 数据是否已从 library.json 迁移到 SQLite。
 pub fn data_is_migrated() -> bool {
     db::is_migrated()

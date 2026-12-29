@@ -30,6 +30,7 @@ import 'package:app/store/library_catalog.dart';
 import 'package:app/store/window_material_controller.dart';
 import 'package:app/theme/app_theme.dart';
 import 'package:app/store/storage_access.dart';
+import 'package:app/store/storage_layout.dart';
 import 'package:app/store/sync_manager.dart';
 import 'package:app/theme/system_dynamic_color_scope.dart';
 import 'package:app/theme/window_material_scope.dart';
@@ -82,22 +83,36 @@ Future<void> main() async {
       await setCacheRootPath(path: customRoot);
     }
   }
-  // 数据愈合：当前根缺 database.db 时，从旧位置挑最新的一份搬入。
-  await _healDatabaseLocation();
-
-  // SQLite 迁移：library.json → database.db（幂等）
-  if (!await dataIsMigrated()) {
-    final lib = await LibraryStore.instance.filePath();
+  if (Platform.isAndroid) {
     try {
-      await dataMigrateFromJson(jsonPath: lib);
-    } catch (e) {
-      // 迁移失败不阻塞启动：回退到纯 JSON 模式
-      debugPrint('[main] SQLite 迁移失败，继续使用 JSON: $e');
+      await _prepareAndroidDatabase(headless: false);
+      await LibraryStore.instance.load(persist: false);
+    } catch (error) {
+      // No home screen, background jobs or automatic save after failed admission.
+      final conflict = error.toString().contains('发现多个');
+      runApp(
+        MaterialApp(
+          home: Scaffold(
+            body: SafeArea(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(
+                    conflict
+                        ? '发现多个资料库，无法确定最新版本。已停止启动，请保留所有副本，核对备份后再恢复。'
+                        : '无法安全打开资料库。请勿清除缓存或卸载应用。请检查可用空间和旧目录权限，保留备份后重新打开应用。',
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      return;
     }
+  } else {
+    await _loadLegacyDesktopLibrary();
   }
-
-  // 首帧只等待首页真正依赖的数据。启动时不再为了 JSON 备份阻塞 800ms 防抖保存。
-  await LibraryStore.instance.load(persist: false);
 
   // 检测未完成的根目录迁移（源根上的 migration.partial 标记）。
   final root = await cacheRootPath();
@@ -120,6 +135,41 @@ Future<void> main() async {
   WidgetsBinding.instance.addPostFrameCallback((_) {
     unawaited(_initializeAfterFirstFrame());
   });
+}
+
+Future<String> _prepareAndroidDatabase({required bool headless}) async {
+  final support = (await getApplicationSupportDirectory()).path;
+  final dataRoot = StorageLayout.androidDataRoot(support);
+  await dbPrepareAndroidStorage(
+    dataRoot: dataRoot,
+    legacyPaths: StorageLayout.legacyDatabaseCandidates(
+      dataRoot: dataRoot,
+      markerRoot: await cacheRootPath(),
+      defaultCacheRoot: await defaultCacheRootPath(),
+      supportRoot: support,
+    ),
+    headless: headless,
+  );
+  return dataRoot;
+}
+
+Future<void> _loadLegacyDesktopLibrary() async {
+  // 数据愈合：当前根缺 database.db 时，从旧位置挑最新的一份搬入。
+  await _healDatabaseLocation();
+
+  // SQLite 迁移：library.json → database.db（幂等）
+  if (!await dataIsMigrated()) {
+    final lib = await LibraryStore.instance.filePath();
+    try {
+      await dataMigrateFromJson(jsonPath: lib);
+    } catch (e) {
+      // 迁移失败不阻塞启动：回退到纯 JSON 模式
+      debugPrint('[main] SQLite 迁移失败，继续使用 JSON: $e');
+    }
+  }
+
+  // 首帧只等待首页真正依赖的数据。启动时不再为了 JSON 备份阻塞 800ms 防抖保存。
+  await LibraryStore.instance.load(persist: false);
 }
 
 Future<void> _initializeAfterFirstFrame() async {
@@ -202,7 +252,7 @@ Future<void> ehDailyBackgroundMain() async {
       readLegacyRoot: _cacheDirFromLibraryJson,
       invalidRoot: _isInvalidRootForPlatform,
       setRoot: (root) => setCacheRootPath(path: root),
-      currentRoot: cacheRootPath,
+      currentRoot: () => _prepareAndroidDatabase(headless: true),
       loadLibrary: () async {
         final root = await cacheRootPath();
         if (await pendingMigration(root: root) != null) {
@@ -452,9 +502,10 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
         final store = LibraryStore.instance;
         store.settings.desktopExitBehavior = saved;
         store.updateSettings(store.settings);
-        unawaited(store.flushPendingSave());
       }
       if (route == DesktopExitRoute.hideToTray) {
+        // Hiding keeps the process alive and must not wait on a batch task.
+        unawaited(LibraryStore.instance.flushPendingSave());
         // Do NOT take the exit barriers: background scan/cover/monitor work
         // must keep running while the main window is hidden in the tray.
         final hidden = await DesktopTrayController.hideToTray();
@@ -522,6 +573,32 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
         monitorStatusKnown: monitorStatusKnown,
         hasActiveNativeWork: hasActiveRemoteCoverWorkers,
       )) {
+        // onDetach is too late to await SQLite writes. Flush before the
+        // final activity check, not before asking active tasks to stop.
+        final store = LibraryStore.instance;
+        await store.flushPendingSave();
+        if (store.lastSaveError != null) {
+          final ctx = AiUpscaleManager.navigatorKey.currentContext;
+          if (ctx == null || !ctx.mounted) return AppExitResponse.cancel;
+          final leave = await showRchDialog<bool>(
+            context: ctx,
+            builder: (context) => AlertDialog(
+              title: const Text('本地数据未确认保存'),
+              content: const Text('部分阅读记录或设置可能未保存。直接退出可能丢失最近的更改。'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('仍然退出'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('留在应用'),
+                ),
+              ],
+            ),
+          );
+          if (leave != true) return AppExitResponse.cancel;
+        }
         // Recheck immediately before the no-prompt exit path. Both task
         // admission barriers remain held across this await.
         final finalNativeActivity = await _readNativeCoverActivityForExit();
@@ -587,6 +664,9 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
             }
             try {
               await LibraryStore.instance.flushPendingSave();
+              if (LibraryStore.instance.lastSaveError != null) {
+                throw StateError('Local save not confirmed');
+              }
               await FolderSnapshotStore.instance.flush();
             } catch (_) {
               restoreMonitorAfterFailedExit(monitorWasStarted);

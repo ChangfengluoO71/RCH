@@ -1,7 +1,7 @@
 //! 本地状态装载 / Sync Base 推进（ADR-024 §3/§7）。
 //!
-//! 本地快照 = 各实体 live 行；删除由"相对 base 的缺席"推断（三方语义），
-//! 不需要为同步维护额外墓碑表。base 保存上次成功时的完整条目 JSON。
+//! 本地快照 = 各实体 live 行 + 可验证的显式删除标记。缺行不推断删除。
+//! base 保存上次成功时的完整条目 JSON。
 
 use std::collections::HashMap;
 
@@ -25,14 +25,11 @@ pub const ENTITIES: [&str; 7] = [
     base::ENTITY_SETTINGS,
 ];
 
-fn source_fp_map(conn: &Connection) -> HashMap<String, String> {
+fn source_fp_map(conn: &Connection) -> Result<HashMap<String, String>> {
     let mut stmt = conn
-        .prepare("SELECT id, fingerprint FROM book_sources WHERE fingerprint IS NOT NULL AND fingerprint != ''")
-        .unwrap();
-    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .unwrap()
-        .filter_map(|r| r.ok())
-        .collect()
+        .prepare("SELECT id, fingerprint FROM book_sources WHERE fingerprint IS NOT NULL AND fingerprint != ''")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// 本地 key（`type|source_id|path`）→ 同步稳定 key（fingerprint + path）。
@@ -44,6 +41,58 @@ fn local_book_key_to_sync(local_key: &str, fp_by_id: &HashMap<String, String>) -
     let path = it.next()?;
     let fp = fp_by_id.get(source_id)?;
     Some(identity::book_id(fp, path))
+}
+
+/// sync_tombstones 使用本机 key，sync_base 使用同步 key。仅传播可核对基线身份的
+/// 删除；本机仍有活行、来源映射已失、旧标记早于基线时均不可猜测删除。
+pub(super) fn overlay_explicit_deletions(
+    conn: &Connection,
+    previous: &super::Snapshot,
+    local: &mut super::Snapshot,
+) -> Result<()> {
+    let sources = source_fp_map(conn)?;
+    let mut overlay = |entity: &str, key: String, at: i64| {
+        let Some(old) = previous.get(entity).and_then(|m| m.get(&key)) else {
+            return;
+        };
+        if old.deleted || at < old.updated_at {
+            return;
+        }
+        local
+            .entry(entity.to_string())
+            .or_default()
+            .entry(key)
+            .or_insert_with(|| SyncEntry::tombstone(&old.key, at, old.data.clone()));
+    };
+    let mut stmt = conn.prepare("SELECT entity, key, updated_at FROM sync_tombstones")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let entity: String = row.get(0)?;
+        let key: String = row.get(1)?;
+        let stable = match entity.as_str() {
+            base::ENTITY_SOURCES => sources.get(&key).cloned(),
+            base::ENTITY_RECORDS | base::ENTITY_METAS => local_book_key_to_sync(&key, &sources),
+            base::ENTITY_BOOK_TAGS => key.rsplit_once('|').and_then(|(book, tag)| {
+                local_book_key_to_sync(book, &sources).map(|id| format!("{id}|{tag}"))
+            }),
+            base::ENTITY_TAGS | base::ENTITY_SETTINGS => Some(key),
+            _ => None,
+        };
+        if let Some(stable) = stable {
+            overlay(&entity, stable, row.get(2)?);
+        }
+    }
+    // 索引使用软删除，沿用装载活行的身份计算，不能用可能过时的本机 id。
+    let mut stmt =
+        conn.prepare("SELECT source_id, path, updated_at FROM library_index WHERE deleted=1")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(fp) = sources.get(&row.get::<_, String>(0)?) {
+            let key = identity::book_id(fp, &row.get::<_, String>(1)?);
+            overlay(base::ENTITY_LIBRARY_INDEX, key, row.get(2)?);
+        }
+    }
+    Ok(())
 }
 
 fn load_sources(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
@@ -71,8 +120,7 @@ fn load_sources(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
                 r.get::<_, i64>(11)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
         .map(|(fp, data, updated_at)| (fp.clone(), SyncEntry::live(&fp, updated_at, data)))
@@ -80,7 +128,7 @@ fn load_sources(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
 }
 
 fn load_metas(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
-    let fp_by_id = source_fp_map(conn);
+    let fp_by_id = source_fp_map(conn)?;
     let mut stmt = conn.prepare(
         "SELECT key, stable_id, cover_page, crop_x, crop_y, crop_w, crop_h,
                 author, genre, series, title, chinese_title, summary, comment, rotations,
@@ -115,8 +163,7 @@ fn load_metas(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
                 r.get::<_, i64>(17)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = HashMap::new();
     for (key, mut data, updated_at) in rows {
         if let Some(sync_key) = local_book_key_to_sync(&key, &fp_by_id) {
@@ -137,7 +184,7 @@ fn load_metas(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
 }
 
 fn load_records(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
-    let fp_by_id = source_fp_map(conn);
+    let fp_by_id = source_fp_map(conn)?;
     let mut stmt = conn.prepare(
         "SELECT key, stable_id, path, title, last_page, read_count, last_read_at, updated_at
          FROM read_records WHERE deleted = 0",
@@ -158,8 +205,7 @@ fn load_records(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
                 r.get::<_, i64>(7)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = HashMap::new();
     for (key, data, updated_at) in rows {
         if let Some(sync_key) = local_book_key_to_sync(&key, &fp_by_id) {
@@ -185,8 +231,7 @@ fn load_tags(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
                 r.get::<_, i64>(3)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
         .map(|(id, data, updated_at)| (id.clone(), SyncEntry::live(&id, updated_at, data)))
@@ -194,7 +239,7 @@ fn load_tags(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
 }
 
 fn load_book_tags(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
-    let fp_by_id = source_fp_map(conn);
+    let fp_by_id = source_fp_map(conn)?;
     let mut stmt =
         conn.prepare("SELECT book_key, tag_id, updated_at FROM book_tags WHERE deleted = 0")?;
     let rows = stmt
@@ -205,8 +250,7 @@ fn load_book_tags(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
                 r.get::<_, i64>(2)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = HashMap::new();
     for (book_key, tag_id, updated_at) in rows {
         if let Some(book_id) = local_book_key_to_sync(&book_key, &fp_by_id) {
@@ -247,9 +291,8 @@ fn load_library_index(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
                 r.get::<_, i64>(10)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
-    let fp_by_id = source_fp_map(conn);
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let fp_by_id = source_fp_map(conn)?;
     let mut out = HashMap::new();
     for (
         id,
@@ -303,8 +346,7 @@ fn load_settings(conn: &Connection) -> Result<HashMap<String, SyncEntry>> {
                 r.get::<_, i64>(2)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
         .filter(|(k, _, _)| db::is_syncable_setting(k))
@@ -377,13 +419,15 @@ pub fn load_base_snapshots(
                 r.get::<_, String>(2)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect::<Vec<_>>();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out: HashMap<String, HashMap<String, SyncEntry>> = HashMap::new();
     for (entity, key, json) in rows {
-        if let Ok(entry) = serde_json::from_str::<SyncEntry>(&json) {
-            out.entry(entity).or_default().insert(key, entry);
-        }
+        let entry = serde_json::from_str::<SyncEntry>(&json)?;
+        anyhow::ensure!(
+            entry.key == key,
+            "同步基线身份不一致，已停止同步，请先备份并核对"
+        );
+        out.entry(entity).or_default().insert(key, entry);
     }
     Ok(out)
 }

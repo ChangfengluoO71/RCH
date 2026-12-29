@@ -57,13 +57,27 @@ fn outcome_to_dto(outcome: &sync::SyncOutcome) -> SyncOutcomeDto {
     }
 }
 
+// Keep stale Flutter clients from reaching the writer. Only lift together
+// with the client hold after multi-writer and legacy recovery validation.
+fn check_sync_write_admission() -> Result<(), String> {
+    Err("为保护阅读记录和元数据，本版本已暂停跨设备同步。".into())
+}
+
 /// 执行一次完整同步（WebDAV session + 同步目录 + 本机平台标识）。
 pub fn sync_now(session: u64, dir: String, platform: String) -> Result<SyncOutcomeDto, String> {
+    check_sync_write_admission()?;
     let client = source::get_session(session).map_err(|e| e.to_string())?;
     // P1-6：生产路径走锁外网络（网络阶段不持有 DB 锁）。
     let outcome =
         sync::sync_with_webdav_global(&client, &dir, &platform).map_err(|e| e.to_string())?;
     Ok(outcome_to_dto(&outcome))
+}
+
+#[cfg(test)]
+#[test]
+fn sync_now_rejects_before_resolving_session() {
+    let error = sync_now(u64::MAX, String::new(), String::new()).err();
+    assert!(error.unwrap().contains("暂停跨设备同步"));
 }
 
 /// 轻量轮询：只读远端 manifest revision（无 manifest → 0）。

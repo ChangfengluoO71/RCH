@@ -35,7 +35,7 @@ class AutomationCoordinator extends ChangeNotifier {
   Timer? _debounce;
   bool _started = false;
   bool _running = false;
-  bool _enabled = true;
+  bool _enabled = false;
   int _dirtyGeneration = 0;
   bool _pendingSyncPush = false;
   String? _pendingCycleTrigger;
@@ -70,6 +70,10 @@ class AutomationCoordinator extends ChangeNotifier {
     _started = true;
     await SyncEngine.instance.init(managedByCoordinator: true);
     _enabled = SyncEngine.instance.autoSync;
+    if (SyncEngine.instance.protectionActive) {
+      lastStatus = lastSyncStatus = SyncEngine.protectionMessage;
+      return;
+    }
     LibraryStore.instance.addCommittedMutationListener(markDirty);
     _poll?.cancel();
     _poll = Timer.periodic(_pollInterval, (_) {
@@ -79,6 +83,7 @@ class AutomationCoordinator extends ChangeNotifier {
   }
 
   Future<void> setAutoRun(bool value) async {
+    if (SyncEngine.instance.protectionActive) return;
     _enabled = value;
     await SyncEngine.instance.setAutoSync(value);
     notifyListeners();
@@ -136,6 +141,10 @@ class AutomationCoordinator extends ChangeNotifier {
     /// 只有用户显式点击“同步并生成 proposal”才运行刮削；自动同步只做同步。
     bool includeScrape = false,
   }) async {
+    if (SyncEngine.instance.protectionActive) {
+      lastStatus = lastSyncStatus = SyncEngine.protectionMessage;
+      return null;
+    }
     if (_running) {
       if (trigger != 'timer') _pendingCycleTrigger = trigger;
       if (includeScrape) _pendingCycleIncludeScrape = true;

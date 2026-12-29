@@ -35,13 +35,21 @@ pub struct SyncOutcome {
 
 fn parse_remote_entity(bytes: &[u8]) -> Result<HashMap<String, SyncEntry>> {
     let mut out = HashMap::new();
-    for line in String::from_utf8_lossy(bytes).lines() {
+    for line in std::str::from_utf8(bytes)
+        .context("远端状态文件不是有效 UTF-8")?
+        .lines()
+    {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         let e: SyncEntry = serde_json::from_str(line).context("解析远端状态条目失败")?;
-        out.insert(e.key.clone(), e);
+        if e.key.is_empty() || out.insert(e.key.clone(), e).is_some() {
+            bail!("远端状态文件含空键或重复键，请保留历史版本并检查备份");
+        }
+    }
+    if out.is_empty() {
+        bail!("远端状态文件无有效条目，请保留历史版本并检查备份");
     }
     Ok(out)
 }
@@ -56,20 +64,20 @@ fn parse_remote_files(
     Ok(out)
 }
 
-fn serialize_entity(entries: &HashMap<String, SyncEntry>) -> Vec<u8> {
+fn serialize_entity(entries: &HashMap<String, SyncEntry>) -> Result<Vec<u8>> {
     let mut keys: Vec<&String> = entries.keys().collect();
     keys.sort();
-    let mut out = String::new();
+    let mut out = Vec::new();
     for k in keys {
-        if let Ok(s) = serde_json::to_string(&entries[k]) {
-            out.push_str(&s);
-            out.push('\n');
-        }
+        serde_json::to_writer(&mut out, &entries[k])?;
+        out.push(b'\n');
     }
-    out.into_bytes()
+    Ok(out)
 }
 
-/// 合并本地与远端（不落库、不写远端），返回各实体 merged + plan。
+type Snapshot = HashMap<String, HashMap<String, SyncEntry>>;
+
+/// 仅返回变更集。不能直接把变更集当作全量文件发布。
 pub fn plan_merge(
     conn: &Connection,
     remote_files: Option<&HashMap<String, Vec<u8>>>,
@@ -79,8 +87,18 @@ pub fn plan_merge(
     Vec<SyncPlanItem>,
     MergeCounts,
 )> {
-    let local = snapshot::load_local_snapshots(conn)?;
-    let base = snapshot::load_base_snapshots(conn)?;
+    let mut base = snapshot::load_base_snapshots(conn)?;
+    merge_changes(conn, remote_files, with_plan, &mut base)
+}
+
+fn merge_changes(
+    conn: &Connection,
+    remote_files: Option<&HashMap<String, Vec<u8>>>,
+    with_plan: bool,
+    base: &mut Snapshot,
+) -> Result<(Snapshot, Vec<SyncPlanItem>, MergeCounts)> {
+    let mut local = snapshot::load_local_snapshots(conn)?;
+    snapshot::overlay_explicit_deletions(conn, base, &mut local)?;
     let remote = remote_files
         .map(parse_remote_files)
         .transpose()?
@@ -89,15 +107,21 @@ pub fn plan_merge(
     let mut plans = Vec::new();
     let mut counts = MergeCounts::default();
     for entity in snapshot::ENTITIES {
-        let b = base.get(entity).cloned().unwrap_or_default();
-        let l = local.get(entity).cloned().unwrap_or_default();
+        let b = base.entry(entity.to_string()).or_default();
+        let l = &local[entity];
         // ADR-028：manifest 未引用该实体 = 本轮未提交，沿用 base（远端未变化）。
         // 绝不能把"未引用"当成"远端为空"——那会把未变化实体误判为远端删除。
-        let r = match remote.get(entity) {
-            Some(entries) => entries.clone(),
-            None => b.clone(),
-        };
-        let res = merge::merge_batch(entity, &b, &l, &r, with_plan);
+        let r = remote.get(entity).unwrap_or(b);
+        for (key, previous) in b.iter() {
+            // 旧版本曾把非空增量文件作为全量发布；不能选择性地回填并覆盖历史。
+            let Some(incoming) = r.get(key) else {
+                bail!("远端 {entity} 快照缺少已同步条目，已停止同步。请备份各端和远端历史后核对");
+            };
+            if !previous.deleted && !incoming.deleted && !l.contains_key(key) {
+                bail!("本地 {entity} 缺少已同步条目且没有有效删除标记，已停止同步。请先备份并核对");
+            }
+        }
+        let res = merge::merge_batch(entity, b, l, r, with_plan);
         merged.insert(
             entity.to_string(),
             res.merged.into_iter().map(|e| (e.key.clone(), e)).collect(),
@@ -111,21 +135,22 @@ pub fn plan_merge(
     Ok((merged, plans, counts))
 }
 
-fn build_remote_files(
-    merged: &HashMap<String, HashMap<String, SyncEntry>>,
-) -> HashMap<String, Vec<u8>> {
+fn build_remote_files(mut base: Snapshot, changes: &Snapshot) -> Result<HashMap<String, Vec<u8>>> {
     let mut files = HashMap::new();
     for entity in snapshot::ENTITIES {
-        if let Some(entries) = merged.get(entity) {
+        if let Some(entries) = changes.get(entity) {
             // ADR-028：未变化实体（空 map）禁止写空文件——拉取端会把它当成"远端删光"。
             // 实体真正清空必须由墓碑条目（deleted=true）表达。
             if entries.is_empty() {
                 continue;
             }
-            files.insert(entity.to_string(), serialize_entity(entries));
+            // 本地应用与统计只消费差量；远端新文件替代整个实体，必须含未变行和旧墓碑。
+            let mut complete = base.remove(entity).unwrap_or_default();
+            complete.extend(entries.clone());
+            files.insert(entity.to_string(), serialize_entity(&complete)?);
         }
     }
-    files
+    Ok(files)
 }
 
 fn changed_counts(merged: &HashMap<String, HashMap<String, SyncEntry>>) -> HashMap<String, usize> {
@@ -151,6 +176,7 @@ fn prepare_sync(
     remote: Option<&(state::Manifest, HashMap<String, Vec<u8>>)>,
 ) -> Result<Option<SyncPrepared>> {
     let remote_rev = remote.map(|(m, _)| m.revision);
+    let mut base = Snapshot::new();
     let (merged, plans, counts) = match remote {
         // ADR-028 §12.6：远端无 manifest = 初始化 / 远端被清空自愈。
         // 无论 base 是否有内容，都以本地全量作为提交状态——
@@ -171,7 +197,8 @@ fn prepare_sync(
                     "同步目录属于另一个同步库（library_id 不一致），已拒绝合并；请检查 WebDAV 目录配置"
                 );
             }
-            plan_merge(conn, Some(files), false)?
+            base = snapshot::load_base_snapshots(conn)?;
+            merge_changes(conn, Some(files), false, &mut base)?
         }
     };
     let changed = merged.values().any(|m| !m.is_empty());
@@ -179,7 +206,7 @@ fn prepare_sync(
         return Ok(None);
     }
     let next_rev = remote_rev.unwrap_or(0) + 1;
-    let files = build_remote_files(&merged);
+    let files = build_remote_files(base, &merged)?;
     // ADR-028 全量引用：只有变化实体写新文件；未变化实体沿用远端 manifest 的旧引用。
     let changed_files: HashMap<String, String> = files
         .keys()
@@ -533,7 +560,7 @@ mod tests {
         for e in entries {
             map.insert(e.key.clone(), e);
         }
-        m.insert(entity.to_string(), serialize_entity(&map));
+        m.insert(entity.to_string(), serialize_entity(&map).unwrap());
         m
     }
 
@@ -561,7 +588,7 @@ mod tests {
         assert_eq!(merged[base::ENTITY_SOURCES].len(), 1);
         assert!(!plan.is_empty());
 
-        let files = build_remote_files(&merged);
+        let files = build_remote_files(Snapshot::new(), &merged).unwrap();
         assert!(files.contains_key(base::ENTITY_METAS));
         let parsed = parse_remote_entity(&files[base::ENTITY_METAS]).unwrap();
         assert!(parsed.contains_key(&key));
@@ -715,7 +742,7 @@ mod tests {
         let b_snap = crate::sync::snapshot::load_local_snapshots(&b).unwrap();
         assert_eq!(b_snap[base::ENTITY_METAS][&key].data["chapter"], json!(""));
         // transport 侧拿到的是"状态文件字节"，用与生产同一构造器生成
-        let remote = build_remote_files(&b_snap);
+        let remote = build_remote_files(Snapshot::new(), &b_snap).unwrap();
 
         // 第一轮：合并 → 落库 → 推进 base（= 生产同步成功后的三步）
         let (merged, _, _) = plan_merge(&a, Some(&remote), true).unwrap();
@@ -968,6 +995,80 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_safety_publish_all_rows_apply_only_changes() {
+        let mut conn = schema_conn();
+        let own = actor::own_device(&conn, "test").unwrap();
+        let fp = insert_source(&conn, "s1", "webdav", "/books", None);
+        for name in ["a", "b", "c"] {
+            conn.execute(
+                "INSERT INTO read_records(key, source_id, source_type, path, title, updated_at)
+                 VALUES ('webdav|s1|/books/' || ?1, 's1', 'webdav', '/books/' || ?1, ?1, 100)",
+                [name],
+            )
+            .unwrap();
+        }
+        let p = prepare_sync(&mut conn, "lib", &own, None).unwrap().unwrap();
+        snapshot::advance_base(&conn, 1, &p.merged).unwrap();
+        let mut remote = (p.manifest, p.files);
+        conn.execute(
+            "UPDATE read_records SET last_page=19, updated_at=200 WHERE title='b'",
+            [],
+        )
+        .unwrap();
+        let b = identity::book_id(&fp, "/books/b");
+        let a = identity::book_id(&fp, "/books/a");
+        for rev in [2, 3, 4] {
+            if rev == 3 {
+                conn.execute("DELETE FROM read_records WHERE title='a'", [])
+                    .unwrap();
+                db::upsert_tombstone_on(&conn, "records", "webdav|s1|/books/a").unwrap();
+            } else if rev == 4 {
+                conn.execute(
+                    "UPDATE read_records SET last_page=27, updated_at=300 WHERE title='c'",
+                    [],
+                )
+                .unwrap();
+            }
+            let next = prepare_sync(&mut conn, "lib", &own, Some(&remote))
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.merged["records"].len(), 1);
+            let published = parse_remote_entity(&next.files["records"]).unwrap();
+            assert_eq!(published.len(), 3);
+            assert_eq!(published[&b].data["lastPage"], json!(19));
+            assert_eq!(published[&a].deleted, rev >= 3);
+            snapshot::advance_base(&conn, rev, &next.merged).unwrap();
+            remote = (next.manifest, {
+                remote.1.extend(next.files);
+                remote.1
+            });
+            assert!(prepare_sync(&mut conn, "lib", &own, Some(&remote))
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn snapshot_safety_partial_legacy_entity_rejected_before_apply() {
+        let mut conn = schema_conn();
+        let own = actor::own_device(&conn, "test").unwrap();
+        conn.execute("INSERT INTO tags(id, name, created_at, updated_at) VALUES ('a','A',1,1), ('b','B',1,1)", []).unwrap();
+        let p = prepare_sync(&mut conn, "lib", &own, None).unwrap().unwrap();
+        snapshot::advance_base(&conn, 1, &p.merged).unwrap();
+        let mut remote = (p.manifest, p.files);
+        let full = remote.1.clone();
+        remote.1 = remote_files("tags", vec![p.merged["tags"]["b"].clone()]);
+        assert!(prepare_sync(&mut conn, "lib", &own, Some(&remote)).is_err());
+        assert_eq!(
+            snapshot::load_local_snapshots(&conn).unwrap()["tags"].len(),
+            2
+        );
+        remote.1 = full;
+        conn.execute("DELETE FROM tags WHERE id='a'", []).unwrap();
+        assert!(prepare_sync(&mut conn, "lib", &own, Some(&remote)).is_err());
+    }
+
+    #[test]
     fn prepare_sync_detects_changes_and_revision() {
         let mut conn = schema_conn();
         let fp = insert_source(
@@ -986,7 +1087,7 @@ mod tests {
         .unwrap();
         // 上次同步 = 本地快照：先取快照作为远端文件，再推进 base
         let local_snap = snapshot::load_local_snapshots(&conn).unwrap();
-        let files = build_remote_files(&local_snap);
+        let files = build_remote_files(Snapshot::new(), &local_snap).unwrap();
         snapshot::advance_base(&conn, 1, &local_snap).unwrap();
 
         let own = actor::own_device(&conn, "test").unwrap();
@@ -1178,7 +1279,7 @@ mod tests {
         assert_eq!(local[base::ENTITY_LIBRARY_INDEX].len(), n);
         let (merged, _, _) = plan_merge(conn, None, false).unwrap();
         let t2 = std::time::Instant::now();
-        let files = build_remote_files(&merged);
+        let files = build_remote_files(Snapshot::new(), &merged).unwrap();
         let t3 = std::time::Instant::now();
         let parsed = parse_remote_entity(&files[base::ENTITY_LIBRARY_INDEX]).unwrap();
         let t4 = std::time::Instant::now();

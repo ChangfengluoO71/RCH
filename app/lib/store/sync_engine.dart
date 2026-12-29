@@ -198,7 +198,20 @@ class SyncRunOutcome {
 }
 
 class SyncEngine {
-  SyncEngine._();
+  // Keep the stored sync_auto preference intact. Neither an old preference
+  // nor a manual action may opt into an unsafe protocol during the hold.
+  SyncEngine._() : protectionActive = true;
+
+  @visibleForTesting
+  SyncEngine.forTransportTest() : protectionActive = false;
+
+  final bool protectionActive;
+  static const protectionMessage = '为保护阅读记录和元数据，本版本已暂停跨设备同步。';
+  static const _held = SyncRunOutcome(
+    status: SyncRunStatus.skipped,
+    message: protectionMessage,
+    changesKnown: false,
+  );
   static final SyncEngine instance = SyncEngine._();
 
   static const _kAutoSync = 'sync_auto';
@@ -295,6 +308,11 @@ class SyncEngine {
   /// 启动：读开关、注册变更监听与定时轮询；由 main 调用。
   Future<void> init({bool managedByCoordinator = false}) async {
     _managedByCoordinator = managedByCoordinator;
+    if (protectionActive) {
+      _enabled = false;
+      lastStatus = protectionMessage;
+      return;
+    }
     try {
       final entries = await dbapi.dbLoadAllSettings();
       // 默认关闭：设置缺失（首次安装）不自动同步；显式 'true' 才开启。
@@ -318,6 +336,7 @@ class SyncEngine {
   }
 
   Future<void> setAutoSync(bool v) async {
+    if (protectionActive) return;
     _enabled = v;
     try {
       await dbapi.dbSaveSetting(key: _kAutoSync, value: '$v');
@@ -343,6 +362,7 @@ class SyncEngine {
   /// A null result means a full sync should follow; a typed result means the
   /// periodic attempt is safely skipped or the remote revision is unchanged.
   Future<SyncRunOutcome?> probeQuickPoll({bool background = false}) async {
+    if (protectionActive) return _held;
     if (background) {
       await ForegroundWorkCoordinator.instance.waitForMaintenanceTurn();
     }
@@ -478,6 +498,7 @@ class SyncEngine {
     bool refreshCatalog = true,
     bool background = false,
   }) async {
+    if (protectionActive) return _held;
     Future<SyncRunOutcome> run() => _runSyncNowWithOutcome(
       refreshCatalog: refreshCatalog,
       background: background,

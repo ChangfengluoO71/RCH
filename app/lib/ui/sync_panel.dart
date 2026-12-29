@@ -8,6 +8,7 @@
 
 import 'package:app/src/rust/api/sync.dart' as syncapi;
 import 'package:app/store/automation_coordinator.dart';
+import 'package:app/store/sync_engine.dart';
 import 'package:app/store/sync_manager.dart';
 import 'package:flutter/material.dart';
 
@@ -140,7 +141,9 @@ class _SyncPanelState extends State<SyncPanel> {
         ),
         const SizedBox(height: 4),
         Text(
-          '用 WebDAV 在多设备间同步，凭据仅存本机。',
+          SyncEngine.instance.protectionActive
+              ? '${SyncEngine.protectionMessage}请在其他旧版设备上也暂停同步，保留各端备份和云端历史。'
+              : '用 WebDAV 在多设备间同步，凭据仅存本机。',
           style: TextStyle(
             fontSize: 12,
             color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -189,7 +192,7 @@ class _SyncPanelState extends State<SyncPanel> {
                 const Text('自动同步', style: TextStyle(fontSize: 12)),
                 Switch(
                   value: AutomationCoordinator.instance.autoRun,
-                  onChanged: (v) async {
+                  onChanged: SyncEngine.instance.protectionActive ? null : (v) async {
                     await AutomationCoordinator.instance.setAutoRun(v);
                     if (mounted) setState(() {});
                   },
@@ -199,7 +202,9 @@ class _SyncPanelState extends State<SyncPanel> {
           ],
         ),
         Text(
-          '开启后每 60 秒或本地变更时同步，失败自动重试。',
+          SyncEngine.instance.protectionActive
+              ? '同步配置已保留。仍可测试连接、浏览 WebDAV 书源。'
+              : '开启后每 60 秒或本地变更时同步，失败自动重试。',
           style: TextStyle(
             fontSize: 11,
             color: Theme.of(context).colorScheme.onSurfaceVariant,

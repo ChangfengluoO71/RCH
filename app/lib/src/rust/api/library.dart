@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_book_query_parts`, `build_book_query`, `cloud_has_credentials`, `local_archive_path_predicate_sql`, `normalized_library_path_sql`, `preview_readable_comic_predicate_sql`, `query_random_library_candidates`, `random_book_key_sql`, `readable_comic_candidate_predicate_sql`, `remote_preview_tables_available`, `remote_progress_table_available`, `run_book_query`, `run_book_search_page_on`, `source_status`
+// These functions are ignored because they are not marked as `pub`: `build_book_query_parts`, `cloud_has_credentials`, `local_archive_path_predicate_sql`, `normalized_library_path_sql`, `preview_readable_comic_predicate_sql`, `query_random_library_candidates`, `random_book_key_sql`, `readable_comic_candidate_predicate_sql`, `remote_preview_tables_available`, `remote_progress_table_available`, `run_book_query`, `run_book_search_page_on`, `source_status`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `BookQueryParts`
 
 /// 某书源离线索引总数（浏览模式判定：有索引 → 离线优先）。

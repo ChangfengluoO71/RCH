@@ -231,6 +231,10 @@ pub fn three_way(
     local: Option<&SyncEntry>,
     remote: Option<&SyncEntry>,
 ) -> (Option<SyncEntry>, MergeDecision) {
+    // 缺席不证明删除：旧版可把单条变化误发成全量文件。本地删操作须由
+    // snapshot 层从明确的删除标记装载。已应用过的墓碑亦不能每轮重复提交。
+    let local = local.or(base);
+    let remote = remote.or(base);
     // 卷/话在落库侧"空值不覆盖"⇒ 对端的空值在语义上**不构成变更**。若只在结果上对齐、
     // 不在这里对齐，每轮都会判"远端已改"而重推（revision 无谓增长）。
     let aligned_remote = align_incoming_sequence(entity, remote, local);
@@ -239,36 +243,11 @@ pub fn three_way(
     let remote_changed = !same(base, remote);
     let (result, decision) = match (local_changed, remote_changed) {
         (false, false) => (None, MergeDecision::Unchanged),
-        (true, false) => match local {
-            Some(l) => (Some(l.clone()), MergeDecision::Local),
-            // 本地删除：仅当远端仍存活才产出墓碑（远端已删/墓碑则无需动作）
-            None => match remote {
-                Some(r) if !r.deleted => (
-                    Some(SyncEntry::tombstone(
-                        &r.key,
-                        base.map(|b| b.updated_at).unwrap_or(0),
-                        r.data.clone(),
-                    )),
-                    MergeDecision::Deleted,
-                ),
-                _ => (None, MergeDecision::Unchanged),
-            },
-        },
-        (false, true) => match remote {
-            Some(r) => (Some(r.clone()), MergeDecision::Remote),
-            // 远端删除：本地仍存活 → 产出生墓碑应用本地删除
-            None => match local {
-                Some(l) if !l.deleted => (
-                    Some(SyncEntry::tombstone(
-                        &l.key,
-                        base.map(|b| b.updated_at).unwrap_or(0),
-                        l.data.clone(),
-                    )),
-                    MergeDecision::Deleted,
-                ),
-                _ => (None, MergeDecision::Unchanged),
-            },
-        },
+        (true, false) if local.is_some_and(|e| e.deleted) => {
+            (local.cloned(), MergeDecision::Deleted)
+        }
+        (true, false) => (local.cloned(), MergeDecision::Local),
+        (false, true) => (remote.cloned(), MergeDecision::Remote),
         (true, true) => {
             let result = merge_both(entity, base, local, remote);
             let decision = match &result {
@@ -625,16 +604,15 @@ mod tests {
     }
 
     #[test]
-    fn remote_deletion_propagates_tombstone() {
+    fn missing_row_never_synthesizes_deletion() {
         let b = SyncEntry::live("bk", 10, json!({"path": "/a.cbz", "title": "A"}));
         let l = SyncEntry::live("bk", 10, json!({"path": "/a.cbz", "title": "A"}));
-        // remote 删除（缺席），本地未变 → 产出墓碑供本地删除
-        let m = three_way(base::ENTITY_RECORDS, Some(&b), Some(&l), None)
-            .0
-            .unwrap();
-        assert!(m.deleted);
-        assert_eq!(m.data["path"], json!("/a.cbz"));
-        // 远端已删且本地也已删 → 无动作
+        for (local, remote) in [(Some(&l), None), (None, Some(&l))] {
+            assert_eq!(
+                three_way(base::ENTITY_RECORDS, Some(&b), local, remote),
+                (None, MergeDecision::Unchanged)
+            );
+        }
         assert!(three_way(base::ENTITY_RECORDS, Some(&b), None, None)
             .0
             .is_none());
@@ -644,7 +622,8 @@ mod tests {
     fn local_deletion_pushes_tombstone_when_remote_live() {
         let b = SyncEntry::live("bk", 10, json!({"path": "/a.cbz"}));
         let r = SyncEntry::live("bk", 10, json!({"path": "/a.cbz"}));
-        let m = three_way(base::ENTITY_RECORDS, Some(&b), None, Some(&r))
+        let t = SyncEntry::tombstone("bk", 11, b.data.clone());
+        let m = three_way(base::ENTITY_RECORDS, Some(&b), Some(&t), Some(&r))
             .0
             .unwrap();
         assert!(m.deleted);

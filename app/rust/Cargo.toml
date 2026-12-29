@@ -29,7 +29,7 @@ sevenz-rust = "0.6.1"
 tar = "0.4.46"
 pdfium-render = "0.9.3"
 mobi = "0.8.0"
-rusqlite = { version = "0.40.1", features = ["bundled"] }
+rusqlite = { version = "0.40.1", features = ["bundled", "backup"] }
 sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rsa = "=0.10.0-rc.18"

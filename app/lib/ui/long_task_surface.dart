@@ -6,6 +6,7 @@ import 'package:app/store/eh_auto_scrape_runner.dart';
 import 'package:app/store/eh_subscription_store.dart';
 import 'package:app/store/eh_workflow_runner.dart';
 import 'package:app/store/long_task_registry.dart';
+import 'package:app/store/sync_engine.dart';
 import 'package:app/store/sync_manager.dart';
 import 'package:app/ui/rch_overlay.dart';
 import 'package:app/ui/settings_navigation.dart';
@@ -268,8 +269,10 @@ class _LongTaskSurfaceState extends State<LongTaskSurface> {
             running: syncActive != null,
             phase: syncActive?.phase ?? '',
             progress: syncActive?.progress,
-            status: AutomationCoordinator.instance.lastSyncStatus,
-            onRun: _runSync,
+            status: SyncEngine.instance.protectionActive
+                ? SyncEngine.protectionMessage
+                : AutomationCoordinator.instance.lastSyncStatus,
+            onRun: SyncEngine.instance.protectionActive ? null : _runSync,
           ),
           LongTaskAction(
             keyName: 'scrape',
@@ -701,7 +704,7 @@ class LongTaskAction {
   final String phase;
   final double? progress;
   final String status;
-  final VoidCallback onRun;
+  final VoidCallback? onRun;
   final VoidCallback? onStop;
 }
 

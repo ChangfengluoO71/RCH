@@ -3722,6 +3722,9 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     final ctrl = _pageCtrl;
     if (ctrl == null) return const Center(child: CircularProgressIndicator());
     return PageView.builder(
+      // A new page map needs a new ScrollPosition. Reattaching a new
+      // controller alone retains the old offset instead of its initialPage.
+      key: ObjectKey(ctrl),
       controller: ctrl,
       itemCount: _viewCount(),
       onPageChanged: (v) {
@@ -3826,7 +3829,6 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     Uint8List? rightBytes,
     required int rightIdx,
   }) {
-    final isManga = _mode == ReadMode.manga;
     return Center(
       child: InteractiveViewer(
         transformationController: _dualZoomCtrl,
@@ -3864,13 +3866,13 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                     child: _pagePlaceholder(rightIdx),
                   );
             return Row(
+              // pairOf already resolved the physical left/right slots.
+              textDirection: TextDirection.ltr,
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (isManga) rightWidget,
-                if (isManga && div > 0) SizedBox(width: div.toDouble()),
                 leftWidget,
-                if (!isManga && div > 0) SizedBox(width: div.toDouble()),
-                if (!isManga) rightWidget,
+                if (div > 0) SizedBox(width: div.toDouble()),
+                rightWidget,
               ],
             );
           },
@@ -4535,8 +4537,12 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
                           ss(() {});
                           setState(() {
                             _skipCover = v;
+                            if (_paging.dual) _viewIndex = _viewOfPage(_page);
                           });
-                          _recreatePageCtrl();
+                          if (_paging.dual) {
+                            _recreatePageCtrl();
+                            _ensureVisiblePagedPages(_page);
+                          }
                         },
                       ),
                     ],

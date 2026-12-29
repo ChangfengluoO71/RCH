@@ -206,7 +206,9 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
       builder: (c) => AlertDialog(
         title: const Text('迁移根目录'),
         content: Text(
-          '将整个根目录（数据库 + 缓存，约 ${fmtSize(needed)}）从：\n$current\n\n迁移到：\n$newPath\n\n书源、标签、阅读记录随数据库一起迁移。',
+          Platform.isAndroid
+              ? '仅迁移缓存及相关文件，资料库仍保留在应用私有目录。'
+              : '将整个根目录（数据库 + 缓存，约 ${fmtSize(needed)}）从：\n$current\n\n迁移到：\n$newPath\n\n书源、标签、阅读记录随数据库一起迁移。',
         ),
         actions: [
           TextButton(
@@ -238,7 +240,7 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
       );
       if (!ok || !mounted) return;
 
-      taskLease.update(phase: '切换数据库根目录');
+      taskLease.update(phase: Platform.isAndroid ? '切换缓存目录' : '切换数据库根目录');
       await setCacheRootPath(path: newPath);
       await writeCacheRootMarker(newPath);
       // 重开数据库连接：后续读写指向新根，旧文件不再被占用。
@@ -319,7 +321,7 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
       );
       if (!ok || !mounted) return;
 
-      taskLease.update(phase: '切换数据库根目录');
+      taskLease.update(phase: Platform.isAndroid ? '切换缓存目录' : '切换数据库根目录');
       await setCacheRootPath(path: '');
       await writeCacheRootMarker('');
       await reopenDataDb();
@@ -348,6 +350,7 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
     final sizes = await cacheSizes();
     var total = sizes.page + sizes.raw + sizes.cover + sizes.ai + sizes.temp;
     try {
+      if (Platform.isAndroid) return total;
       final db = File('$root${Platform.pathSeparator}database.db');
       if (await db.exists()) {
         total += BigInt.from(await db.length());
@@ -363,7 +366,7 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
   }) async {
     final supportDir = (await getApplicationSupportDirectory()).path;
     if (!mounted) return false;
-    taskLease.update(phase: '复制数据库与缓存');
+    taskLease.update(phase: Platform.isAndroid ? '复制缓存' : '复制数据库与缓存');
     final notifier = ValueNotifier<double>(0);
     unawaited(
       showRchDialog<void>(
@@ -392,7 +395,7 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
     });
     try {
       await migrateCacheRoot(from: from, to: to, supportDir: supportDir);
-      taskLease.update(phase: '切换数据库根目录');
+      taskLease.update(phase: Platform.isAndroid ? '切换缓存目录' : '切换数据库根目录');
       notifier.value = 1;
       return true;
     } catch (e) {

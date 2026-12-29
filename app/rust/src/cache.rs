@@ -888,6 +888,13 @@ pub fn migrate_cache_root(from: &str, to: &str, support_dir: &str) -> Result<u64
             if name == MIGRATION_MARKER {
                 continue;
             }
+            // Android's legacy database and journals are recovery copies, not
+            // movable cache files. The live DB is in files/RCH/data.
+            if cfg!(target_os = "android")
+                && (name == "database.db" || name.starts_with("database.db-"))
+            {
+                continue;
+            }
             let p = e.path();
             if p == support_p || support_p.starts_with(&p) {
                 continue; // 嵌套支持目录（或其内部）不迁移
@@ -1017,6 +1024,9 @@ pub fn delete_migrated_items(root: &str) -> Result<u64> {
     }
     let mut freed = 0u64;
     for name in ["database.db", "cache"] {
+        if cfg!(target_os = "android") && name == "database.db" {
+            continue;
+        }
         let p = root_p.join(name);
         if !p.starts_with(&root_p) || !p.exists() {
             continue;

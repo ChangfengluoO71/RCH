@@ -34,7 +34,7 @@ class _RecordedFailure {
 }
 
 void main() {
-  final engine = SyncEngine.instance;
+  final engine = SyncEngine.forTransportTest();
 
   late WebdavConnectFn defaultConnect;
   late SyncNowFn defaultSyncNow;

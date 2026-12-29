@@ -161,6 +161,13 @@ class _FakeReaderPageServices extends ReaderPageServices {
   final _FakeReaderPageClock clock = _FakeReaderPageClock();
   final Map<String, int> calls = <String, int>{};
   final List<int?> recordedPages = <int?>[];
+  final Map<Uint8List, int> sourcePages = {};
+
+  Uint8List _imageFor(int index) {
+    final bytes = Uint8List.fromList(pngBytes);
+    sourcePages[bytes] = index;
+    return bytes;
+  }
   final List<String> timeline = <String>[];
   final List<bool> leaseReleaseCandidates = <bool>[];
   final List<String> timingStages = <String>[];
@@ -307,7 +314,7 @@ class _FakeReaderPageServices extends ReaderPageServices {
           .putIfAbsent(index, Completer<Uint8List>.new)
           .future;
     }
-    return Uint8List.fromList(pngBytes);
+    return _imageFor(index);
   }
 
   @override
@@ -342,7 +349,7 @@ class _FakeReaderPageServices extends ReaderPageServices {
           .putIfAbsent(index, Completer<Uint8List>.new)
           .future;
     }
-    return Uint8List.fromList(pngBytes);
+    return _imageFor(index);
   }
 
   @override
@@ -715,6 +722,96 @@ void main() {
     expect(find.byType(AppBar), findsOneWidget);
     expect(services.count('recordRead'), 1);
 
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  for (final mode in [ReadMode.manga, ReadMode.comic]) {
+    testWidgets('spread places physical images in $mode order', (tester) async {
+      final png = await tester.runAsync(() => _fakePng());
+      final services = await _mountReaderFixture(
+        tester,
+        pngBytes: png!,
+        fixture: 'spread-order',
+        pageCount: 6,
+        initialPage: 1,
+        readMode: mode,
+        dualPageMode: DualPageMode.force,
+      );
+      double pageX(int page) {
+        final image = find.byWidgetPredicate((w) {
+          if (w is! Image || w.image is! ResizeImage) return false;
+          final source = (w.image as ResizeImage).imageProvider;
+          return source is MemoryImage &&
+              services.sourcePages[source.bytes] == page;
+        });
+        // Locate the physical slot even before asynchronous PNG decoding.
+        final slot = find.ancestor(of: image, matching: find.byType(FittedBox));
+        return tester.getCenter(slot).dx;
+      }
+      expect(
+        pageX(1),
+        mode == ReadMode.manga ? greaterThan(pageX(2)) : lessThan(pageX(2)),
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+  }
+
+  testWidgets('spread switch reanchors page five', (tester) async {
+    final png = await tester.runAsync(() => _fakePng());
+    await _mountReaderFixture(
+      tester,
+      pngBytes: png!,
+      fixture: 'spread-switch',
+      pageCount: 24,
+      initialPage: 4,
+    );
+    await tester.tap(find.byTooltip('阅读设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.ensureVisible(find.text('开'));
+    await tester.pump();
+    await tester.tap(find.text('开'));
+    for (var frame = 0; frame < 10; frame++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    final view = tester.widget<PageView>(find.byType(PageView));
+    expect(view.controller!.page, 2);
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    await tester.tap(find.text('关'));
+    for (var frame = 0; frame < 10; frame++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(tester.widget<PageView>(find.byType(PageView)).controller!.page, 4);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets('spread cover toggle pairs a lone last page', (tester) async {
+    final png = await tester.runAsync(() => _fakePng());
+    await _mountReaderFixture(
+      tester,
+      pngBytes: png!,
+      fixture: 'spread-tail',
+      pageCount: 6,
+      initialPage: 5,
+      dualPageMode: DualPageMode.force,
+    );
+    expect(tester.widget<PageView>(find.byType(PageView)).controller!.page, 3);
+    expect(find.byType(InteractiveViewer), findsNothing);
+    await tester.tap(find.byTooltip('阅读设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    final toggle = find.byType(Switch).first;
+    await tester.ensureVisible(toggle);
+    await tester.pump();
+    await tester.tap(toggle);
+    for (var frame = 0; frame < 10; frame++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(tester.widget<PageView>(find.byType(PageView)).controller!.page, 2);
+    expect(find.byType(InteractiveViewer), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });

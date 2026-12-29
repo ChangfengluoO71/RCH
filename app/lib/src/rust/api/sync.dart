@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `outcome_to_dto`
+// These functions are ignored because they are not marked as `pub`: `check_sync_write_admission`, `outcome_to_dto`
 
 /// 执行一次完整同步（WebDAV session + 同步目录 + 本机平台标识）。
 Future<SyncOutcomeDto> syncNow({

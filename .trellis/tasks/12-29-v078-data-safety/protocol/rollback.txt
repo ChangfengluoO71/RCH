@@ -1,0 +1,10 @@
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\actor.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\apply.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\base.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\history.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\identity.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\merge.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\mod.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\snapshot.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\state.rs 1
+D:\Temp\rch078-sync-proof\rollback\app\rust\src\sync\webdav.rs 1

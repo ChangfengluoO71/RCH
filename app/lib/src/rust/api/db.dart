@@ -56,6 +56,17 @@ Future<Cloud115BtMonitorSummaryDto> dbCloud115BtMonitorSummary({
   sourceId: sourceId,
 );
 
+/// Android: admit a durable database before the first DB call in either engine.
+Future<void> dbPrepareAndroidStorage({
+  required String dataRoot,
+  required List<String> legacyPaths,
+  required bool headless,
+}) => RustLib.instance.api.crateApiDbDbPrepareAndroidStorage(
+  dataRoot: dataRoot,
+  legacyPaths: legacyPaths,
+  headless: headless,
+);
+
 /// 数据是否已从 library.json 迁移到 SQLite。
 Future<bool> dataIsMigrated() =>
     RustLib.instance.api.crateApiDbDataIsMigrated();

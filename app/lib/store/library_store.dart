@@ -117,8 +117,13 @@ class BatchTagResult {
 /// 若 SQLite 为空则回退到 library.json。
 /// 每次变更时写入 SQLite（同步），library.json 仅作备份。
 class LibraryStore extends ChangeNotifier {
-  LibraryStore._();
+  LibraryStore._() : _testWrite = null;
   static final LibraryStore instance = LibraryStore._();
+
+  @visibleForTesting
+  LibraryStore.forSaveTest(Future<void> Function() write) : _testWrite = write;
+
+  final Future<void> Function()? _testWrite;
 
   @visibleForTesting
   static bool isUsableRemoteRefreshRevision(String revision) =>
@@ -231,6 +236,9 @@ class LibraryStore extends ChangeNotifier {
     _loaded = false;
     try {
       final migrated = await dataIsMigrated();
+      if (Platform.isAndroid && !migrated) {
+        throw StateError('Android 持久资料库缺少迁移标记，已停止载入');
+      }
       if (migrated) {
         await _loadFromSqlite();
         await _reconcileFromJsonIfNeeded();
@@ -246,6 +254,9 @@ class LibraryStore extends ChangeNotifier {
         return;
       }
     } catch (e) {
+      // Android imports legacy JSON only in the native admission transaction.
+      // A failed reload must not promote the export to an editable database.
+      if (Platform.isAndroid) rethrow;
       debugPrint('[LibraryStore] SQLite load failed, fallback to JSON: $e');
     }
 
@@ -519,18 +530,11 @@ class LibraryStore extends ChangeNotifier {
   Future<void> flushPendingSave() async {
     final batchTagGate = _batchTagGate;
     if (batchTagGate != null) await batchTagGate.future;
-    if (_saveTimer != null) {
-      _saveTimer!.cancel();
-      _saveTimer = null;
-    }
-    if (_saveDirty) _kickSave();
-    await _saveQueue;
-    final waiter = _saveWaiter;
-    _saveWaiter = null;
-    if (waiter != null && !waiter.isCompleted) {
-      waiter.complete();
-    }
-    _saveDirty = false;
+    // Only _drainSaves owns completion. A caller can enqueue another save
+    // while we await the previous queue; never clear its dirty bit or waiter.
+    do {
+      await _waitForPendingSave();
+    } while (_saveDirty || _saveWaiter != null);
   }
 
   void _kickSave() {
@@ -543,7 +547,7 @@ class LibraryStore extends ChangeNotifier {
     while (_saveDirty) {
       _saveDirty = false;
       try {
-        await _save();
+        await (_testWrite ?? _save)();
         _lastSaveError = null;
       } catch (e, st) {
         _lastSaveError = e;
@@ -643,6 +647,7 @@ class LibraryStore extends ChangeNotifier {
       // 对账失败不置标记，下次启动重试。
       debugPrint('[LibraryStore] JSON reconcile failed: $e');
       debugPrintStack(stackTrace: st);
+      if (Platform.isAndroid) rethrow;
     }
   }
 

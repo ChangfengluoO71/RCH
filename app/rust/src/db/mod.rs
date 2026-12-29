@@ -32,11 +32,18 @@ use std::path::PathBuf;
 
 static DB: std::sync::OnceLock<std::sync::Mutex<Connection>> = std::sync::OnceLock::new();
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod android;
+
 fn db_path() -> PathBuf {
     crate::cache::cache_root().join("database.db")
 }
 
 pub fn get() -> &'static std::sync::Mutex<Connection> {
+    // Neither Flutter engine may implicitly create an Android DB in cacheDir.
+    #[cfg(all(target_os = "android", not(test)))]
+    return DB.get().expect("Android database not admitted");
+    #[cfg(any(not(target_os = "android"), test))]
     DB.get_or_init(|| {
         let conn = Connection::open(db_path()).expect("无法打开 SQLite 数据库");
         init_tables(&conn).expect("无法初始化 SQLite 表");
@@ -50,6 +57,11 @@ pub fn get() -> &'static std::sync::Mutex<Connection> {
 /// 否则后续写入仍落在旧文件，且旧文件被占用无法删除。
 /// 打开/初始化新库失败时保持旧连接不变，返回错误。
 pub fn reopen_data_db() -> Result<()> {
+    // Changing the cache root never moves the database on Android.
+    if cfg!(target_os = "android") {
+        anyhow::ensure!(DB.get().is_some(), "Android database not admitted");
+        return Ok(());
+    }
     let new_conn = Connection::open(db_path()).context("无法打开 SQLite 数据库")?;
     init_tables(&new_conn)?;
     let mut guard = get().lock().unwrap();
@@ -1040,6 +1052,10 @@ pub fn migrate_from_library_json(json_path: &str) -> Result<()> {
 
     let conn = get().lock().unwrap();
 
+    import_json(&conn, &j)
+}
+
+fn import_json(conn: &Connection, j: &serde_json::Value) -> Result<()> {
     // 使用事务确保原子性
     conn.execute("BEGIN", [])?;
 
@@ -1963,9 +1979,29 @@ pub fn upsert_record(r: &ReadRecordRow) -> Result<()> {
 
 pub fn delete_record(key: &str) -> Result<()> {
     let conn = get().lock().unwrap();
-    conn.execute("DELETE FROM read_records WHERE key = ?1", params![key])?;
-    upsert_tombstone_on(&conn, "records", key)?;
-    Ok(())
+    delete_record_on(&conn, key)
+}
+
+fn atomic_db_change<T>(conn: &Connection, op: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.execute("BEGIN", [])?;
+    match op() {
+        Ok(value) => {
+            conn.execute("COMMIT", [])?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute("ROLLBACK", []);
+            Err(error)
+        }
+    }
+}
+
+fn delete_record_on(conn: &Connection, key: &str) -> Result<()> {
+    atomic_db_change(conn, || {
+        conn.execute("DELETE FROM read_records WHERE key = ?1", params![key])?;
+        upsert_tombstone_on(conn, "records", key)?;
+        Ok(())
+    })
 }
 
 /// 清空阅读统计：所有（未删除）记录阅读次数归零，保留记录行（最近阅读列表与
@@ -2145,9 +2181,15 @@ pub fn upsert_meta(m: &BookMetaRow) -> Result<()> {
 
 pub fn delete_meta(key: &str) -> Result<()> {
     let conn = get().lock().unwrap();
-    conn.execute("DELETE FROM book_metas WHERE key = ?1", params![key])?;
-    upsert_tombstone_on(&conn, "metas", key)?;
-    Ok(())
+    delete_meta_on(&conn, key)
+}
+
+fn delete_meta_on(conn: &Connection, key: &str) -> Result<()> {
+    atomic_db_change(conn, || {
+        conn.execute("DELETE FROM book_metas WHERE key = ?1", params![key])?;
+        upsert_tombstone_on(conn, "metas", key)?;
+        Ok(())
+    })
 }
 
 pub fn delete_metas_by_source_prefix(prefix: &str) -> Result<u32> {
@@ -2372,22 +2414,24 @@ pub fn rename_tag(old_name: &str, new_name: &str) -> Result<()> {
 /// 删除标签及其所有关联。
 pub fn delete_tag(name: &str) -> Result<()> {
     let conn = get().lock().unwrap();
-    let id = tag_id(name);
-    let mut stmt = conn
-        .prepare("SELECT book_key FROM book_tags WHERE tag_id = ?1")
-        .unwrap();
-    let links: Vec<String> = stmt
-        .query_map([&id], |r| r.get(0))
-        .unwrap()
-        .filter_map(|r| r.ok())
-        .collect();
-    conn.execute("DELETE FROM book_tags WHERE tag_id = ?1", params![id])?;
-    conn.execute("DELETE FROM tags WHERE id = ?1", params![id])?;
-    for bk in &links {
-        upsert_tombstone_on(&conn, "book_tags", &format!("{bk}|{id}"))?;
-    }
-    upsert_tombstone_on(&conn, "tags", &id)?;
-    Ok(())
+    delete_tag_on(&conn, name)
+}
+
+fn delete_tag_on(conn: &Connection, name: &str) -> Result<()> {
+    atomic_db_change(conn, || {
+        let id = tag_id(name);
+        let mut stmt = conn.prepare("SELECT book_key FROM book_tags WHERE tag_id = ?1")?;
+        let links: Vec<String> = stmt
+            .query_map([&id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        conn.execute("DELETE FROM book_tags WHERE tag_id = ?1", params![id])?;
+        conn.execute("DELETE FROM tags WHERE id = ?1", params![id])?;
+        for bk in &links {
+            upsert_tombstone_on(conn, "book_tags", &format!("{bk}|{id}"))?;
+        }
+        upsert_tombstone_on(conn, "tags", &id)?;
+        Ok(())
+    })
 }
 
 /// 将标签关联到一本书（幂等）。
@@ -2412,13 +2456,19 @@ pub fn link_tag(book_key: &str, tag_name: &str) -> Result<()> {
 /// 将标签从一本书移除。
 pub fn unlink_tag(book_key: &str, tag_name: &str) -> Result<()> {
     let conn = get().lock().unwrap();
-    let id = tag_id(tag_name);
-    conn.execute(
-        "DELETE FROM book_tags WHERE book_key = ?1 AND tag_id = ?2",
-        params![book_key, id],
-    )?;
-    upsert_tombstone_on(&conn, "book_tags", &format!("{book_key}|{id}"))?;
-    Ok(())
+    unlink_tag_on(&conn, book_key, tag_name)
+}
+
+fn unlink_tag_on(conn: &Connection, book_key: &str, tag_name: &str) -> Result<()> {
+    atomic_db_change(conn, || {
+        let id = tag_id(tag_name);
+        conn.execute(
+            "DELETE FROM book_tags WHERE book_key = ?1 AND tag_id = ?2",
+            params![book_key, id],
+        )?;
+        upsert_tombstone_on(conn, "book_tags", &format!("{book_key}|{id}"))?;
+        Ok(())
+    })
 }
 
 /// 设置一本书的标签集（全量替换：先删后插）。
@@ -2540,9 +2590,15 @@ pub fn save_setting(key: &str, value: &str) -> Result<()> {
 
 pub fn delete_setting(key: &str) -> Result<()> {
     let conn = get().lock().unwrap();
-    conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
-    upsert_tombstone_on(&conn, "settings", key)?;
-    Ok(())
+    delete_setting_on(&conn, key)
+}
+
+fn delete_setting_on(conn: &Connection, key: &str) -> Result<()> {
+    atomic_db_change(conn, || {
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        upsert_tombstone_on(conn, "settings", key)?;
+        Ok(())
+    })
 }
 
 // ============================================================
@@ -6330,6 +6386,61 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         init_tables(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn atomic_delete_rolls_back_failed_tombstones_and_retries() {
+        let conn = schema_conn();
+        conn.execute_batch(
+            "INSERT INTO read_records (key,source_id,source_type,path,title)
+                VALUES ('a','s','local','a','A');
+             INSERT INTO book_metas (key,title) VALUES ('a','A');
+             INSERT INTO app_settings (key,value) VALUES ('a','x');
+             INSERT INTO tags (id,name) VALUES ('fav','Fav');
+             INSERT INTO book_tags (book_key,tag_id) VALUES ('a','fav'),('b','fav');
+             CREATE TEMP TRIGGER reject_stone BEFORE INSERT ON sync_tombstones
+             WHEN NEW.entity != 'book_tags' OR NEW.key = 'a|fav'
+             BEGIN SELECT RAISE(ABORT, 'test tombstone failure'); END;",
+        )
+        .unwrap();
+        let counts = || {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM read_records),
+                        (SELECT COUNT(*) FROM book_metas),
+                        (SELECT COUNT(*) FROM app_settings WHERE key='a'),
+                        (SELECT COUNT(*) FROM tags WHERE id='fav'),
+                        (SELECT COUNT(*) FROM book_tags WHERE tag_id='fav'),
+                        (SELECT COUNT(*) FROM sync_tombstones)",
+                [],
+                |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]),
+            )
+            .unwrap()
+        };
+        assert!(delete_record_on(&conn, "a").is_err());
+        assert!(delete_meta_on(&conn, "a").is_err());
+        assert!(delete_setting_on(&conn, "a").is_err());
+        assert!(unlink_tag_on(&conn, "a", "Fav").is_err());
+        assert_eq!(counts(), [1, 1, 1, 1, 2, 0]);
+
+        // Allow the edge tombstone first, then fail on the parent tag.
+        conn.execute("DROP TRIGGER reject_stone", []).unwrap();
+        unlink_tag_on(&conn, "a", "Fav").unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_tag BEFORE INSERT ON sync_tombstones
+             WHEN NEW.entity = 'tags'
+             BEGIN SELECT RAISE(ABORT, 'test tag failure'); END;",
+        )
+        .unwrap();
+        assert!(delete_tag_on(&conn, "Fav").is_err());
+        assert_eq!(counts(), [1, 1, 1, 1, 1, 1]);
+        assert!(conn.is_autocommit());
+        conn.execute("DROP TRIGGER reject_tag", []).unwrap();
+        delete_record_on(&conn, "a").unwrap();
+        delete_meta_on(&conn, "a").unwrap();
+        delete_setting_on(&conn, "a").unwrap();
+        delete_tag_on(&conn, "Fav").unwrap();
+        delete_record_on(&conn, "a").unwrap();
+        assert_eq!(counts(), [0, 0, 0, 0, 0, 6]);
     }
 
     fn meta_sequence(conn: &Connection, key: &str) -> (String, String) {

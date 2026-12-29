@@ -13,7 +13,9 @@ void main() {
   test(
     'current Rust FFI preserves Daily state in the existing rules file',
     () async {
-      final dll = File('rust/target/debug/rust_lib_app.dll').absolute;
+      final dll = File(
+      Platform.environment['RCH_RUST_LIB_PATH'] ?? 'rust/target/debug/rust_lib_app.dll',
+    ).absolute;
       expect(
         dll.existsSync(),
         isTrue,

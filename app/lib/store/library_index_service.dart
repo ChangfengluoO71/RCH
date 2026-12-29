@@ -32,6 +32,12 @@ class LibraryIndexService {
   LibraryIndexService._();
   static final LibraryIndexService instance = LibraryIndexService._();
 
+  /// 115/夸克/百度/移动云盘以 opaque provider ID（数字目录 ID、短文件 ID）
+  /// 作为网络访问路径；其规范 library_index 只由 remote_scan 发布，浏览快照中
+  /// 的 provider ID 绝不能当索引路径写入。
+  static bool usesOpaqueProviderPaths(BookSource source) =>
+      source.isBaidu || source.is115 || source.isQuark || source.isMobile139;
+
   final Map<String, _SourceRefreshFlight> _sourceRefreshFlights = {};
 
   static void _logProfileTiming(
@@ -145,12 +151,14 @@ class LibraryIndexService {
   }
 
   /// 浏览即索引：把在线浏览到的目录直接子项写入索引（含父链；本地，零网络）。
-  /// 用户浏览到哪里，离线索引就积累到哪里，无需手动全量生成。
+  /// 仅适用于本地/非 opaque 路径源；opaque 源的规范索引由 remote_scan 发布，
+  /// 浏览快照仍保留 provider 路径供封面检测，但不再写入 library_index。
   static Future<void> indexDirSnapshot(
     BookSource source,
     String path,
     List<FolderSnapshotEntry> entries,
   ) async {
+    if (usesOpaqueProviderPaths(source)) return;
     try {
       await frb.dbEnsureIndexEntries(
         sourceId: source.id,
@@ -179,6 +187,7 @@ class LibraryIndexService {
     BookSource source, {
     bool trackLongTask = true,
   }) async {
+    if (usesOpaqueProviderPaths(source)) return 0;
     Future<int> build() async {
       final folders = FolderSnapshotStore.instance.foldersFor(source);
       var n = 0;
@@ -612,6 +621,15 @@ class LibraryIndexService {
     required bool force,
     Future<List<FolderSnapshotEntry>> Function(String path)? listRemote,
   }) async {
+    if (!source.isLocalFs && usesOpaqueProviderPaths(source)) {
+      return (
+        entries: 0,
+        message: '该云端书源由自动扫描维护规范索引，不再从浏览快照或整源爬取重建',
+        changed: false,
+        revision: 'canonical-index-managed-by-scan',
+        bookKeys: <String>[],
+      );
+    }
     final fp = await frb.dbGetSourceFingerprint(sourceId: source.id);
     if (fp == null || fp.isEmpty) {
       return (

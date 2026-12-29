@@ -350,10 +350,7 @@ class _SourceBrowserState extends State<SourceBrowser>
       !e.isDir && _comicExts.any((ext) => e.name.toLowerCase().endsWith(ext));
 
   bool get _usesOpaqueProviderPaths =>
-      widget.source.isBaidu ||
-      widget.source.is115 ||
-      widget.source.isQuark ||
-      widget.source.isMobile139;
+      LibraryIndexService.usesOpaqueProviderPaths(widget.source);
 
   static String _normalizeRemoteLogicalPath(String path) {
     var value = path.trim().replaceAll('\\', '/');
@@ -917,8 +914,12 @@ class _SourceBrowserState extends State<SourceBrowser>
             )
             .toList();
         FolderSnapshotStore.instance.put(widget.source, path, snap);
-        // ADR-029 浏览即索引：看过的目录顺手写入离线索引（本地，零网络）
-        LibraryIndexService.indexDirSnapshot(widget.source, path, snap);
+        // ADR-029 浏览即索引只服务本地/自描述路径源。115/夸克等 opaque 源的
+        // e.path 是 provider 素材 ID，不能进入规范 library_index；其索引由
+        // RemoteScanCoordinator 的扫描发布维护。
+        if (!_usesOpaqueProviderPaths) {
+          LibraryIndexService.indexDirSnapshot(widget.source, path, snap);
+        }
         final session = _session;
         if (session != null && isRoot) {
           final listing = jsonEncode(
@@ -1288,6 +1289,19 @@ class _SourceBrowserState extends State<SourceBrowser>
       await _rebuildIndexFull();
       return;
     }
+    if (LibraryIndexService.usesOpaqueProviderPaths(src)) {
+      // opaque 源由 RemoteScanCoordinator 维护规范索引；这里只切到已发布索引的
+      // 离线浏览，不再从 provider ID 浏览快照补写 library_index。
+      _enterOffline();
+      await LibraryCatalogStore.instance.loadTree();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('该云端书源由自动扫描维护规范索引，已切换为离线索引浏览'),
+        ),
+      );
+      return;
+    }
     final n = await LibraryIndexService.buildIndexFromSnapshots(src);
     if (!mounted) return;
     _enterOffline();
@@ -1306,6 +1320,18 @@ class _SourceBrowserState extends State<SourceBrowser>
   /// 高级选项：会遍历整个云端书源，可能耗时较长。
   Future<void> _rebuildIndexFull() async {
     final src = widget.source;
+    if (LibraryIndexService.usesOpaqueProviderPaths(src)) {
+      // 旧版整源爬取会把 opaque provider ID 写进 library_index，生成与规范
+      // 扫描并存的影子行；此类源现由 RemoteScanCoordinator 维护规范索引。
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('该云端书源由自动扫描维护规范索引，无需手动重建；可在扫描状态中重试远程扫描'),
+          ),
+        );
+      }
+      return;
+    }
     try {
       await _connectSession();
       final session = _session;
@@ -2202,7 +2228,7 @@ class _SourceBrowserState extends State<SourceBrowser>
         checked: _sort == 'added',
         child: const Text('按加入时间排序'),
       ),
-      if (!widget.source.isLocalFs) ...[
+      if (!widget.source.isLocalFs && !_usesOpaqueProviderPaths) ...[
         const PopupMenuDivider(),
         const PopupMenuItem(value: 'refresh_index', child: Text('生成离线索引')),
         const PopupMenuItem(value: 'rebuild_full', child: Text('全量重建索引（联网）')),
@@ -2370,14 +2396,16 @@ class _SourceBrowserState extends State<SourceBrowser>
                                       value: 'added',
                                       child: Text('按加入时间'),
                                     ),
-                                    if (!widget.source.isLocalFs)
+                                    if (!widget.source.isLocalFs &&
+                                        !_usesOpaqueProviderPaths)
                                       const PopupMenuItem(
                                         value: 'rebuild_full',
                                         child: Text('全量重建索引（联网）'),
                                       ),
                                   ],
                                 ),
-                                if (!widget.source.isLocalFs)
+                                if (!widget.source.isLocalFs &&
+                                    !_usesOpaqueProviderPaths)
                                   IconButton(
                                     icon: const Icon(Icons.auto_fix_high),
                                     tooltip: '生成离线索引（本地快照，不联网）',

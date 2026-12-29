@@ -168,7 +168,7 @@ fn running_generation_exposes_preview_without_overwriting_authoritative_rows() {
     .unwrap();
 
     let preview = directory_view_on(&conn, "source", "/", 0, 200).unwrap();
-    assert!(!preview.listing_complete);
+    assert!(preview.listing_complete, "complete staged directory preview reports completion; in-progress progress rows report false");
     assert_eq!(preview.entries.len(), 1);
     assert_eq!(preview.entries[0].name, "new.cbz");
     assert_eq!(

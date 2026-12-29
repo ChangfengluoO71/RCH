@@ -1,4 +1,5 @@
 use super::adapter::{RemoteProviderAdapter, RemoteScanError, ScanListingGuarantee};
+use super::persistence::StagedDirectorySummary;
 use super::model::{
     classify, classify_directory, fingerprint, is_ignored_name, normalize_path, RemoteAssetKind,
     RemoteEntry,
@@ -123,6 +124,23 @@ pub fn classify_directory_failure(error: &RemoteScanError) -> DirectoryFailureCl
     }
 }
 
+/// Only these provider errors are scoped to one directory and proven
+/// permanent. Generic storage (Io), cancellation, unsupported features and
+/// provider-wide failures must never be recorded as a permanently failed
+/// directory nor clear durable page progress.
+pub fn is_directory_scoped_failure(error: &RemoteScanError) -> bool {
+    matches!(
+        error,
+        RemoteScanError::DirectoryForbidden
+            | RemoteScanError::Forbidden
+            | RemoteScanError::NotFound
+            | RemoteScanError::MalformedResponse(_)
+            | RemoteScanError::HttpStatus { .. }
+    )
+}
+
+/// 保留给扫描可见性审计/回归对照；当前发布判定由引擎主流程内联完成。
+#[allow(dead_code)]
 fn is_significant(entry: &RemoteEntry) -> bool {
     if entry.is_dir {
         return true;
@@ -181,6 +199,8 @@ pub struct CommittedDirectory {
     pub completion_verified: bool,
     /// Whether the resumed page overlapped the previous page of this scan.
     pub overlap: bool,
+    /// Whether this task was started by an explicit/deep recheck.
+    pub force_recheck: bool,
 }
 
 #[flutter_rust_bridge::frb(ignore)]
@@ -285,7 +305,12 @@ pub trait ScanCommitSink: Send + Sync {
     /// only — never the accumulated directory).  `directory_complete` is true
     /// only for the page that ended the directory.  The default refuses so
     /// that a sink which does not opt in never silently drops entries.
-    fn stage_listing_page(&self, _page: &CommittedDirectory) -> Result<(), RemoteScanError> {
+    fn stage_listing_page(
+        &self,
+        _page: &CommittedDirectory,
+        _next_cursor: Option<&str>,
+        _force_recheck: bool,
+    ) -> Result<Option<StagedDirectorySummary>, RemoteScanError> {
         Err(RemoteScanError::Unsupported)
     }
     /// Drop a stale spilled copy of a directory whose live task is owned by
@@ -424,10 +449,12 @@ pub struct FetchedListing {
     /// Pages already recorded by earlier epochs of this logical scan.
     pub resumed_pages: u32,
     /// True when every page was already persisted incrementally by the sink
-    /// (`stage_listing_page`): `entries` then holds only the last page, not
-    /// the accumulated directory, and `run_next_internal` must not stage the
-    /// directory again as one whole blob.
+    /// (`stage_listing_page`): the final-page summary carries accumulated
+    /// significant entries/fingerprint/kind, and `run_next_internal` must
+    /// not stage the directory again as one whole blob.
     pub pages_staged: bool,
+    /// Present on completion of an incrementally staged directory.
+    pub staged_summary: Option<StagedDirectorySummary>,
 }
 
 impl RemoteScanEngine {
@@ -514,6 +541,16 @@ impl RemoteScanEngine {
             *self.active_scan.lock().unwrap() =
                 Some((first.source_id.clone(), first.generation));
         }
+    }
+
+    /// Activate the durable pending frontier for this scan generation even
+    /// when there are no in-memory/resume tasks.  `run_next` only claims
+    /// spilled pending rows while an active scan is registered; rebuilding
+    /// an engine for a retry pass (or restoring only pending rows after a
+    /// crash) must not leave that slot empty or the worker would spin forever
+    /// without ever consuming the durable queue.
+    pub fn activate_frontier(&self, source_id: impl Into<String>, generation: i64) {
+        *self.active_scan.lock().unwrap() = Some((source_id.into(), generation));
     }
 
     pub fn with_pages_per_pass(mut self, pages: usize) -> Self {
@@ -655,6 +692,7 @@ impl RemoteScanEngine {
                         next_cursor: None,
                         resumed_pages: 0,
                         pages_staged: false,
+                        staged_summary: None,
                     }
                 }),
                 None => {
@@ -675,15 +713,22 @@ impl RemoteScanEngine {
                 // every pass forever (observed: 10-second retry bursts of
                 // 5791→5839 attempts on a 100k-entry directory that trips
                 // MAX_DIRECTORY_ENTRIES).
+                if matches!(error, RemoteScanError::Cancelled) {
+                    return Err(error);
+                }
                 let class = classify_directory_failure(&error);
+                let directory_scoped = is_directory_scoped_failure(&error);
+                if class == DirectoryFailureClass::Permanent && !directory_scoped {
+                    // Generic storage/provider failures are NOT directory
+                    // failures: propagate untouched and preserve every
+                    // durable page/progress/preview row for recovery.
+                    return Err(error);
+                }
                 if class != DirectoryFailureClass::Permanent {
                     let _ = self.sink.spill_directory(task.clone());
                 }
-                // `record_directory_failure` on the sink decides: retryable
-                // failures persist a pause deadline and let the worker pause
-                // (not abort) the same logical scan; permanent failures are
-                // recorded against the directory so the source state machine
-                // can report PARTIAL.  Both are routed through the same call.
+                // Only retryable/auth pauses or proven directory-scoped
+                // permanent failures reach the sink failure recorder.
                 self.sink.record_directory_failure(&task, &error)?;
                 if class == DirectoryFailureClass::Retryable {
                     let retry_in_ms = self
@@ -765,6 +810,7 @@ impl RemoteScanEngine {
                 directory_complete: false,
                 completion_verified: false,
                 overlap: true,
+                force_recheck: task.force_recheck,
             })?;
             let resumable = task.clone().with_cursor(
                 fetched.next_cursor.clone(),
@@ -786,10 +832,20 @@ impl RemoteScanEngine {
             self.sink.on_frontier_drained(None, false, 0)?;
             return Ok(true);
         }
-        let entries = fetched.entries;
-        let directory_fingerprint = fingerprint(&entries);
-        let directory_kind = classify_directory(&entries);
-        if !fetched.pages_staged {
+        let (entries, directory_fingerprint, directory_kind, changed) = if fetched.pages_staged {
+            let summary = fetched.staged_summary.ok_or_else(|| {
+                RemoteScanError::MalformedResponse("missing_staged_summary".into())
+            })?;
+            (
+                summary.entries,
+                summary.fingerprint,
+                summary.asset_kind,
+                summary.changed,
+            )
+        } else {
+            let entries = fetched.entries;
+            let directory_fingerprint = fingerprint(&entries);
+            let directory_kind = classify_directory(&entries);
             self.sink.stage_directory(CommittedDirectory {
                 source_id: task.source_id.clone(),
                 logical_path: task.logical_path.clone(),
@@ -802,16 +858,18 @@ impl RemoteScanEngine {
                 directory_complete: true,
                 completion_verified: fetched.completion_verified,
                 overlap: fetched.overlap,
+                force_recheck: task.force_recheck,
             })?;
-            if self.token.is_cancelled() {
-                return Err(RemoteScanError::Cancelled);
-            }
+            let changed = self
+                .sink
+                .previous_fingerprint(&task.source_id, &task.logical_path)?
+                .as_deref()
+                != Some(&directory_fingerprint);
+            (entries, directory_fingerprint, directory_kind, changed)
+        };
+        if self.token.is_cancelled() {
+            return Err(RemoteScanError::Cancelled);
         }
-        let changed = self
-            .sink
-            .previous_fingerprint(&task.source_id, &task.logical_path)?
-            .as_deref()
-            != Some(&directory_fingerprint);
 
         for (queue_order, entry) in entries.iter().enumerate() {
             // 自动增量浅扫：父目录指纹没变时不主动下钻（只有 manual / 12h 深扫
@@ -925,29 +983,18 @@ impl RemoteScanEngine {
                 }
             }
         }
-        // Entries that matter for this directory's classification and for the
-        // child-task handoff (dirs / archive files / image folder).  With
-        // incremental staging this is a bounded "significant" slice — a
-        // directory may hold millions of plain files without being retained.
-        let mut significant: Vec<RemoteEntry> = Vec::new();
+        // With incremental staging the sink persists every page as it
+        // arrives and returns the accumulated significant entries
+        // (dirs/archives/images across ALL pages) in its final-page summary.
+        // Earlier passes therefore never drop child directories or cover
+        // work, and plain files are never retained by the engine.
+        let mut completed_summary: Option<StagedDirectorySummary> = None;
         let mut directory_kind = RemoteAssetKind::PlainDir;
         loop {
             if pages >= self.pages_per_pass {
-                if incremental {
-                    self.sink.stage_listing_page(&CommittedDirectory {
-                        source_id: task.source_id.clone(),
-                        logical_path: task.logical_path.clone(),
-                        generation: task.copy_generation.unwrap_or(task.generation),
-                        session_epoch: task.session_epoch.clone(),
-                        fingerprint: fingerprint(&significant),
-                        asset_kind: directory_kind.clone(),
-                        entries: significant.clone(),
-                        incremental: task.incremental,
-                        directory_complete: false,
-                        completion_verified: false,
-                        overlap: true,
-                    })?;
-                }
+                // Every fetched page in this attempt was already committed
+                // atomically (including its cursor); do not re-stage a
+                // synthetic partial page here.
                 return Ok(FetchedListing {
                     entries,
                     pages,
@@ -956,6 +1003,7 @@ impl RemoteScanEngine {
                     next_cursor: cursor,
                     resumed_pages,
                     pages_staged: incremental,
+                    staged_summary: None,
                 });
             }
             let mut attempt = 0;
@@ -1004,30 +1052,35 @@ impl RemoteScanEngine {
                 // repeats the same page forever must be detected by the
                 // same-page guard, not silently dropped).  The sink folds
                 // duplicates by logical path when merging into staging.
-                let mut fresh: Vec<RemoteEntry> = Vec::new();
-                for entry in normalized {
+                let fresh: Vec<RemoteEntry> = normalized;
+                for entry in &fresh {
                     merge_directory_kind(&mut directory_kind, &entry.asset_kind);
-                    if is_significant(&entry) {
-                        significant.push(entry.clone());
-                    }
-                    fresh.push(entry);
                 }
                 let complete = next.is_none();
-                // Persist this page now: fold into durable staging and
-                // advance the cursor task in one fenced transaction.
-                self.sink.stage_listing_page(&CommittedDirectory {
-                    source_id: task.source_id.clone(),
-                    logical_path: task.logical_path.clone(),
-                    generation: task.copy_generation.unwrap_or(task.generation),
-                    session_epoch: task.session_epoch.clone(),
-                    fingerprint: page_digest.clone(),
-                    asset_kind: directory_kind.clone(),
-                    entries: fresh,
-                    incremental: task.incremental,
-                    directory_complete: complete,
-                    completion_verified: complete && authoritative,
-                    overlap: overlap || pages > 1,
-                })?;
+                // Persist this page now: fold into durable page staging,
+                // advance the persisted cursor and append preview in ONE
+                // fenced transaction inside the sink.
+                let summary = self.sink.stage_listing_page(
+                    &CommittedDirectory {
+                        source_id: task.source_id.clone(),
+                        logical_path: task.logical_path.clone(),
+                        generation: task.copy_generation.unwrap_or(task.generation),
+                        session_epoch: task.session_epoch.clone(),
+                        fingerprint: page_digest.clone(),
+                        asset_kind: directory_kind.clone(),
+                        entries: fresh,
+                        incremental: task.incremental,
+                        directory_complete: complete,
+                        completion_verified: complete && authoritative,
+                        overlap: overlap || pages > 1,
+                        force_recheck: task.force_recheck,
+                    },
+                    next.as_deref(),
+                    task.force_recheck,
+                )?;
+                if complete {
+                    completed_summary = summary;
+                }
                 if self.token.is_cancelled() {
                     return Err(RemoteScanError::Cancelled);
                 }
@@ -1055,11 +1108,19 @@ impl RemoteScanEngine {
             previous_page = Some(guard);
             match next {
                 None => {
-                    let final_entries = if incremental {
-                        significant.clone()
-                    } else {
-                        entries.clone()
-                    };
+                    if incremental {
+                        return Ok(FetchedListing {
+                            entries: Vec::new(),
+                            pages,
+                            overlap,
+                            completion_verified: authoritative,
+                            next_cursor: None,
+                            resumed_pages,
+                            pages_staged: true,
+                            staged_summary: completed_summary,
+                        });
+                    }
+                    let final_entries = entries.clone();
                     return Ok(FetchedListing {
                         entries: final_entries,
                         pages,
@@ -1067,7 +1128,8 @@ impl RemoteScanEngine {
                         completion_verified: authoritative,
                         next_cursor: None,
                         resumed_pages,
-                        pages_staged: incremental,
+                        pages_staged: false,
+                        staged_summary: None,
                     });
                 }
                 Some(next) if seen_cursors.insert(next.clone()) => cursor = Some(next),

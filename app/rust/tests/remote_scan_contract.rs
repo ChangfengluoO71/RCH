@@ -17,6 +17,7 @@ struct RecordingSink {
     commits: Mutex<Vec<CommittedDirectory>>,
     covers: Mutex<Vec<CoverTask>>,
     spilled: Mutex<Vec<ScanDirectoryTask>>,
+    failures: Mutex<Vec<(String, RemoteScanError)>>,
 }
 
 impl RecordingSink {
@@ -28,6 +29,9 @@ impl RecordingSink {
     }
     fn spilled_tasks(&self) -> Vec<ScanDirectoryTask> {
         self.spilled.lock().unwrap().clone()
+    }
+    fn failures(&self) -> Vec<(String, RemoteScanError)> {
+        self.failures.lock().unwrap().clone()
     }
 }
 
@@ -50,6 +54,14 @@ impl ScanCommitSink for RecordingSink {
         _generation: i64,
     ) -> Result<Option<ScanDirectoryTask>, RemoteScanError> {
         Ok(self.spilled.lock().unwrap().pop())
+    }
+    fn record_directory_failure(
+        &self,
+        task: &ScanDirectoryTask,
+        error: &RemoteScanError,
+    ) -> Result<(), RemoteScanError> {
+        self.failures.lock().unwrap().push((task.logical_path.clone(), error.clone()));
+        Ok(())
     }
 }
 
@@ -171,7 +183,7 @@ fn remote_scan_auth_and_missing_errors_are_never_retried() {
         let sink = Arc::new(RecordingSink::default());
         let engine = RemoteScanEngine::new(
             adapter,
-            sink,
+            sink.clone(),
             1,
             1,
             RetryPolicy::new(3, Duration::from_millis(1), Duration::from_millis(2)),
@@ -191,6 +203,11 @@ fn remote_scan_auth_and_missing_errors_are_never_retried() {
         } else {
             assert_eq!(engine.run_next().unwrap_err(), error);
         }
+        let failures = sink.failures();
+        assert_eq!(failures.len(), 1, "the failure must be reported to the sink");
+        assert_eq!(failures[0].0, "/");
+        assert_eq!(failures[0].1, error);
+        assert!(sink.commits().is_empty(), "failed directory must not commit a listing");
     }
 }
 
@@ -527,7 +544,7 @@ fn staged_generation_is_invisible_until_publish_and_discard_retains_previous_gen
 }
 
 #[test]
-fn successful_generation_publishes_and_reconciles_missing_children_atomically() {
+fn successful_generation_without_deletion_evidence_publishes_and_retains_missing_children() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE book_sources(id TEXT PRIMARY KEY,fingerprint TEXT);\
@@ -933,6 +950,16 @@ fn provider_matrix_keeps_auth_http_and_range_failures_typed_without_commit() {
                 let actual = engine.run_next().unwrap_err();
                 assert_eq!(&actual, expected, "{label} {outcome_label} typed outcome");
             }
+            let failures = sink.failures();
+            if matches!(expected, RemoteScanError::RangeUnavailable) {
+                // Not directory-scoped: unsupported/storage/provider-wide
+                // failures must stay typed and never mark a directory failed
+                // or clear durable progress.
+                assert!(failures.is_empty(), "{label} {outcome_label} must not record a failed directory");
+            } else {
+                assert_eq!(failures.len(), 1, "{label} {outcome_label} failure recorded");
+                assert_eq!(&failures[0].1, expected, "{label} {outcome_label} recorded error");
+            }
             assert!(sink.commits().is_empty(), "{label} {outcome_label} commit");
         }
     }
@@ -1114,7 +1141,7 @@ fn insert_provider_child(conn: &Connection, source_id: &str, source_fp: &str, pa
 }
 
 #[test]
-fn provider_matrix_only_complete_listing_creates_verified_tombstones() {
+fn provider_matrix_complete_listing_without_deletion_evidence_never_creates_tombstones() {
     for provider in ProviderKind::ALL {
         let label = provider.label();
         let (conn, source_id) = provider_deletion_db(provider);
@@ -1158,25 +1185,16 @@ fn provider_matrix_only_complete_listing_creates_verified_tombstones() {
         .unwrap();
         // Deletion authorisation is independent of scan completion: a
         // completed listing without explicit evidence never exposes a
-        // tombstone.
+        // tombstone. Positive evidence/tombstone path+dependency assertions
+        // live in persistence.rs unit tests (cfg(test) guards the test-only
+        // evidence hook), so this integration matrix asserts the closed
+        // production default for every provider.
         assert!(
             !persistence::verify_remote_tombstone(&conn, &source_id, "/gone.cbz").unwrap(),
             "{label} no evidence => no tombstone ({epoch})"
         );
         let tombstones = persistence::load_verified_remote_tombstones(&conn, &source_id).unwrap();
         assert_eq!(tombstones.len(), 0, "{label} tombstone count");
-        if false {
-        assert_eq!(
-            tombstones[0].logical_path, "/gone.cbz",
-            "{label} tombstone path"
-        );
-        assert_eq!(
-            tombstones[0].dependency_paths,
-            vec!["/gone.cbz"],
-            "{label} dependency"
-        );
-
-        }
         let (partial_conn, partial_source_id) = provider_deletion_db(provider);
         insert_provider_child(&partial_conn, &partial_source_id, &source_fp, "/gone.cbz");
         persistence::bind_scan_epoch(&partial_conn, &partial_source_id, 2, "/", 2).unwrap();

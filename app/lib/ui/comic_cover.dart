@@ -272,6 +272,10 @@ class ComicCover extends StatefulWidget {
   /// P1-D-2：legacy 的既有 session/provider 获取（默认走 `_loadLegacyRemoteCover`）。
   final LegacyRemoteCoverLoader? legacyRemoteCoverLoader;
 
+  /// 可选的自定义加载中/占位外观（搜索结果卡用自己的渐变封面占位，
+  /// 但复用同一套封面读取队列与缓存）。
+  final Widget? placeholder;
+
   const ComicCover({
     super.key,
     required this.source,
@@ -284,6 +288,7 @@ class ComicCover extends StatefulWidget {
     this.repository,
     this.legacyLocalCoverReader,
     this.legacyRemoteCoverLoader,
+    this.placeholder,
   });
 
   RemoteCoverRepository get coverRepository =>
@@ -1169,7 +1174,7 @@ class _ComicCoverState extends State<ComicCover> {
     );
   }
 
-  Widget _loading() => Container(
+  Widget _loading() => widget.placeholder ?? Container(
     color: Theme.of(context).colorScheme.surfaceContainerHighest,
     child: Center(
       child: SizedBox(
@@ -1181,6 +1186,7 @@ class _ComicCoverState extends State<ComicCover> {
   );
 
   Widget _placeholder() {
+    if (widget.placeholder != null) return widget.placeholder!;
     final label = switch (_coverState) {
       'pending' => '等待获取',
       'retry_wait' => '等待重试',

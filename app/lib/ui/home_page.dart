@@ -16,6 +16,7 @@ import 'package:app/store/smb_session.dart';
 import 'package:app/store/smb_source_config.dart';
 import 'package:app/store/sftp_session.dart';
 import 'package:app/store/storage_access.dart';
+import 'package:app/store/search_history_store.dart';
 import 'package:app/store/sync_manager.dart';
 import 'package:app/store/update_manager.dart';
 import 'package:app/theme/app_theme.dart';
@@ -24,7 +25,6 @@ import 'package:app/theme/window_material_scope.dart';
 import 'package:app/ui/book_detail_page.dart';
 import 'package:app/ui/book_navigation.dart';
 import 'package:app/ui/wide_continue_reading.dart';
-import 'package:app/ui/adaptive_search_scope.dart';
 import 'package:app/ui/adaptive_library_shell.dart';
 import 'package:app/ui/windows_workspace_rail.dart';
 import 'package:app/ui/backup_panel.dart';
@@ -226,14 +226,19 @@ class _SettingsField extends StatelessWidget {
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key}) : _layoutFixtureTags = null;
+  const HomePage({super.key, this.searchHistoryStore})
+    : _layoutFixtureTags = null;
 
   /// Exercise the real Home layout with only in-memory completion names.
   @visibleForTesting
-  const HomePage.forLayoutTesting({super.key, required List<String> tagNames})
-    : _layoutFixtureTags = tagNames;
+  const HomePage.forLayoutTesting({
+    super.key,
+    required List<String> tagNames,
+    this.searchHistoryStore,
+  }) : _layoutFixtureTags = tagNames;
 
   final List<String>? _layoutFixtureTags;
+  final SearchHistoryStore? searchHistoryStore;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -255,21 +260,25 @@ class _HomePageState extends State<HomePage> {
   final _stationaryHomeSearchFocus = FocusNode(
     debugLabel: 'Windows Home search',
   );
+  final _wideSidebarSearchFocus = FocusNode(debugLabel: 'wide sidebar search');
+  final OverlayPortalController _wideHistoryOverlayController =
+      OverlayPortalController();
+  final LayerLink _wideHistoryLink = LayerLink();
+  FocusNode? _wideSearchFocusNode;
   final _stationaryHomeSearchKey = GlobalKey(debugLabel: 'Windows Home search');
   final _windowsHeaderMenu = MenuController();
   FocusManager? _homeSearchShortcutManager;
   ModalRoute<dynamic>? _homeSearchShortcutRoute;
   final PageStorageBucket _compactPageStorageBucket = PageStorageBucket();
-  bool _globalMode = false; // false=筛选当前视图, true=跨书源搜索
-  bool _compactRecentSearchOpen = false;
-  bool _compactRecentGlobalSearch = false;
-  String _compactRecentQuery = '';
+  final FocusNode _crossSearchFocus = FocusNode(debugLabel: '跨书源搜索');
+  SearchHistoryStore get _historyStore =>
+      widget.searchHistoryStore ?? SearchHistoryStore.instance;
+  bool _compactSearchOpen = false;
   bool _compactTagSearchOpen = false;
   String _compactTagQuery = '';
   String _compactTagSort = 'count';
   String? _windowsTagSort;
   final TextEditingController _compactTagSearchCtrl = TextEditingController();
-  final ValueNotifier<int> _globalCount = ValueNotifier<int>(0);
   String? _detailTag;
   String? _tagManagerProjectionKey;
   List<(String, int, int)> _cachedTagStats = const [];
@@ -300,6 +309,9 @@ class _HomePageState extends State<HomePage> {
       LibraryStore.instance,
       TagRepository.instance,
     ]);
+    _stationaryHomeSearchFocus.addListener(_onWideSearchFocusChanged);
+    _scrollingSearchFocus.addListener(_onWideSearchFocusChanged);
+    _wideSidebarSearchFocus.addListener(_onWideSearchFocusChanged);
     LibraryStore.instance.addListener(_onLayoutSettingsChanged);
     if (_supportsHomeSearchShortcut) {
       _homeSearchShortcutManager = FocusManager.instance;
@@ -361,6 +373,10 @@ class _HomePageState extends State<HomePage> {
 
   bool get _usesCompactHomeSearch =>
       !_usesWindowsWorkspace && isCompact(context);
+
+  /// 只有真正有关键词或已完成的 #标签才展示结果；空输入显示搜索历史。
+  bool get _hasEffectiveSearch =>
+      _textSearch.trim().isNotEmpty || _tags.isNotEmpty;
 
   KeyEventResult _handleHomeSearchShortcut(KeyEvent event) {
     final keyboard = HardwareKeyboard.instance;
@@ -441,22 +457,26 @@ class _HomePageState extends State<HomePage> {
     );
     _stationaryHomeSearchFocus.dispose();
     _scrollingSearchFocus.dispose();
+    _wideSidebarSearchFocus.dispose();
+    _crossSearchFocus.dispose();
     _searchCtrl.dispose();
     _compactTagSearchCtrl.dispose();
     super.dispose();
   }
 
-  void _select(String s, [BookSource? src]) => setState(() {
-    _section = s;
-    _source = src;
+  void _resetSearchFields() {
+    _searchCtrl.clear();
     _textSearch = '';
     _tags.clear();
     _tagDraft = '';
-    _searchCtrl.clear();
-    _globalMode = false;
-    _compactRecentSearchOpen = false;
-    _compactRecentGlobalSearch = false;
-    _compactRecentQuery = '';
+  }
+
+  void _select(String s, [BookSource? src]) => setState(() {
+    _section = s;
+    _source = src;
+    _crossSearchFocus.unfocus();
+    _compactSearchOpen = false;
+    _resetSearchFields();
     _compactTagSearchOpen = false;
     _compactTagQuery = '';
     _compactTagSearchCtrl.clear();
@@ -497,11 +517,8 @@ class _HomePageState extends State<HomePage> {
     } else {
       _tagDraft = '';
     }
-    if (_usesCompactHomeSearch && _section == 'recent') {
-      _compactRecentQuery = raw;
-      _compactRecentGlobalSearch = _globalMode;
-    }
     setState(() {});
+    _syncWideSearchHistoryOverlay();
   }
 
   void _onTapCompletion(String tag, {bool revealSidebarSearch = false}) {
@@ -566,7 +583,8 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _onRemoveTag(String tag) {
-    _searchCtrl.text = _searchCtrl.text.replaceFirst('#$tag ', '');
+    final pattern = RegExp('#${RegExp.escape(tag)}(?:\\s+|\$)');
+    _searchCtrl.text = _searchCtrl.text.replaceFirst(pattern, '').trimRight();
     _searchCtrl.selection = TextSelection.collapsed(
       offset: _searchCtrl.text.length,
     );
@@ -807,43 +825,38 @@ class _HomePageState extends State<HomePage> {
       );
 
   Widget _buildCompactShell() {
-    final showRecentSearch = _section == 'recent' && _compactRecentSearchOpen;
+    final showRecentSearch = _section == 'recent' && _compactSearchOpen;
     final showTagSearch = _section == 'tags' && _compactTagSearchOpen;
+    const gold = Color(0xFFF4C86A);
     return Scaffold(
       appBar: AppBar(
         title: Text(
-          _section == 'recent' && _globalMode ? '跨书源搜索' : _compactTitle(),
+          _section == 'recent' && _compactSearchOpen
+              ? '跨书源搜索'
+              : _compactTitle(),
         ),
         leading: _section == 'source' && _source != null
             ? BackButton(onPressed: () => _select('source'))
             : null,
         actions: [
-          if (_section == 'recent')
-            PopupMenuButton<String>(
-              tooltip: '搜索范围',
-              padding: EdgeInsets.zero,
-              child: const SizedBox(
-                width: 48,
-                height: 48,
-                child: Center(child: Icon(Icons.search)),
+          if (_section == 'recent' && !_compactSearchOpen) ...[
+            IconButton(
+              key: const ValueKey<String>('compact-search-open'),
+              tooltip: '跨书源搜索',
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              visualDensity: VisualDensity.standard,
+              onPressed: _openCrossSourceSearch,
+              icon: Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: gold.withAlpha(26),
+                  shape: BoxShape.circle,
+                  border: Border.all(color: gold.withAlpha(72)),
+                ),
+                child: const Icon(Icons.search_rounded, color: gold, size: 21),
               ),
-              onSelected: (scope) {
-                if (scope == 'local') {
-                  _openCompactRecentSearch(global: false);
-                } else if (scope == 'global') {
-                  _openCompactRecentSearch(global: true);
-                } else {
-                  _closeCompactRecentSearch();
-                }
-              },
-              itemBuilder: (context) => [
-                const PopupMenuItem(value: 'local', child: Text('筛选最近阅读')),
-                const PopupMenuItem(value: 'global', child: Text('跨书源搜索')),
-                if (_compactRecentSearchOpen)
-                  const PopupMenuItem(value: 'close', child: Text('清除并收起')),
-              ],
             ),
-          if (_section == 'recent')
             IconButton(
               tooltip: '随机一本',
               constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
@@ -856,6 +869,34 @@ class _HomePageState extends State<HomePage> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.casino_outlined),
+            ),
+          ] else if (_section == 'recent' && _compactSearchOpen)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Center(
+                child: Tooltip(
+                  message: '退出搜索',
+                  child: TextButton.icon(
+                    key: const ValueKey<String>('cross-search-exit'),
+                    onPressed: _exitCrossSourceSearch,
+                    icon: const Icon(Icons.logout_rounded, size: 18),
+                    label: const Text('退出'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Theme.of(context).colorScheme.onSurface,
+                      backgroundColor: Theme.of(
+                        context,
+                      ).colorScheme.surfaceContainerHighest,
+                      minimumSize: const Size(78, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      shape: const StadiumBorder(),
+                      textStyle: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
           if (_section == 'tags')
             IconButton(
@@ -873,13 +914,17 @@ class _HomePageState extends State<HomePage> {
       ),
       body: Column(
         children: [
-          if (showRecentSearch) _buildSearchHeader(),
+          if (showRecentSearch) _buildCrossSourceSearchHeader(),
           if (showTagSearch) _buildCompactTagSearchHeader(),
           if (showRecentSearch || showTagSearch) const Divider(height: 1),
           Expanded(
             child: PageStorage(
               bucket: _compactPageStorageBucket,
-              child: _buildContent(),
+              child: showRecentSearch
+                  ? (_hasEffectiveSearch
+                        ? _buildGlobalResults()
+                        : _buildSearchHistoryPanel())
+                  : _buildContent(),
             ),
           ),
         ],
@@ -933,45 +978,111 @@ class _HomePageState extends State<HomePage> {
       _ => 'recent',
     };
     if (target == _section && _source == null) return;
-    if (_section == 'recent') {
-      _compactRecentQuery = _searchCtrl.text;
-      _compactRecentGlobalSearch = _globalMode;
-    }
+    _crossSearchFocus.unfocus();
     setState(() {
       _section = target;
       _source = null;
-      _textSearch = '';
-      _tags.clear();
-      _tagDraft = '';
-      _searchCtrl.clear();
-      _globalMode = false;
-      if (target == 'recent') {
-        _searchCtrl.text = _compactRecentQuery;
-        _globalMode = _compactRecentSearchOpen && _compactRecentGlobalSearch;
-      }
+      _compactSearchOpen = false;
+      _compactTagSearchOpen = false;
+      _compactTagQuery = '';
+      _compactTagSearchCtrl.clear();
+      _resetSearchFields();
     });
-    if (target == 'recent') _onSearch(_compactRecentQuery);
   }
 
-  void _openCompactRecentSearch({required bool global}) {
+  void _openCrossSourceSearch() {
+    _resetSearchFields();
+    if (_wideHistoryOverlayController.isShowing) {
+      _wideHistoryOverlayController.hide();
+    }
     setState(() {
-      _compactRecentSearchOpen = true;
-      _compactRecentGlobalSearch = global;
-      _globalMode = global;
-      _searchCtrl.text = _compactRecentQuery;
+      _section = 'recent';
+      _compactSearchOpen = true;
     });
-    _onSearch(_compactRecentQuery);
+    unawaited(_historyStore.ensureLoaded());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _compactSearchOpen) _crossSearchFocus.requestFocus();
+    });
   }
 
-  void _closeCompactRecentSearch() {
+  void _exitCrossSourceSearch() {
+    _crossSearchFocus.unfocus();
     setState(() {
-      _compactRecentSearchOpen = false;
-      _compactRecentGlobalSearch = false;
-      _globalMode = false;
-      _compactRecentQuery = '';
-      _searchCtrl.clear();
+      _compactSearchOpen = false;
+      _resetSearchFields();
     });
+  }
+
+  void _clearCrossSourceSearch() {
+    _searchCtrl.clear();
     _onSearch('');
+    if (_compactSearchOpen) {
+      _crossSearchFocus.requestFocus();
+    } else if (!_usesCompactHomeSearch) {
+      _wideSearchFocusNode?.requestFocus();
+      unawaited(_historyStore.ensureLoaded());
+    }
+    _syncWideSearchHistoryOverlay();
+  }
+
+  void _onCrossSourceSubmitted(String raw) {
+    var text = _searchCtrl.text;
+    if (_tagDraft.isNotEmpty) {
+      text = '$text ';
+      _searchCtrl.text = text;
+      _searchCtrl.selection = TextSelection.collapsed(offset: text.length);
+      _onSearch(text);
+    }
+    final trimmed = text.trim();
+    if (trimmed.isNotEmpty) unawaited(_historyStore.record(trimmed));
+  }
+
+  void _recordCurrentSearchForHistory() {
+    final trimmed = _searchCtrl.text.trim();
+    if (trimmed.isNotEmpty) unawaited(_historyStore.record(trimmed));
+  }
+
+  void _applySearchHistory(String raw) {
+    _searchCtrl.text = raw;
+    _searchCtrl.selection = TextSelection.collapsed(offset: raw.length);
+    _onSearch(raw);
+    if (_compactSearchOpen) {
+      _crossSearchFocus.requestFocus();
+    } else if (!_usesCompactHomeSearch && _wideSearchHasFocus) {
+      _wideSearchFocusNode?.requestFocus();
+    }
+    _syncWideSearchHistoryOverlay();
+  }
+
+  bool get _wideSearchHasFocus =>
+      _stationaryHomeSearchFocus.hasFocus ||
+      _scrollingSearchFocus.hasFocus ||
+      _wideSidebarSearchFocus.hasFocus;
+
+  bool get _shouldShowWideSearchHistoryOverlay =>
+      !_usesCompactHomeSearch &&
+      _wideSearchHasFocus &&
+      _searchCtrl.text.isEmpty &&
+      _tags.isEmpty;
+
+  void _onWideSearchFocusChanged() {
+    if (_wideSearchHasFocus) {
+      unawaited(_historyStore.ensureLoaded());
+    }
+    _syncWideSearchHistoryOverlay();
+  }
+
+  /// 宽屏侧栏/页头搜索框的搜索历史浮层：仅聚焦且输入为空时显示。
+  void _syncWideSearchHistoryOverlay() {
+    if (!mounted) return;
+    final shouldShow = _shouldShowWideSearchHistoryOverlay;
+    if (shouldShow) {
+      if (!_wideHistoryOverlayController.isShowing) {
+        _wideHistoryOverlayController.show();
+      }
+    } else if (_wideHistoryOverlayController.isShowing) {
+      _wideHistoryOverlayController.hide();
+    }
   }
 
   void _toggleCompactTagSearch() {
@@ -1070,12 +1181,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  bool get _usesAdaptiveSearchScope => useAdaptiveSearchScope(
-    defaultTargetPlatform,
-    tablet: isAndroidPlatform && resolveLayoutProfile(context).tablet,
-    web: kIsWeb,
-  );
-
   Widget _completionInkSurface(Widget list) {
     final wideTablet =
         isAndroidPlatform &&
@@ -1085,6 +1190,51 @@ class _HomePageState extends State<HomePage> {
     return Material(type: MaterialType.transparency, child: list);
   }
 
+  List<String> get _searchCompletions {
+    if (_tagDraft.isEmpty) return const <String>[];
+    return (widget._layoutFixtureTags ?? LibraryStore.instance.allTags())
+        .where((t) => t.toLowerCase().contains(_tagDraft.toLowerCase()))
+        .take(8)
+        .toList();
+  }
+
+  Widget _buildSearchTagToken(String tag) {
+    const lavender = Color(0xFFB7A6FF);
+    return Container(
+      key: ValueKey<String>('search-tag-token-$tag'),
+      padding: const EdgeInsets.only(left: 8, right: 2, top: 2, bottom: 2),
+      decoration: BoxDecoration(
+        color: lavender.withAlpha(28),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '#$tag',
+            style: const TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: lavender,
+            ),
+          ),
+          Tooltip(
+            message: '移除标签 #$tag',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(14),
+              onTap: () => _onRemoveTag(tag),
+              child: const Padding(
+                padding: EdgeInsets.all(5),
+                child: Icon(Icons.close_rounded, size: 14, color: lavender),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 宽屏/平板常驻搜索框：只保留跨书源搜索，与紧凑端使用同一搜索语义。
   Widget _buildSearchHeader({
     bool scrollWithSidebar = false,
     bool restoreScrolledSearchFocus = false,
@@ -1094,110 +1244,67 @@ class _HomePageState extends State<HomePage> {
     final compact = !windowsHeaderSearch && isCompact(context);
     final revealTabletSearch =
         isAndroidPlatform && scrollWithSidebar && !restoreScrolledSearchFocus;
-    final completions = _tagDraft.isEmpty
-        ? <String>[]
-        : (widget._layoutFixtureTags ?? LibraryStore.instance.allTags())
-              .where((t) => t.toLowerCase().contains(_tagDraft.toLowerCase()))
-              .take(8)
-              .toList();
-    return Padding(
+    final completions = _searchCompletions;
+    final scheme = Theme.of(context).colorScheme;
+    const gold = Color(0xFFF4C86A);
+    final fieldFocus = restoreScrolledSearchFocus
+        ? _scrollingSearchFocus
+        : stationaryWindowsSearchShortcut
+        ? _stationaryHomeSearchFocus
+        : _wideSidebarSearchFocus;
+    _wideSearchFocusNode = fieldFocus;
+    final field = CompositedTransformTarget(
+      link: _wideHistoryLink,
+      child: TextField(
+        key: restoreScrolledSearchFocus
+            ? _scrollingSearchKey
+            : revealTabletSearch
+            ? _tabletSearchKey
+            : stationaryWindowsSearchShortcut
+            ? _stationaryHomeSearchKey
+            : null,
+        focusNode: fieldFocus,
+        controller: _searchCtrl,
+        textInputAction: TextInputAction.search,
+        onSubmitted: _onCrossSourceSubmitted,
+        onTapOutside: (_) => fieldFocus.unfocus(),
+        decoration: InputDecoration(
+          hintText: compact ? '搜索标题、文件名或 #标签' : '搜索漫画或 #标签',
+          prefixIcon: const Icon(Icons.search_rounded, size: 20, color: gold),
+          suffixIcon: _searchCtrl.text.isNotEmpty
+              ? IconButton(
+                  tooltip: '清空搜索',
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  onPressed: _clearCrossSourceSearch,
+                )
+              : null,
+          isDense: true,
+          filled: true,
+          fillColor: scheme.surfaceContainerHighest,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: BorderSide.none,
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: BorderSide(color: gold.withAlpha(90)),
+          ),
+        ),
+        onChanged: _onSearch,
+      ),
+    );
+    final content = Padding(
       padding: EdgeInsets.fromLTRB(compact ? 16 : 10, 10, compact ? 16 : 10, 0),
       child: Column(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  key: restoreScrolledSearchFocus
-                      ? _scrollingSearchKey
-                      : revealTabletSearch
-                      ? _tabletSearchKey
-                      : stationaryWindowsSearchShortcut
-                      ? _stationaryHomeSearchKey
-                      : null,
-                  focusNode: restoreScrolledSearchFocus
-                      ? _scrollingSearchFocus
-                      : stationaryWindowsSearchShortcut
-                      ? _stationaryHomeSearchFocus
-                      : null,
-                  controller: _searchCtrl,
-                  decoration: InputDecoration(
-                    hintText: _globalMode ? '文字 / #标签 跨源搜索' : '文字 / #标签 筛选',
-                    prefixIcon: Icon(
-                      _globalMode ? Icons.search : Icons.filter_list,
-                      size: 20,
-                    ),
-                    suffixIcon: _searchCtrl.text.isNotEmpty
-                        ? IconButton(
-                            icon: const Icon(Icons.clear, size: 18),
-                            onPressed: () {
-                              _searchCtrl.clear();
-                              _onSearch('');
-                            },
-                          )
-                        : null,
-                    isDense: true,
-                    filled: true,
-                    fillColor: Theme.of(
-                      context,
-                    ).colorScheme.surfaceContainerHighest,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      borderSide: BorderSide.none,
-                    ),
-                  ),
-                  onChanged: _onSearch,
-                ),
-              ),
-              if (!compact) ...[
-                const SizedBox(width: 4),
-                Tooltip(
-                  message: _globalMode ? '切换为视图筛选' : '切换为跨书源搜索',
-                  child: Material(
-                    color: _globalMode
-                        ? Theme.of(context).colorScheme.primary
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(8),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: () {
-                        _searchCtrl.clear();
-                        _textSearch = '';
-                        _tags.clear();
-                        _tagDraft = '';
-                        setState(() => _globalMode = !_globalMode);
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: Icon(
-                          _globalMode ? Icons.public : Icons.public_off,
-                          size: 18,
-                          color: _globalMode
-                              ? Theme.of(context).colorScheme.onPrimary
-                              : Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-          if (_usesAdaptiveSearchScope)
-            Align(
-              alignment: AlignmentDirectional.centerStart,
-              child: Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: AdaptiveSearchSummary(global: _globalMode),
-              ),
-            ),
-          // 标签补全
+          field,
           if (completions.isNotEmpty)
             Container(
               margin: const EdgeInsets.only(top: 4),
               decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                color: scheme.surfaceContainerHighest,
                 borderRadius: BorderRadius.circular(8),
               ),
               constraints: scrollWithSidebar
@@ -1223,7 +1330,7 @@ class _HomePageState extends State<HomePage> {
                             '#$t',
                             style: const TextStyle(
                               fontSize: 12,
-                              color: Colors.amber,
+                              color: gold,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
@@ -1242,31 +1349,647 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
             ),
-          // 已选标签 Chip
           if (_tags.isNotEmpty)
             Padding(
-              padding: const EdgeInsets.only(top: 4),
+              padding: const EdgeInsets.only(top: 6),
               child: Wrap(
-                spacing: 4,
-                runSpacing: 2,
-                children: _tags
-                    .map(
-                      (t) => Chip(
-                        label: Text(
-                          '#$t',
-                          style: const TextStyle(fontSize: 11),
+                spacing: 6,
+                runSpacing: 6,
+                children: _tags.map(_buildSearchTagToken).toList(),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (compact) return content;
+    return OverlayPortal(
+      controller: _wideHistoryOverlayController,
+      overlayChildBuilder: (overlayContext) =>
+          _buildWideSearchHistoryOverlay(overlayContext),
+      child: content,
+    );
+  }
+
+  /// 宽屏搜索历史浮层：锚定在侧栏/页头搜索框下方，覆盖在主内容之上。
+  Widget _buildWideSearchHistoryOverlay(BuildContext overlayContext) {
+    final scheme = Theme.of(overlayContext).colorScheme;
+    const gold = Color(0xFFF4C86A);
+    const lavender = Color(0xFFB7A6FF);
+    return CompositedTransformFollower(
+      link: _wideHistoryLink,
+      showWhenUnlinked: false,
+      targetAnchor: Alignment.bottomLeft,
+      followerAnchor: Alignment.topLeft,
+      offset: const Offset(0, 8),
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: TextFieldTapRegion(
+          child: Material(
+            color: Colors.transparent,
+            child: ListenableBuilder(
+              listenable: _historyStore,
+              builder: (context, _) {
+                final entries = _historyStore.entries;
+                return Container(
+                  key: const ValueKey<String>('wide-search-history-overlay'),
+                  width: 360,
+                  constraints: const BoxConstraints(maxHeight: 390),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: scheme.outlineVariant.withAlpha(80),
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withAlpha(110),
+                        blurRadius: 24,
+                        offset: const Offset(0, 10),
+                      ),
+                      BoxShadow(
+                        color: gold.withAlpha(10),
+                        blurRadius: 16,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: entries.isEmpty
+                      ? Padding(
+                          key: const ValueKey<String>(
+                            'wide-search-history-empty',
+                          ),
+                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 36,
+                                height: 36,
+                                decoration: BoxDecoration(
+                                  color: lavender.withAlpha(26),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.history_rounded,
+                                  color: lavender,
+                                  size: 19,
+                                ),
+                              ),
+                              const SizedBox(width: 11),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '暂无搜索历史',
+                                      style: TextStyle(
+                                        fontSize: 13.2,
+                                        fontWeight: FontWeight.w600,
+                                        color: scheme.onSurface,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      '提交搜索或打开结果后会记录在这里',
+                                      style: TextStyle(
+                                        fontSize: 11.2,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 8, 8, 6),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.history_rounded,
+                                    size: 17,
+                                    color: lavender,
+                                  ),
+                                  const SizedBox(width: 7),
+                                  Text(
+                                    '搜索历史',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: scheme.onSurface,
+                                    ),
+                                  ),
+                                  const Spacer(),
+                                  TextButton(
+                                    key: const ValueKey<String>(
+                                      'wide-search-history-clear-all',
+                                    ),
+                                    onPressed: () =>
+                                        unawaited(_historyStore.clear()),
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: scheme.onSurfaceVariant,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                      ),
+                                      minimumSize: const Size(44, 34),
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                      textStyle: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    child: const Text('清空'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Divider(
+                              height: 1,
+                              color: scheme.outlineVariant.withAlpha(45),
+                            ),
+                            Flexible(
+                              child: ListView.builder(
+                                shrinkWrap: true,
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 4,
+                                ),
+                                itemCount: entries.length,
+                                itemBuilder: (c, i) =>
+                                    _buildWideHistoryRow(entries[i], i, scheme),
+                              ),
+                            ),
+                            Divider(
+                              height: 1,
+                              color: scheme.outlineVariant.withAlpha(45),
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 7, 14, 8),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  '仅保存在本机 · 最多保留 12 条',
+                                  style: TextStyle(
+                                    fontSize: 10.6,
+                                    color: scheme.onSurfaceVariant.withAlpha(
+                                      180,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                        deleteIcon: const Icon(Icons.close, size: 14),
-                        onDeleted: () => _onRemoveTag(t),
-                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWideHistoryRow(String raw, int index, ColorScheme scheme) {
+    return InkWell(
+      key: ValueKey<String>('wide-search-history-item-$index'),
+      onTap: () => _applySearchHistory(raw),
+      child: SizedBox(
+        height: 44,
+        child: Padding(
+          padding: const EdgeInsets.only(left: 14, right: 6),
+          child: Row(
+            children: [
+              Icon(
+                Icons.history_rounded,
+                size: 16,
+                color: scheme.onSurfaceVariant.withAlpha(150),
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: _buildHistoryText(raw, scheme)),
+              Tooltip(
+                message: '删除这条搜索历史',
+                child: InkWell(
+                  key: ValueKey<String>('wide-search-history-delete-$index'),
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () => unawaited(_historyStore.remove(raw)),
+                  child: SizedBox(
+                    width: 32,
+                    height: 32,
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 15,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCrossSourceSearchHeader() {
+    final scheme = Theme.of(context).colorScheme;
+    const gold = Color(0xFFF4C86A);
+    const lavender = Color(0xFFB7A6FF);
+    final completions = _searchCompletions;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: gold.withAlpha(74)),
+              boxShadow: [
+                BoxShadow(
+                  color: gold.withAlpha(12),
+                  blurRadius: 18,
+                  offset: const Offset(0, 4),
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    const SizedBox(width: 14),
+                    const Icon(Icons.search_rounded, size: 21, color: gold),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey<String>('cross-search-field'),
+                        controller: _searchCtrl,
+                        focusNode: _crossSearchFocus,
+                        textInputAction: TextInputAction.search,
+                        onChanged: _onSearch,
+                        onSubmitted: _onCrossSourceSubmitted,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w500,
+                          color: scheme.onSurface,
+                        ),
+                        cursorColor: gold,
+                        decoration: InputDecoration(
+                          hintText: '搜索标题、文件名或 #标签',
+                          hintStyle: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w400,
+                            color: scheme.onSurfaceVariant.withAlpha(190),
+                          ),
+                          isDense: true,
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 16,
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (_searchCtrl.text.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 10, left: 4),
+                        child: Tooltip(
+                          message: '清空搜索',
+                          child: InkWell(
+                            key: const ValueKey<String>('cross-search-clear'),
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: _clearCrossSourceSearch,
+                            child: Container(
+                              width: 24,
+                              height: 24,
+                              decoration: BoxDecoration(
+                                color: scheme.onSurfaceVariant.withAlpha(42),
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                if (_tags.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 8, 9),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: _tags.map(_buildSearchTagToken).toList(),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (completions.isNotEmpty)
+            Container(
+              margin: const EdgeInsets.only(top: 4),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              constraints: const BoxConstraints(maxHeight: 150),
+              child: ListView(
+                padding: EdgeInsets.zero,
+                shrinkWrap: true,
+                children: completions
+                    .map(
+                      (t) => ListTile(
+                        dense: true,
                         visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                        ),
+                        title: Text(
+                          '#$t',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            color: lavender,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        onTap: () => _onTapCompletion(t),
                       ),
                     )
                     .toList(),
               ),
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildHistoryText(String raw, ColorScheme scheme) {
+    const lavender = Color(0xFFB7A6FF);
+    final spans = <InlineSpan>[];
+    var last = 0;
+    for (final match in RegExp(r'(#\S+)').allMatches(raw)) {
+      if (match.start > last) {
+        spans.add(TextSpan(text: raw.substring(last, match.start)));
+      }
+      spans.add(
+        TextSpan(
+          text: match.group(0),
+          style: const TextStyle(color: lavender, fontWeight: FontWeight.w600),
+        ),
+      );
+      last = match.end;
+    }
+    if (last < raw.length) spans.add(TextSpan(text: raw.substring(last)));
+    return Text.rich(
+      TextSpan(children: spans),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 14.2,
+        fontWeight: FontWeight.w500,
+        color: scheme.onSurface,
+      ),
+    );
+  }
+
+  Widget _buildSearchHistoryPanel() {
+    final scheme = Theme.of(context).colorScheme;
+    const gold = Color(0xFFF4C86A);
+    const lavender = Color(0xFFB7A6FF);
+    return ListenableBuilder(
+      listenable: _historyStore,
+      builder: (context, _) {
+        final entries = _historyStore.entries;
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(2, 0, 2, 14),
+              child: Text(
+                '一次搜索全部书源 · 支持标题、文件名与 #标签',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+            if (entries.isNotEmpty) ...[
+              Row(
+                children: [
+                  const Icon(Icons.history_rounded, size: 18, color: lavender),
+                  const SizedBox(width: 7),
+                  Text(
+                    '搜索历史',
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const Spacer(),
+                  TextButton(
+                    key: const ValueKey<String>('search-history-clear-all'),
+                    onPressed: () => unawaited(_historyStore.clear()),
+                    style: TextButton.styleFrom(
+                      foregroundColor: scheme.onSurfaceVariant,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(44, 36),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    child: const Text('清空'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Container(
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(17),
+                  border: Border.all(
+                    color: scheme.outlineVariant.withAlpha(55),
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  children: [
+                    for (var i = 0; i < entries.length; i++) ...[
+                      if (i > 0)
+                        Divider(
+                          height: 1,
+                          indent: 38,
+                          color: scheme.outlineVariant.withAlpha(45),
+                        ),
+                      InkWell(
+                        key: ValueKey<String>('search-history-item-$i'),
+                        onTap: () => _applySearchHistory(entries[i]),
+                        child: SizedBox(
+                          height: 49,
+                          child: Padding(
+                            padding: const EdgeInsets.only(left: 12, right: 4),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.history_rounded,
+                                  size: 17,
+                                  color: scheme.onSurfaceVariant.withAlpha(165),
+                                ),
+                                const SizedBox(width: 9),
+                                Expanded(
+                                  child: _buildHistoryText(entries[i], scheme),
+                                ),
+                                Tooltip(
+                                  message: '删除这条搜索历史',
+                                  child: InkWell(
+                                    key: ValueKey<String>(
+                                      'search-history-delete-$i',
+                                    ),
+                                    borderRadius: BorderRadius.circular(16),
+                                    onTap: () => unawaited(
+                                      _historyStore.remove(entries[i]),
+                                    ),
+                                    child: SizedBox(
+                                      width: 34,
+                                      height: 34,
+                                      child: Icon(
+                                        Icons.close_rounded,
+                                        size: 16,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              Center(
+                child: Text(
+                  '搜索历史仅保存在本机，最多保留 12 条',
+                  style: TextStyle(
+                    fontSize: 10.8,
+                    color: scheme.onSurfaceVariant.withAlpha(180),
+                  ),
+                ),
+              ),
+            ] else ...[
+              const SizedBox(height: 46),
+              Center(
+                child: Container(
+                  width: 82,
+                  height: 82,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [lavender.withAlpha(52), gold.withAlpha(16)],
+                    ),
+                    border: Border.all(color: lavender.withAlpha(55)),
+                  ),
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      const Icon(
+                        Icons.manage_search_rounded,
+                        size: 38,
+                        color: lavender,
+                      ),
+                      Positioned(
+                        right: 17,
+                        top: 15,
+                        child: Container(
+                          width: 7,
+                          height: 7,
+                          decoration: const BoxDecoration(
+                            color: gold,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Center(
+                child: Text(
+                  '搜索你的漫画库',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Center(
+                child: Text(
+                  '支持标题、文件名与 #标签\n一次搜索全部书源',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.3,
+                    height: 1.75,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Center(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _buildHistoryHintChip('标题'),
+                    _buildHistoryHintChip('文件名'),
+                    _buildHistoryHintChip('#标签'),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildHistoryHintChip(String label) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withAlpha(120),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: scheme.outlineVariant.withAlpha(55)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11.2,
+          color: scheme.onSurfaceVariant,
+          fontWeight: FontWeight.w500,
+        ),
       ),
     );
   }
@@ -1519,14 +2242,13 @@ class _HomePageState extends State<HomePage> {
   );
 
   // ============================================================
-  // 右侧内容区 —— 全局模式 vs 筛选模式共用 _textSearch + _tags
+  // 右侧内容区 —— 跨书源搜索（紧凑端独立搜索态；宽屏常驻搜索框）
   // ============================================================
   Widget _buildContent({bool windowsHeader = false}) {
-    // 桌面端保留全局搜索语义；紧凑端只在最近页展示跨书源结果。
-    if (_globalMode && (!_usesCompactHomeSearch || _section == 'recent')) {
+    // 宽屏/平板常驻搜索：有关键词或标签时直接展示跨书源结果；空输入保留当前页。
+    if (!_usesCompactHomeSearch && _hasEffectiveSearch) {
       return _buildGlobalResults();
     }
-    // 筛选模式：过滤当前视图
     return switch (_section) {
       'recent' => _buildLocalResults(LibraryStore.instance.recent, '最近阅读'),
       'stats' => _buildStats(),
@@ -1549,24 +2271,15 @@ class _HomePageState extends State<HomePage> {
     };
   }
 
-  // ---- 全局搜索结果 ----
+  // ---- 跨书源搜索结果 ----
   Widget _buildGlobalResults() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        ValueListenableBuilder<int>(
-          valueListenable: _globalCount,
-          builder: (c, n, _) => _buildFilterBar(n),
-        ),
-        Expanded(
-          child: GlobalSearchResults(
-            query: _textSearch,
-            tags: _tags,
-            includeRemote: SyncManager.instance.crossDeviceSearch,
-            countNotifier: _globalCount,
-          ),
-        ),
-      ],
+    return GlobalSearchResults(
+      query: _textSearch,
+      tags: _tags,
+      includeRemote: SyncManager.instance.crossDeviceSearch,
+      onResultOpened: _recordCurrentSearchForHistory,
+      onRemoveTag: _onRemoveTag,
+      onClearSearch: _clearCrossSourceSearch,
     );
   }
 
@@ -1574,11 +2287,8 @@ class _HomePageState extends State<HomePage> {
   void _openComicDetails(BookSource source, String path, String title) {
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => BookDetailPage(
-          source: source,
-          path: path,
-          title: title,
-        ),
+        builder: (_) =>
+            BookDetailPage(source: source, path: path, title: title),
       ),
     );
   }
@@ -1613,7 +2323,9 @@ class _HomePageState extends State<HomePage> {
         var scanning = false;
         var discovered = 0;
         for (final source in store.sources) {
-          final status = RemoteScanCoordinator.instance.statusFor(source.id).value;
+          final status = RemoteScanCoordinator.instance
+              .statusFor(source.id)
+              .value;
           if (status == null) continue;
           final active = status.status.trim().toLowerCase();
           if (active == 'running' || active == 'queued') {
@@ -1690,7 +2402,8 @@ class _HomePageState extends State<HomePage> {
           (defaultTargetPlatform == TargetPlatform.android &&
               resolveLayoutProfile(context).tablet)) &&
       _section == 'recent' &&
-      !_globalMode &&
+      !_hasEffectiveSearch &&
+      !(_usesCompactHomeSearch && _compactSearchOpen) &&
       !_refreshingSources &&
       _textSearch.trim().isEmpty &&
       _tagDraft.trim().isEmpty &&
@@ -1738,21 +2451,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildCompactRecentResults(List<ReadRecord> records) {
-    final filtersActive =
-        _compactRecentSearchOpen &&
-        (_textSearch.trim().isNotEmpty ||
-            _tags.isNotEmpty ||
-            _tagDraft.trim().isNotEmpty);
     if (records.isEmpty) {
-      if (filtersActive) {
-        return _buildCompactEmptyState(
-          icon: Icons.search_off,
-          title: '没有匹配的最近阅读',
-          message: '试试调整关键词或标签条件。',
-          actionLabel: '清除筛选',
-          onAction: _closeCompactRecentSearch,
-        );
-      }
       return _buildUnfilteredCompactRecentEmpty();
     }
 
@@ -1765,7 +2464,7 @@ class _HomePageState extends State<HomePage> {
     final history = ordered.skip(1).toList();
 
     return CustomScrollView(
-      key: PageStorageKey<String>('compact-recent:$_compactRecentQuery'),
+      key: const PageStorageKey<String>('compact-recent'),
       slivers: [
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -1779,10 +2478,7 @@ class _HomePageState extends State<HomePage> {
               padding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
               child: Row(
                 children: [
-                  Text(
-                    '阅读历史',
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
+                  Text('阅读历史', style: Theme.of(context).textTheme.titleSmall),
                   const Spacer(),
                   TextButton.icon(
                     key: const ValueKey('compact-random-book-button'),
@@ -1872,68 +2568,68 @@ class _HomePageState extends State<HomePage> {
           clipBehavior: Clip.antiAlias,
           child: Padding(
             padding: const EdgeInsets.all(12),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: SizedBox(
-                width: coverWidth,
-                child: AspectRatio(aspectRatio: 0.66, child: favoriteCover),
-              ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: SizedBox(
+                    width: coverWidth,
+                    child: AspectRatio(aspectRatio: 0.66, child: favoriteCover),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '上次阅读',
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          color: theme.colorScheme.primary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        record.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '读到第 ${record.lastPage + 1} 页 · 看过 ${record.readCount} 次',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        height: 48,
+                        child: FilledButton.icon(
+                          onPressed: canRead
+                              ? () => openBook(
+                                  context,
+                                  source,
+                                  record.path,
+                                  record.title,
+                                )
+                              : null,
+                          icon: const Icon(Icons.menu_book_outlined),
+                          label: Text(canRead ? '继续阅读' : '书源不可用'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '上次阅读',
-                    style: theme.textTheme.labelLarge?.copyWith(
-                      color: theme.colorScheme.primary,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    record.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '读到第 ${record.lastPage + 1} 页 · 看过 ${record.readCount} 次',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 48,
-                    child: FilledButton.icon(
-                      onPressed: canRead
-                          ? () => openBook(
-                              context,
-                              source,
-                              record.path,
-                              record.title,
-                            )
-                          : null,
-                      icon: const Icon(Icons.menu_book_outlined),
-                      label: Text(canRead ? '继续阅读' : '书源不可用'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+          ),
         ),
-      ),
-    ),
       ),
     );
   }
@@ -2043,9 +2739,7 @@ class _HomePageState extends State<HomePage> {
   Widget _buildLocalResults(List<ReadRecord> records, String title) {
     var list = records;
     final store = LibraryStore.instance;
-    final searchActive =
-        !_usesCompactHomeSearch ||
-        (_section == 'recent' && _compactRecentSearchOpen);
+    final searchActive = !_usesCompactHomeSearch && _hasEffectiveSearch;
     if (searchActive && _textSearch.isNotEmpty) {
       final q = _textSearch.toLowerCase();
       list = list.where((r) => r.title.toLowerCase().contains(q)).toList();
@@ -2121,11 +2815,7 @@ class _HomePageState extends State<HomePage> {
                 final latestSource = store.sourceById(latest.sourceId);
                 void details() {
                   if (latestSource != null) {
-                    _openComicDetails(
-                      latestSource,
-                      latest.path,
-                      latest.title,
-                    );
+                    _openComicDetails(latestSource, latest.path, latest.title);
                   }
                 }
 
@@ -2171,9 +2861,7 @@ class _HomePageState extends State<HomePage> {
                 )
               : GridView.builder(
                   key: _usesCompactHomeSearch
-                      ? PageStorageKey<String>(
-                          'compact-recent:$_compactRecentQuery',
-                        )
+                      ? const PageStorageKey<String>('compact-recent')
                       : null,
                   padding: const EdgeInsets.all(16),
                   gridDelegate: comicPosterGridDelegate(
@@ -2261,7 +2949,6 @@ class _HomePageState extends State<HomePage> {
     _tags.clear();
     _tagDraft = '';
     _searchCtrl.clear();
-    _globalMode = false;
   });
 
   Widget _buildStats() {
@@ -2456,86 +3143,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   // 筛选条件条
-  Widget _buildFilterBar(int count) => Container(
-    color: Theme.of(context).colorScheme.surfaceContainerHighest.withAlpha(80),
-    padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (_usesAdaptiveSearchScope)
-          AdaptiveSearchSummary(global: true, count: count)
-        else
-          Row(
-            children: [
-              const Icon(Icons.public, size: 16, color: Colors.amber),
-              const SizedBox(width: 8),
-              const Text(
-                '跨书源搜索',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-              ),
-              const Spacer(),
-              Text(
-                '$count 本',
-                style: TextStyle(
-                  fontSize: 13,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ),
-        if (_textSearch.isNotEmpty || _tags.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Wrap(
-              spacing: 4,
-              runSpacing: 2,
-              children: [
-                if (_textSearch.isNotEmpty)
-                  Chip(
-                    label: Text(
-                      '"$_textSearch"',
-                      style: const TextStyle(fontSize: 11),
-                    ),
-                    deleteIcon: const Icon(Icons.close, size: 14),
-                    onDeleted: () {
-                      _searchCtrl.text = _searchCtrl.text
-                          .replaceFirst(_textSearch, '')
-                          .trim();
-                      _onSearch(_searchCtrl.text);
-                    },
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                  ),
-                ..._tags.map(
-                  (t) => Chip(
-                    label: Text('#$t', style: const TextStyle(fontSize: 11)),
-                    deleteIcon: const Icon(Icons.close, size: 14),
-                    onDeleted: () => _onRemoveTag(t),
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                  ),
-                ),
-                TextButton.icon(
-                  onPressed: () {
-                    _searchCtrl.clear();
-                    _onSearch('');
-                  },
-                  icon: const Icon(Icons.clear_all, size: 14),
-                  label: const Text('清除', style: TextStyle(fontSize: 11)),
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                ),
-              ],
-            ),
-          ),
-      ],
-    ),
-  );
 
   // ============================================================
   // 书源编辑/详情/删除
@@ -4780,6 +5387,49 @@ class _HomePageState extends State<HomePage> {
               ),
             ],
           ], icon: Icons.window_outlined),
+        if (defaultTargetPlatform == TargetPlatform.windows)
+          section('退出行为', [
+            Text('关闭主窗口时', style: theme.textTheme.bodyMedium),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                ChoiceChip(
+                  key: const ValueKey('settings-desktop-exit-tray'),
+                  avatar: const Icon(Icons.minimize_outlined, size: 18),
+                  label: const Text('退出到托盘'),
+                  selected: s.desktopExitBehavior == 'tray',
+                  onSelected: (_) {
+                    s.desktopExitBehavior = 'tray';
+                    LibraryStore.instance.updateSettings(s);
+                  },
+                ),
+                ChoiceChip(
+                  key: const ValueKey('settings-desktop-exit-exit'),
+                  avatar: const Icon(Icons.power_settings_new, size: 18),
+                  label: const Text('直接退出'),
+                  selected: s.desktopExitBehavior == 'exit',
+                  onSelected: (_) {
+                    s.desktopExitBehavior = 'exit';
+                    LibraryStore.instance.updateSettings(s);
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              s.desktopExitBehavior == 'tray'
+                  ? '关闭主窗口后隐藏到系统托盘，扫描、封面与监控等后台任务继续低占用运行；可在托盘菜单显示窗口或退出 RCH。'
+                  : s.desktopExitBehavior == 'exit'
+                  ? '关闭主窗口即退出 RCH；如果仍有运行中的本地任务，会先提示确认并暂停可暂停的任务。'
+                  : '尚未选择：首次退出 RCH 时会提示选择退出到托盘或直接退出。',
+              key: const ValueKey('settings-desktop-exit-hint'),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ], icon: Icons.logout_outlined),
         if (isAndroidPlatform && resolveLayoutProfile(context).tablet)
           section('平板弹窗材质', [
             Wrap(
@@ -5579,9 +6229,7 @@ class _AddDialogState extends State<AddSourceDialog> {
       );
       await LibraryStore.instance.addSource(source);
       rememberRemoteSession(source, s.id);
-      unawaited(
-        RemoteScanCoordinator.instance.startScanForAddedSource(source),
-      );
+      unawaited(RemoteScanCoordinator.instance.startScanForAddedSource(source));
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
       _setError('连接失败:$e');
@@ -5681,9 +6329,7 @@ class _AddDialogState extends State<AddSourceDialog> {
       );
       await LibraryStore.instance.addSource(source);
       rememberRemoteSession(source, s.id);
-      unawaited(
-        RemoteScanCoordinator.instance.startScanForAddedSource(source),
-      );
+      unawaited(RemoteScanCoordinator.instance.startScanForAddedSource(source));
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
       _setError('连接失败:$e');
@@ -5716,9 +6362,7 @@ class _AddDialogState extends State<AddSourceDialog> {
       );
       await LibraryStore.instance.addSource(source);
       rememberRemoteSession(source, s.id);
-      unawaited(
-        RemoteScanCoordinator.instance.startScanForAddedSource(source),
-      );
+      unawaited(RemoteScanCoordinator.instance.startScanForAddedSource(source));
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
       _setError('连接失败:$e');

@@ -1322,258 +1322,78 @@ impl ScanCommitSink for SqliteScanSink {
         true
     }
 
-    /// Incremental staging: fold ONE fetched page into the durable listing
-    /// stage and advance the cursor task in the same fenced write.  This is
-    /// what keeps memory bounded for very large directories: the engine hands
-    /// only the page's own entries, never the accumulated directory.
+    /// Incremental staging: commit ONE fetched page atomically (progress,
+    /// cursor, preview) in a single fenced write.  Returns the accumulated
+    /// directory summary only when this was the final page.
     #[flutter_rust_bridge::frb(ignore)]
-    fn stage_listing_page(&self, page: &CommittedDirectory) -> Result<(), RemoteScanError> {
+    fn stage_listing_page(
+        &self,
+        page: &CommittedDirectory,
+        next_cursor: Option<&str>,
+        force_recheck: bool,
+    ) -> Result<Option<persistence::StagedDirectorySummary>, RemoteScanError> {
         let conn = db::get().lock().unwrap();
-        if !persistence::current_generation_is_active_with_epoch(
+        let summary = persistence::commit_listing_page_fenced(
             &conn,
             &page.source_id,
+            &page.logical_path,
+            &page.entries,
             page.generation,
-            "Running",
             &page.session_epoch,
+            &page.fingerprint,
+            next_cursor,
+            &page.asset_kind,
+            page.incremental,
+            force_recheck,
+            page.directory_complete,
+            page.completion_verified,
+            page.overlap,
+            self.progressive_first_publish,
         )
-        .map_err(|_| RemoteScanError::Io("source_proof_lookup_failed".into()))?
-        {
-            return Err(RemoteScanError::Cancelled);
-        }
-        let normalized = normalize_path(&page.logical_path);
-        // `overlap` is true for a resumed / continued attempt (cursor task or
-        // a page after the first): those pages MERGE into the staged earlier
-        // pages.  A fresh first page REPLACES any staged rows of a previous
-        // attempt so removed entries do not linger.
-        let merge = page.overlap;
-        let staged = if merge {
-            persistence::stage_incremental_page_fenced(
-                &conn,
-                &page.source_id,
-                &normalized,
-                &page.entries,
-                page.generation,
-                &page.session_epoch,
-                page.directory_complete,
-                page.completion_verified,
-                page.incremental,
-            )
-        } else {
-            persistence::stage_incremental_page_replace_fenced(
-                &conn,
-                &page.source_id,
-                &normalized,
-                &page.entries,
-                page.generation,
-                &page.session_epoch,
-                page.directory_complete,
-                page.completion_verified,
-                page.incremental,
-            )
-        };
-        staged.map_err(|_| RemoteScanError::Io("manifest_commit_failed".into()))?;
-        // The directory must have a preview identity (root card) as soon as
-        // its first page is known, so children can be browsed while the rest
-        // of the directory is still being listed.  Pages APPEND to the
-        // preview projection; the completed directory replaces it once.
-        if page.directory_complete {
-            let staged: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT asset_kind, entries_json FROM remote_scan_listing_stage
-                     WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
-                    params![&page.source_id, page.generation, &normalized],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|_| RemoteScanError::Io("preview_commit_failed".into()))?;
-            let (kind, entries) = match staged {
-                Some((kind, json)) => {
-                    let entries: Vec<RemoteEntry> = serde_json::from_str(&json)
-                        .map_err(|_| RemoteScanError::Io("preview_commit_failed".into()))?;
-                    let kind = match kind.as_str() {
-                        "ContainerDir" => RemoteAssetKind::ContainerDir,
-                        "ImageFolder" => RemoteAssetKind::ImageFolder,
-                        _ => RemoteAssetKind::PlainDir,
-                    };
-                    (kind, entries)
-                }
-                None => (page.asset_kind.clone(), page.entries.clone()),
-            };
-            persistence::materialize_preview_listing(
-                &conn,
-                &page.source_id,
-                &normalized,
-                &entries,
-                page.generation,
-                &page.session_epoch,
-                &page.fingerprint,
-                kind,
-            )
-            .map_err(|_| RemoteScanError::Io("preview_commit_failed".into()))?;
-        } else {
-            persistence::materialize_preview_page_fenced(
-                &conn,
-                &page.source_id,
-                &normalized,
-                &page.entries,
-                page.generation,
-                &page.session_epoch,
-                &page.fingerprint,
-                page.asset_kind,
-            )
-            .map_err(|_| RemoteScanError::Io("preview_commit_failed".into()))?;
-        }
-        if page.directory_complete {
-            // The last page: project the directory as complete (listing
-            // state, authoritative preview, first-scan public listing) from
-            // the durable stage, exactly like the legacy stage_directory.
-            persistence::finalize_incremental_directory_fenced(
-                &conn,
-                &page.source_id,
-                &normalized,
-                page.generation,
-                &page.session_epoch,
-                page.incremental,
-                self.progressive_first_publish,
-            )
-            .map_err(|_| RemoteScanError::Io("manifest_commit_failed".into()))?;
-        }
-        Ok(())
+        .map_err(|_| {
+            crate::remote_scan::diag::note(&format!(
+                "stage_failed step=page_commit source={} gen={} path={}",
+                page.source_id, page.generation, page.logical_path
+            ));
+            RemoteScanError::Io("listing_page_commit_failed".into())
+        })?;
+        drop(conn);
+        crate::remote_scan::cover_revision_stream::notify_cover_revision(&page.source_id, None);
+        Ok(summary)
     }
 
+    /// Whole-directory path (browser-provided initial listing / legacy test
+    /// seeds).  Even this path is committed in ONE fenced transaction.
     #[flutter_rust_bridge::frb(ignore)]
     fn stage_directory(&self, directory: CommittedDirectory) -> Result<(), RemoteScanError> {
         let conn = db::get().lock().unwrap();
-        if !persistence::current_generation_is_active_with_epoch(
+        persistence::commit_listing_page_fenced(
             &conn,
             &directory.source_id,
-            directory.generation,
-            "Running",
-            &directory.session_epoch,
-        )
-        .map_err(|_| RemoteScanError::Io("source_proof_lookup_failed".into()))?
-        {
-            // 2026-09-22 临时探针：WebDAV 的目录走到了列表却没有任何 preview 行 ✗，
-            // 疑点就是这道"代际/会话纪元仍活跃"的闸门把提交静默取消。只记 source/gen 与纪元长度。
-            crate::remote_scan::diag::note(&format!(
-                "stage_cancelled source={} gen={} epoch_len={}",
-                directory.source_id,
-                directory.generation,
-                directory.session_epoch.len()
-            ));
-            return Err(RemoteScanError::Cancelled);
-        }
-        // A per-pass page budget cut can stage a directory once and then
-        // re-stage it after a restart; the engine's list_pages accumulated
-        // the entries of the earlier pages into either earlier staging rows
-        // (when the cut happened between pages) or into `directory.entries`.
-        // Merge is used only when the persisted row is explicitly partial;
-        // a complete re-list (incremental refresh, recheck) must replace the
-        // staged content so removed entries do not linger.
-        // The engine hands us the accumulated entries of this listing (the
-        // pages of this attempt; after a cut the cursor task resumes and the
-        // entries list starts empty for the cursor pages).  If an earlier
-        // attempt of the same directory already staged entries (even if it
-        // later never marked the row complete), fold them in by logical path
-        // instead of dropping them with a replace.
-        // Persist every page as it is folded: the cursor task accumulates
-        // pages across passes, and each staged snapshot must hold all entries
-        // observed so far (chained merge keeps the first page's entries even
-        // when the staged row did not exist when this pass started).
-        let already_partial = true;
-        let stage_result = if already_partial {
-            persistence::stage_listing_page_verified(
-                &conn,
-                &directory.source_id,
-                &normalize_path(&directory.logical_path),
-                &directory.entries,
-                directory.generation,
-                &directory.fingerprint,
-                directory.asset_kind,
-                directory.incremental,
-                &directory.session_epoch,
-                directory.directory_complete,
-                directory.completion_verified,
-            )
-        } else {
-            persistence::stage_listing_replace_verified(
-                &conn,
-                &directory.source_id,
-                &normalize_path(&directory.logical_path),
-                &directory.entries,
-                directory.generation,
-                &directory.fingerprint,
-                directory.asset_kind,
-                directory.incremental,
-                &directory.session_epoch,
-                directory.directory_complete,
-                directory.completion_verified,
-            )
-        };
-        stage_result
-        .map_err(|_| {
-            crate::remote_scan::diag::note(&format!(
-                "stage_failed step=stage_complete_listing source={} gen={}",
-                directory.source_id, directory.generation
-            ));
-            RemoteScanError::Io("manifest_commit_failed".into())
-        })?;
-        // Publish a non-authoritative overlay immediately. The root browser
-        // can therefore resolve asset identities and enqueue covers before
-        // the recursive generation finishes, while deletion proof remains
-        // gated on the later authoritative publish transaction.
-        persistence::materialize_preview_listing(
-            &conn,
-            &directory.source_id,
-            &normalize_path(&directory.logical_path),
+            &directory.logical_path,
             &directory.entries,
             directory.generation,
             &directory.session_epoch,
             &directory.fingerprint,
-            directory.asset_kind,
+            None,
+            &directory.asset_kind,
+            directory.incremental,
+            directory.force_recheck,
+            directory.directory_complete,
+            directory.completion_verified,
+            directory.overlap || !directory.directory_complete,
+            self.progressive_first_publish,
         )
         .map_err(|_| {
             crate::remote_scan::diag::note(&format!(
-                "stage_failed step=preview_commit source={} gen={}",
-                directory.source_id, directory.generation
+                "stage_failed step=directory_commit source={} gen={} path={}",
+                directory.source_id, directory.generation, directory.logical_path
             ));
-            RemoteScanError::Io("preview_commit_failed".into())
+            RemoteScanError::Io("directory_commit_failed".into())
         })?;
-        if self.progressive_first_publish && directory.directory_complete {
-            persistence::publish_first_scan_listing_fenced(
-                &conn,
-                &directory.source_id,
-                &directory.logical_path,
-                &directory.entries,
-                directory.generation,
-                &directory.fingerprint,
-                directory.asset_kind,
-                &directory.session_epoch,
-            )
-            .map_err(|_| {
-                crate::remote_scan::diag::note(&format!(
-                    "stage_failed step=first_index_publish source={} gen={}",
-                    directory.source_id, directory.generation
-                ));
-                RemoteScanError::Io("first_index_publish_failed".into())
-            })?;
-        }
-        let checkpoint_epoch = directory.session_epoch.clone();
-        let state = RemoteScanState {
-            source_id: directory.source_id,
-            status: RemoteScanStatus::Running,
-            mode: if directory.incremental {
-                RemoteScanMode::Incremental
-            } else {
-                RemoteScanMode::Snapshot
-            },
-            generation: directory.generation,
-            checkpoint: Some(normalize_path(&directory.logical_path)),
-            last_success_at: None,
-            error_code: None,
-        };
-        persistence::mark_scan_status_fenced(&conn, &state, &checkpoint_epoch)
-            .map_err(|_| RemoteScanError::Io("checkpoint_commit_failed".into()))
+        drop(conn);
+        crate::remote_scan::cover_revision_stream::notify_cover_revision(&directory.source_id, None);
+        Ok(())
     }
 
     #[flutter_rust_bridge::frb(ignore)]
@@ -1712,9 +1532,16 @@ impl ScanCommitSink for SqliteScanSink {
         task: &ScanDirectoryTask,
         error: &RemoteScanError,
     ) -> Result<(), RemoteScanError> {
-        let retryable = crate::remote_scan::engine::classify_directory_failure(error)
-            == crate::remote_scan::engine::DirectoryFailureClass::Retryable;
+        let failure_class = crate::remote_scan::engine::classify_directory_failure(error);
+        let retryable = failure_class != crate::remote_scan::engine::DirectoryFailureClass::Permanent;
+        if !retryable && !crate::remote_scan::engine::is_directory_scoped_failure(error) {
+            // Defence in depth: cancellation, storage I/O, unsupported and
+            // provider-wide failures must never become a failed directory or
+            // erase committed page progress/preview.
+            return Ok(());
+        }
         let code = error_code(error);
+        let mut preview_removed: usize = 0;
         let conn = db::get().lock().unwrap();
         let logical = task.copy_generation.unwrap_or(task.generation);
         let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
@@ -1764,20 +1591,40 @@ impl ScanCommitSink for SqliteScanSink {
             // Permanent failure: the worker will finalize this logical scan
             // as PARTIAL (see the worker error path).  The ledger state is
             // only set there, after the staged pages have been committed.
-            // The directory must not stay claimable from the durable
-            // frontier either: drop any spilled copy so the next pass cannot
-            // pick the same directory up again (defence in depth — the
-            // engine already avoids spilling it).
+            // Drop any spilled copy AND any partial page progress of this
+            // failed directory in the same transaction; otherwise orphan
+            // progress/pages rows keep finalize pending forever instead of
+            // allowing the required PARTIAL conclusion.
+            let normalized = normalize_path(&task.logical_path);
             tx.execute(
                 "DELETE FROM remote_scan_pending WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
-                params![
-                    &task.source_id,
-                    logical,
-                    normalize_path(&task.logical_path)
-                ],
+                params![&task.source_id, logical, &normalized],
             ).map_err(|_| RemoteScanError::Io("directory_failure_commit_failed".into()))?;
+            tx.execute(
+                "DELETE FROM remote_scan_listing_pages WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+                params![&task.source_id, logical, &normalized],
+            ).map_err(|_| RemoteScanError::Io("directory_failure_commit_failed".into()))?;
+            tx.execute(
+                "DELETE FROM remote_scan_dir_progress WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+                params![&task.source_id, logical, &normalized],
+            ).map_err(|_| RemoteScanError::Io("directory_failure_commit_failed".into()))?;
+            let descendant_prefix = persistence::preview_descendant_prefix(&normalized);
+            preview_removed = tx.execute(
+                "DELETE FROM remote_scan_preview
+                 WHERE source_id=?1 AND generation=?2
+                   AND substr(logical_path,1,length(?3))=?3 AND logical_path<>?4",
+                params![&task.source_id, logical, descendant_prefix, &normalized],
+            ).map_err(|_| RemoteScanError::Io("directory_failure_commit_failed".into()))?;
+            if preview_removed > 0 {
+                crate::remote_scan::cover_store::bump_view_revision_on(
+                    &tx, &task.source_id, logical, crate::db::now_ms(),
+                ).map_err(|_| RemoteScanError::Io("directory_failure_commit_failed".into()))?;
+            }
         }
         tx.commit().map_err(|_| RemoteScanError::Io("directory_failure_commit_failed".into()))?;
+        if preview_removed > 0 {
+            crate::remote_scan::cover_revision_stream::notify_cover_revision(&task.source_id, None);
+        }
         Ok(())
     }
 
@@ -1830,18 +1677,13 @@ impl ScanCommitSink for SqliteScanSink {
 
     #[flutter_rust_bridge::frb(ignore)]
     fn resolve_task_path(&self, task: &ScanDirectoryTask) -> Result<String, RemoteScanError> {
-        let conn = db::get().lock().unwrap();
-        let provider_path: Option<String> = conn
-            .query_row(
-                "SELECT provider_path FROM remote_scan_directory_route
-                 WHERE source_id=?1 AND logical_path=?2",
-                params![task.source_id, normalize_path(&task.logical_path)],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        Ok(provider_path.unwrap_or_else(|| normalize_path(&task.logical_path)))
+        // Adapters receive the LOGICAL parent path. SessionRemoteAdapter maps
+        // it to the provider id via register_path and uses the same logical
+        // parent when mapping child entries; handing it a raw provider id
+        // here would make children land under "/fid-xxx/..." instead of
+        // "/root/sub/...". Persisted opaque routes are re-registered on every
+        // adapter rebuild (register_persisted_adapter_routes).
+        Ok(normalize_path(&task.logical_path))
     }
 }
 
@@ -1943,8 +1785,31 @@ fn persist_stop(job: &ScanJob, label: &str) -> Result<(), String> {
         "SELECT session_epoch FROM remote_scan_epoch WHERE source_id=?1 AND generation=?2 AND session_token=?3",
         params![job.config.source_id, generation, token], |r| r.get(0),
     ).map_err(|_| "scan session no longer current".to_string())?;
-    if !persistence::current_generation_is_active_with_epoch(&tx, &job.config.source_id, generation, "Running", &epoch)
-        .map_err(|_| "scan state unavailable".to_string())? {
+    if label == "cancelled" {
+        // Cancel may follow a pause/interrupted stop (not only an actively
+        // Running worker), but must still be the current epoch for this
+        // generation and a non-terminal scan state.
+        let scan_status: Option<String> = tx
+            .query_row(
+                "SELECT lower(status) FROM remote_scan_state WHERE source_id=?1 AND generation=?2",
+                params![job.config.source_id, generation],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "scan state unavailable".to_string())?;
+        let cancellable = matches!(
+            scan_status.as_deref(),
+            Some("running") | Some("paused") | Some("interrupted") | Some("waiting_retry") | Some("waitingretry")
+        );
+        if !cancellable
+            || !persistence::active_epoch_matches_on(&tx, &job.config.source_id, generation, &epoch)
+                .map_err(|_| "scan state unavailable".to_string())?
+        {
+            return Err("scan session no longer current".into());
+        }
+    } else if !persistence::current_generation_is_active_with_epoch(&tx, &job.config.source_id, generation, "Running", &epoch)
+        .map_err(|_| "scan state unavailable".to_string())?
+    {
         return Err("scan session no longer current".into());
     }
     let state = RemoteScanState {
@@ -1953,10 +1818,136 @@ fn persist_stop(job: &ScanJob, label: &str) -> Result<(), String> {
         generation, checkpoint: persistence::load_checkpoint(&tx, &job.config.source_id).map_err(|_| "scan state unavailable".to_string())?,
         last_success_at: None, error_code: Some(label.into()),
     };
-    persistence::mark_scan_status(&tx, &state).map_err(|_| "scan state unavailable".to_string())?;
+    if label == "cancelled" {
+        persistence::mark_scan_status(&tx, &state).map_err(|_| "scan state unavailable".to_string())?;
+    } else {
+        // Pause is resumable under the SAME logical scan; keep a lowercase
+        // 'paused' state row (advance_logical_scan_on recognises it) rather
+        // than the absorbing terminal Failed state.
+        let updated = tx.execute(
+            "UPDATE remote_scan_state SET status='paused',error_code='paused'
+             WHERE source_id=?1 AND generation=?2 AND lower(status)='running'",
+            params![job.config.source_id, generation],
+        ).map_err(|_| "scan state unavailable".to_string())?;
+        if updated != 1 { return Err("scan state unavailable".into()); }
+    }
     let changed = tx.execute("UPDATE remote_scan_config SET status=?1,updated_at=?2 WHERE source_id=?3 AND generation=?4", params![label, db::now_ms(), job.config.source_id, generation]).map_err(|_| "scan state unavailable".to_string())?;
     if changed != 1 { return Err("scan state unavailable".into()); }
+    let run_label = if label == "cancelled" { "CANCELLED" } else { "PAUSED" };
+    persistence::set_scan_run_state_on(&tx, &job.config.source_id, generation, run_label, Some(label), 0, false)
+        .map_err(|_| "scan state unavailable".to_string())?;
+    if label == "cancelled" {
+        // ONE shared helper owns rollback of uncommitted staging/preview/
+        // cover work of this generation (progressive first-scan directories
+        // already published to library_index/listing_state stay committed).
+        persistence::discard_staged_generation_on(&tx, &job.config.source_id, generation)
+            .map_err(|_| "scan state unavailable".to_string())?;
+        tx.execute(
+            "DELETE FROM remote_scan_dir_task WHERE source_id=?1 AND logical_scan_id=?2",
+            params![job.config.source_id, generation],
+        )
+        .map_err(|_| "scan state unavailable".to_string())?;
+    }
     tx.commit().map_err(|_| "scan state unavailable".to_string())
+}
+
+/// Worker terminal disposition for a scan outcome. ONLY a proven
+/// directory-scoped provider failure may be finalized as PARTIAL; Io/storage,
+/// cancellation, unsupported features, provider-wide and capacity errors keep
+/// their non-PARTIAL interrupted/degraded path with all durable progress kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerFailureDecision {
+    Complete,
+    Partial(&'static str),
+    Interrupted(&'static str),
+}
+
+/// Terminal commit for a worker outcome. This is the exact function the
+/// worker thread calls after draining the frontier; unit tests invoke it
+/// directly to prove that non-directory errors never enter finalize and keep
+/// all durable progress/preview while exposing degraded/interrupted state.
+fn finalize_worker_outcome(
+    job: &ScanJob,
+    generation: i64,
+    session_epoch: &str,
+    outcome: Result<(), RemoteScanError>,
+) {
+    // The control lock serializes terminal commit with pause/cancel. A stop
+    // operation holding it already owns the visible terminal state.
+    let _control = match job.control.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if job.token.is_cancelled() { return; }
+    let source_id = job.config.source_id.clone();
+    let forced_partial = match worker_failure_decision(&outcome) {
+        WorkerFailureDecision::Complete => None,
+        WorkerFailureDecision::Partial(code) => Some(code),
+        WorkerFailureDecision::Interrupted(code) => {
+            if let Ok(conn) = db::get().lock() {
+                let _ = persistence::record_interrupted_fenced(&conn, &source_id, generation, session_epoch, code);
+            }
+            let mut status = job.status.lock().unwrap();
+            status.status = "degraded".into();
+            status.error_code = Some(code.into());
+            drop(status);
+            // Wait-for-retry / re-auth pauses are resumed by
+            // remote_scan_recover_due or the next session-ready start;
+            // leaving the finished worker in the map would block both.
+            if matches!(code, "rateLimited" | "transient" | "authExpired") {
+                jobs().lock().unwrap().remove(&source_id);
+            }
+            return;
+        }
+    };
+    let cover_paused = !current_cover_fetch_enabled();
+    let result = match db::get().lock() {
+        Ok(conn) => persistence::finalize_scan_fenced(
+            &conn, &source_id, generation, session_epoch,
+            &job.config.root_path, &job.config.mode, forced_partial,
+            if cover_paused { Some("coverFetchPaused") } else { None },
+        ),
+        Err(_) => Err(rusqlite::Error::InvalidQuery),
+    };
+    match result {
+        Ok(partial) => {
+            let mut status = job.status.lock().unwrap();
+            refresh_cover_progress(&mut status, generation);
+            status.processed = 0;
+            if partial {
+                status.status = "degraded".into();
+                status.error_code = Some(forced_partial.unwrap_or("partialDirectories").into());
+            } else {
+                status.status = "complete".into();
+                status.last_success_at = Some(db::now_ms());
+                status.error_code = if cover_paused { Some("coverFetchPaused".into()) } else { None };
+                reconcile_completed_scan(&status);
+            }
+            drop(status);
+            wake_remote_cover_worker(source_id, job.config.session);
+        }
+        Err(_) => {
+            // Preserve stage/frontier. If storage is writable, record a
+            // fenced interrupted state; a write failure stays observable
+            // only in memory and is recovered as interrupted on restart.
+            if let Ok(conn) = db::get().lock() {
+                let _ = persistence::record_interrupted_fenced(&conn, &source_id, generation, session_epoch, "scanStorage");
+            }
+            let mut status = job.status.lock().unwrap();
+            status.status = "degraded".into();
+            status.error_code = Some("scanStorage".into());
+        }
+    }
+}
+
+fn worker_failure_decision(outcome: &Result<(), RemoteScanError>) -> WorkerFailureDecision {
+    match outcome {
+        Ok(()) => WorkerFailureDecision::Complete,
+        Err(error) if crate::remote_scan::engine::is_directory_scoped_failure(error) => {
+            WorkerFailureDecision::Partial(error_code(error))
+        }
+        Err(error) => WorkerFailureDecision::Interrupted(error_code(error)),
+    }
 }
 
 fn error_code(error: &RemoteScanError) -> &'static str {
@@ -3281,6 +3272,44 @@ fn job_dto(job: &ScanJob) -> RemoteScanJobDto {
     }
 }
 
+/// Re-register persisted logical→provider path mappings on a freshly built
+/// adapter (retry pass rebuild / restarted worker).  Without this, opaque-id
+/// providers cannot resolve already-discovered nested directories after a
+/// worker rebuild even though the durable routes are present.
+fn register_persisted_adapter_routes(
+    conn: &rusqlite::Connection,
+    adapter: &dyn crate::remote_scan::adapter::RemoteProviderAdapter,
+    source_id: &str,
+) {
+    if let Ok(mut routes) = conn.prepare(
+        "SELECT logical_path,provider_file_id FROM remote_asset_route
+         WHERE source_id=?1 AND provider_file_id IS NOT NULL
+         ORDER BY generation DESC,route_revision DESC",
+    ) {
+        if let Ok(rows) = routes.query_map([source_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            let mut seen = HashSet::new();
+            for (logical_path, provider_path) in rows.flatten() {
+                if seen.insert(logical_path.clone()) {
+                    adapter.register_path(&logical_path, &provider_path);
+                }
+            }
+        }
+    }
+    if let Ok(mut routes) = conn.prepare(
+        "SELECT logical_path,provider_path FROM remote_scan_directory_route WHERE source_id=?1",
+    ) {
+        if let Ok(rows) = routes.query_map([source_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (logical_path, provider_path) in rows.flatten() {
+                adapter.register_path(&logical_path, &provider_path);
+            }
+        }
+    }
+}
+
 #[flutter_rust_bridge::frb(ignore)]
 fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteScanJobDto, String> {
     if !matches!(config.mode.as_str(), "full" | "incremental") {
@@ -3457,6 +3486,7 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             }
         }
     }
+    register_persisted_adapter_routes(&conn, adapter.as_ref(), &config.source_id);
     let stored: Option<(i64, Option<String>, String, String, Option<String>)> = conn
         .query_row(
             "SELECT generation,checkpoint,status,mode,error_code FROM remote_scan_state WHERE source_id=?1",
@@ -3565,22 +3595,17 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             .flatten()
             .is_some_and(|run| run.logical_scan_id == generation);
 
-    // ---- Frontier re-queue ------------------------------------------------
-    // Two cases continue the persisted directory frontier (pending tasks,
-    // which carry the cursor of a directory cut by the page budget):
-    //   1. same logical scan resumed (`snapshot_continue`): the re-tag of the
-    //      epoch was done above; tasks are pulled from the table directly;
-    //   2. a fresh generation created from a previous partial scan
-    //      (`new_logical_scan`): staged pages are copied (legacy) and the
-    //      frontier is rebuilt from pending + staged directory entries.
+    // ---- Frontier rebuild ------------------------------------------------
+    // Two cases continue persisted work:
+    //   1. same logical scan resumed (snapshot_continue): rotate the epoch
+    //      tag on pending/stage/progress/cover rows, then rebuild the whole
+    //      frontier from complete staged dirs + in-progress page cursors;
+    //   2. a fresh generation created from a non-resumable failed scan
+    //      (new_logical_scan): copy only COMPLETE staged rows / previews and
+    //      rebuild the frontier; uncommitted page progress is discarded and
+    //      re-listed safely.
     let mut resume_tasks: Vec<ScanDirectoryTask> = Vec::new();
     let mut resume_partial = false;
-    // Resume the SAME logical scan after user pause / crash / retry pause.
-    // The epoch was rotated above.  Re-tag the persisted frontier rows (same
-    // logical scan, previous epoch) to the current fencing epoch BEFORE the
-    // pending count is read: pending rows carry the epoch they were spilled
-    // under, and a stale tag would make them unclaimable forever and block
-    // the terminal check (old-epoch staged rows would do the same).
     let snapshot_continue = snapshot_continue
         || resume
             && mode == "full"
@@ -3597,151 +3622,41 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             &session_epoch,
         )
         .map_err(|_| "scan resume unavailable".to_string())?;
-        let pending_count = persistence::pending_task_count(&conn, &config.source_id, generation)
-            .unwrap_or(0);
-        // A persisted frontier (spilled tasks with their cursors) is pulled
-        // first.  If it is empty, the tasks that were in the in-memory queue
-        // are rebuilt from the staged listings (a crash loses the queue, not
-        // the staged pages) — without copying or rotating anything.
-        resume_partial = pending_count > 0;
-        if pending_count == 0 {
-            let mut staged_paths: HashSet<String> = HashSet::new();
-            let mut staged_entries: Vec<String> = Vec::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT logical_path,entries_json FROM remote_scan_listing_stage
-                 WHERE source_id=?1 AND generation=?2",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![&config.source_id, generation], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                }) {
-                    for (path, json) in rows.flatten() {
-                        staged_paths.insert(normalize_path(&path));
-                        staged_entries.push(json);
-                    }
-                }
-            }
-            let mut queued: HashSet<String> = HashSet::new();
-            for json in staged_entries {
-                if let Ok(entries) = serde_json::from_str::<Vec<RemoteEntry>>(&json) {
-                    for entry in entries {
-                        if !entry.is_dir {
-                            continue;
-                        }
-                        let child = normalize_path(&entry.logical_path);
-                        if staged_paths.contains(&child) || !queued.insert(child.clone()) {
-                            continue;
-                        }
-                        resume_tasks.push(
-                            ScanDirectoryTask::new(&config.source_id, child, generation)
-                                .with_session_epoch(session_epoch.clone()),
-                        );
-                    }
-                }
-            }
-            resume_partial = !resume_tasks.is_empty();
-        }
+        resume_tasks = persistence::rebuild_resume_frontier_on(
+            &conn,
+            &config.source_id,
+            generation,
+            &session_epoch,
+            &configured_root,
+            &mode,
+            force_recheck,
+        )
+        .map_err(|_| "scan resume unavailable".to_string())?;
+        resume_partial = true;
     } else if new_logical_scan {
         if let Some(old_gen) = old_generation {
-            let staged_count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2",
-                    params![&config.source_id, old_gen],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
-            if staged_count > 0 {
-                let tx = conn
-                    .unchecked_transaction()
-                    .map_err(|_| "scan resume unavailable".to_string())?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO remote_scan_listing_stage
-                     (source_id,generation,logical_path,content_fingerprint,asset_kind,entries_json,incremental,session_epoch,directory_complete)
-                     SELECT source_id,?3,logical_path,content_fingerprint,asset_kind,entries_json,0,?4,directory_complete
-                       FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2",
-                    params![&config.source_id, old_gen, generation, &session_epoch],
-                )
-                .map_err(|_| "scan resume unavailable".to_string())?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO remote_cover_stage
-                     (source_id,generation,book_key,dependency_path,dependency_fingerprint,profile,session_epoch)
-                     SELECT source_id,?3,book_key,dependency_path,dependency_fingerprint,profile,?4
-                       FROM remote_cover_stage WHERE source_id=?1 AND generation=?2",
-                    params![&config.source_id, old_gen, generation, &session_epoch],
+            // Copy only COMPLETE staged rows + previews to the new logical
+            // scan and always discard old uncommitted progress/pages/pending
+            // (also when no complete stage existed).
+            let copied = persistence::copy_completed_generation_on(
+                &conn,
+                &config.source_id,
+                old_gen,
+                generation,
+                &session_epoch,
+            )
+            .map_err(|_| "scan resume unavailable".to_string())?;
+            if copied {
+                resume_tasks = persistence::rebuild_resume_frontier_on(
+                    &conn,
+                    &config.source_id,
+                    generation,
+                    &session_epoch,
+                    &configured_root,
+                    &mode,
+                    force_recheck,
                 )
                 .map_err(|_| "scan resume unavailable".to_string())?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO remote_scan_pending
-                     (source_id,generation,logical_path,incremental,force_recheck,session_epoch,cursor,resumed_pages)
-                     SELECT source_id,?3,logical_path,incremental,force_recheck,?4,cursor,resumed_pages
-                       FROM remote_scan_pending WHERE source_id=?1 AND generation=?2",
-                    params![&config.source_id, old_gen, generation, &session_epoch],
-                )
-                .map_err(|_| "scan resume unavailable".to_string())?;
-                let mut staged_paths: HashSet<String> = HashSet::new();
-                let mut staged_entries: Vec<(String, String)> = Vec::new();
-                {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT logical_path,entries_json FROM remote_scan_listing_stage
-                             WHERE source_id=?1 AND generation=?2",
-                        )
-                        .map_err(|_| "scan resume unavailable".to_string())?;
-                    let rows = stmt
-                        .query_map(params![&config.source_id, old_gen], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        })
-                        .map_err(|_| "scan resume unavailable".to_string())?;
-                    for row in rows.flatten() {
-                        staged_paths.insert(normalize_path(&row.0));
-                        staged_entries.push(row);
-                    }
-                }
-                let mut pending_tasks: Vec<String> = Vec::new();
-                {
-                    let mut stmt = tx
-                        .prepare(
-                            "SELECT logical_path FROM remote_scan_pending
-                             WHERE source_id=?1 AND generation=?2",
-                        )
-                        .map_err(|_| "scan resume unavailable".to_string())?;
-                    let rows = stmt
-                        .query_map(params![&config.source_id, old_gen], |row| {
-                            row.get::<_, String>(0)
-                        })
-                        .map_err(|_| "scan resume unavailable".to_string())?;
-                    for row in rows.flatten() {
-                        pending_tasks.push(normalize_path(&row));
-                    }
-                }
-                tx.commit()
-                    .map_err(|_| "scan resume unavailable".to_string())?;
-                let mut queued: HashSet<String> = HashSet::new();
-                for path in pending_tasks {
-                    if staged_paths.contains(&path) || !queued.insert(path.clone()) {
-                        continue;
-                    }
-                    resume_tasks.push(
-                        ScanDirectoryTask::new(&config.source_id, path, generation)
-                            .with_session_epoch(session_epoch.clone()),
-                    );
-                }
-                for (_, json) in staged_entries {
-                    if let Ok(entries) = serde_json::from_str::<Vec<RemoteEntry>>(&json) {
-                        for entry in entries {
-                            if !entry.is_dir {
-                                continue;
-                            }
-                            let child = normalize_path(&entry.logical_path);
-                            if staged_paths.contains(&child) || !queued.insert(child.clone()) {
-                                continue;
-                            }
-                            resume_tasks.push(
-                                ScanDirectoryTask::new(&config.source_id, child, generation)
-                                    .with_session_epoch(session_epoch.clone()),
-                            );
-                        }
-                    }
-                }
                 resume_partial = true;
             }
         }
@@ -3843,13 +3758,12 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             RetryPolicy::default(),
             token.clone(),
         );
-        if snapshot_continue && !resume_partial {
-            // In-memory queue lost in the crash; the staged listings rebuild
-            // it below without touching page data.  Spilled tasks are pulled
-            // straight from the pending table (epoch already re-tagged).
-        }
-        if snapshot_continue && resume_partial {
+        if resume_partial {
+            // Same logical scan or copied new generation: bind the epoch and
+            // activate the durable frontier even when the rebuilt task list
+            // is empty (pending rows are then claimed directly).
             engine.mark_resumed_epoch(&session_epoch);
+            engine.activate_frontier(job.config.source_id.clone(), generation);
         }
         let initial = ScanDirectoryTask::new(&job.config.source_id, root, generation)
             .with_session_epoch(session_epoch.clone());
@@ -4001,21 +3915,28 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
                 persistence::set_scan_run_state_fenced(&conn, &job.config.source_id, generation, &session_epoch, "SCANNING", None, 0, false).ok());
             if saved.is_none() { outcome = Err(RemoteScanError::Io("scan_state_failed".into())); break; }
             pass_retry_hint = None;
+            // The adapter is consumed by the first engine; create a new one
+            // per pass from the same runtime session, re-registering durable
+            // routes so opaque providers can still resolve nested directories.
+            let pass_adapter = match remote_provider_adapter_with_root(
+                &job.config.source_type,
+                job.config.session,
+                &job.config.root_path,
+                &provider_root_for_scan,
+            ) {
+                Ok(adapter) => adapter,
+                Err(_) => {
+                    outcome = Err(RemoteScanError::Unauthorized);
+                    break;
+                }
+            };
+            if let Ok(conn) = db::get().lock() {
+                register_persisted_adapter_routes(&conn, pass_adapter.as_ref(), &job.config.source_id);
+            }
+            let pass_root = initial_scan_path(&job.config.root_path);
+            pass_adapter.register_path(&pass_root, &provider_root_for_scan);
             let engine = RemoteScanEngine::from_dyn(
-                // The adapter is consumed by the first engine; create a new
-                // one per pass from the same runtime session.
-                match remote_provider_adapter_with_root(
-                    &job.config.source_type,
-                    job.config.session,
-                    &job.config.root_path,
-                    &provider_root_for_scan,
-                ) {
-                    Ok(adapter) => adapter,
-                    Err(_) => {
-                        outcome = Err(RemoteScanError::Unauthorized);
-                        break;
-                    }
-                },
+                pass_adapter,
                 Arc::clone(&sink),
                 1024,
                 4096,
@@ -4023,6 +3944,7 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
                 token.clone(),
             );
             engine.mark_resumed_epoch(&session_epoch);
+            engine.activate_frontier(job.config.source_id.clone(), generation);
             let mut pass_ok = true;
             while pass_ok {
                 match engine.run_next() {
@@ -4050,68 +3972,7 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
         if outcome.is_ok() && token.is_cancelled() {
             outcome = Err(RemoteScanError::Cancelled);
         }
-        // The control lock serializes terminal commit with pause/cancel.  A
-        // stop operation holding it already owns the visible terminal state.
-        let _control = match job.control.try_lock() {
-            Ok(guard) => guard,
-            Err(_) => return,
-        };
-        if token.is_cancelled() { return; }
-        let source_id = job.config.source_id.clone();
-        let forced_partial = match &outcome {
-            Ok(()) => None,
-            Err(error) if !matches!(error, RemoteScanError::Io(_))
-                && crate::remote_scan::engine::classify_directory_failure(error)
-                    == crate::remote_scan::engine::DirectoryFailureClass::Permanent => Some(error_code(error)),
-            Err(error) => {
-                let code = error_code(error);
-                if let Ok(conn) = db::get().lock() {
-                    let _ = persistence::record_interrupted_fenced(&conn, &source_id, generation, &session_epoch, code);
-                }
-                let mut status = job.status.lock().unwrap();
-                status.status = "degraded".into();
-                status.error_code = Some(code.into());
-                return;
-            }
-        };
-        let cover_paused = !current_cover_fetch_enabled();
-        let result = match db::get().lock() {
-            Ok(conn) => persistence::finalize_scan_fenced(
-                &conn, &source_id, generation, &session_epoch,
-                &job.config.root_path, &job.config.mode, forced_partial,
-                if cover_paused { Some("coverFetchPaused") } else { None },
-            ),
-            Err(_) => Err(rusqlite::Error::InvalidQuery),
-        };
-        match result {
-            Ok(partial) => {
-                let mut status = job.status.lock().unwrap();
-                refresh_cover_progress(&mut status, generation);
-                status.processed = 0;
-                if partial {
-                    status.status = "degraded".into();
-                    status.error_code = Some(forced_partial.unwrap_or("partialDirectories").into());
-                } else {
-                    status.status = "complete".into();
-                    status.last_success_at = Some(db::now_ms());
-                    status.error_code = if cover_paused { Some("coverFetchPaused".into()) } else { None };
-                    reconcile_completed_scan(&status);
-                }
-                drop(status);
-                wake_remote_cover_worker(source_id, job.config.session);
-            }
-            Err(_) => {
-                // Preserve stage/frontier. If storage is writable, record a
-                // fenced interrupted state; a write failure stays observable
-                // only in memory and is recovered as interrupted on restart.
-                if let Ok(conn) = db::get().lock() {
-                    let _ = persistence::record_interrupted_fenced(&conn, &source_id, generation, &session_epoch, "scanStorage");
-                }
-                let mut status = job.status.lock().unwrap();
-                status.status = "degraded".into();
-                status.error_code = Some("scanStorage".into());
-            }
-        }
+        finalize_worker_outcome(&job, generation, &session_epoch, outcome);
 
     });
     Ok(response)
@@ -4556,12 +4417,59 @@ pub fn remote_scan_resume(source_id: String) -> std::result::Result<(), String> 
 }
 
 pub fn remote_scan_cancel(source_id: String) -> std::result::Result<(), String> {
-    let job = jobs()
-        .lock()
-        .unwrap()
-        .get(&source_id)
-        .cloned()
-        .ok_or_else(|| "scan job not found".to_string())?;
+    let existing_job = {
+        let map = jobs().lock().unwrap();
+        map.get(&source_id).cloned()
+    };
+    let Some(job) = existing_job else {
+        // After an app restart (or after the worker exited on a recoverable
+        // pause) the in-memory job map is empty, but a paused/interrupted
+        // logical scan can still be cancelled and cleaned up from durable
+        // state. Reconstruct the minimal job snapshot for persist_stop.
+        let derived: Option<(String, String, i64, u64)> = {
+            let conn = db::get().lock().map_err(|_| "scan state unavailable".to_string())?;
+            conn.query_row(
+                "SELECT s.type, COALESCE(NULLIF(s.path,''),'/'), st.generation, e.session_token
+                   FROM remote_scan_state st
+                   JOIN book_sources s ON s.id=st.source_id AND s.deleted=0
+                   JOIN remote_scan_epoch e ON e.source_id=st.source_id AND e.generation=st.generation
+                  WHERE st.source_id=?1
+                    AND lower(st.status) IN ('running','paused','interrupted','waiting_retry','waitingretry')
+                  ORDER BY e.session_token DESC LIMIT 1",
+                [&source_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)?.max(0) as u64)),
+            )
+            .optional()
+            .map_err(|_| "scan state unavailable".to_string())?
+        };
+        let Some((source_type, root_path, generation, session)) = derived else {
+            return Err("scan job not found".into());
+        };
+        let status = RemoteScanStatusDto {
+            source_id: source_id.clone(), status: "paused".into(), mode: "full".into(), generation,
+            checkpoint: None, last_success_at: None, error_code: Some("cancelled".into()),
+            processed: 0, total: 0, listing_phase: "pending".into(), directories_checked: 0,
+            discovered_books: 0, discovery_complete: false, ready_books: 0, active_books: 0,
+            pending_books: 0, retry_books: 0, blocked_books: 0, unsupported_books: 0,
+            failed_books: 0, available_books: 0, waiting_books: 0, other_books: 0,
+            view_revision: 0, source_state: String::new(), retry_not_before: None,
+            failed_directories: 0, waiting_directories: 0,
+        };
+        let job = Arc::new(ScanJob {
+            job_id: format!("persisted-cancel-{source_id}"),
+            config: StartConfig {
+                source_type, source_id: source_id.clone(), session, root_path,
+                mode: "full".into(), initial_listing_json: None, force_recheck: false,
+            },
+            status: Mutex::new(status),
+            token: CancellationToken::new(),
+            completion: Arc::new(ScanCompletion::default()),
+            control: Mutex::new(()),
+        });
+        persist_stop(&job, "cancelled")?;
+        jobs().lock().unwrap().remove(&source_id);
+        return Ok(());
+    };
     let _control = job
         .control
         .try_lock()
@@ -7150,5 +7058,673 @@ mod provider_failure_code_tests {
             provider_failure_code("https://secret.example/x?token=abc failed"),
             "provider:other"
         );
+    }
+}
+
+#[cfg(test)]
+mod p2_stop_contract_tests {
+    use super::*;
+
+    fn p2_status(source: &str) -> RemoteScanStatusDto {
+        RemoteScanStatusDto {
+            source_id: source.into(), status: "running".into(), mode: "full".into(), generation: 1,
+            checkpoint: None, last_success_at: None, error_code: None, processed: 0, total: 0,
+            listing_phase: "pending".into(), directories_checked: 0, discovered_books: 0, discovery_complete: false,
+            ready_books: 0, active_books: 0, pending_books: 0, retry_books: 0, blocked_books: 0,
+            unsupported_books: 0, failed_books: 0, available_books: 0, waiting_books: 0, other_books: 0,
+            view_revision: 0, source_state: String::new(), retry_not_before: None,
+            failed_directories: 0, waiting_directories: 0,
+        }
+    }
+
+    fn p2_job(source: &str, session: u64) -> Arc<ScanJob> {
+        Arc::new(ScanJob {
+            job_id: format!("{source}-job"),
+            config: StartConfig {
+                source_type: "webdav".into(), source_id: source.into(), session,
+                root_path: "/".into(), mode: "full".into(), initial_listing_json: None, force_recheck: false,
+            },
+            status: Mutex::new(p2_status(source)),
+            token: CancellationToken::new(),
+            completion: Arc::new(ScanCompletion::default()),
+            control: Mutex::new(()),
+        })
+    }
+
+    fn seed_partial_scan(ns: &str, session: u64) -> (String, String) {
+        let source = format!("{ns}-source");
+        let conn = db::get().lock().unwrap();
+        conn.execute(
+            "INSERT INTO book_sources(id,type,name,path,fingerprint) VALUES(?1,'webdav','fixture','/',?2)",
+            params![source, format!("{ns}-fp")],
+        ).unwrap();
+        let epoch = persistence::bind_scan_epoch(&conn, &source, 1, "/", session).unwrap();
+        conn.execute("INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'Running','Snapshot',1)", [&source]).unwrap();
+        conn.execute("INSERT INTO remote_scan_config(source_id,source_type,root_path,mode,generation,status,updated_at) VALUES(?1,'webdav','/','full',1,'running',1)", [&source]).unwrap();
+        persistence::set_scan_run_state_on(&conn, &source, 1, "SCANNING", None, 0, false).unwrap();
+        let entry = crate::remote_scan::model::RemoteEntry {
+            name: "a.cbz".into(), logical_path: "/a.cbz".into(), provider_path: Some("fid-a".into()),
+            is_dir: false, size: Some(3), mtime: None,
+            asset_kind: crate::remote_scan::model::RemoteAssetKind::ArchiveFile,
+        };
+        persistence::commit_listing_page_fenced(
+            &conn, &source, "/", &[entry], 1, &epoch, "pfp", Some("cursor-next"),
+            &crate::remote_scan::model::RemoteAssetKind::ContainerDir,
+            false, false, false, false, false, false,
+        ).unwrap();
+        let pending = ScanDirectoryTask::new(&source, "/later", 1)
+            .with_session_epoch(epoch.clone()).with_cursor(Some("later-cursor".into()), 2);
+        persistence::store_pending_task(&conn, &pending).unwrap();
+        let cover = CoverTask {
+            source_id: source.clone(), logical_path: "/a.cbz".into(), fingerprint: "rev-a".into(),
+            profile: "default".into(), generation: 1, session_epoch: epoch.clone(), queue_order: 0,
+        };
+        persistence::stage_cover_task(&conn, 1, "webdav|source|/a.cbz", &cover).unwrap();
+        let job_key = crate::remote_scan::cover_model::CoverJobKey {
+            source_id: source.clone(),
+            asset_id: crate::db::library_index_id(&format!("{ns}-fp"), "/a.cbz"),
+            content_revision: "rev-a".into(),
+            selection_revision: "default".into(),
+            profile: "cancelled-job-fixture".into(),
+        };
+        crate::remote_scan::cover_store::upsert_job_on(
+            &conn, &job_key,
+            crate::remote_scan::cover_model::CoverJobState::Pending,
+            "background", 0, 1, &epoch, crate::db::now_ms(),
+            CoverJobUpsertCause::Demand,
+        ).unwrap();
+        (source, epoch)
+    }
+
+    #[test]
+    fn cancel_stop_atomically_discards_uncommitted_generation_state() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("p2-stop-cancel");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let (source, _epoch) = seed_partial_scan(&ns, 7);
+        let job = p2_job(&source, 7);
+        persist_stop(&job, "cancelled").expect("cancel stop commits");
+        let conn = db::get().lock().unwrap();
+        let state: (String, String, String, String) = conn.query_row(
+            "SELECT (SELECT status FROM remote_scan_state WHERE source_id=?1),
+                    (SELECT error_code FROM remote_scan_state WHERE source_id=?1),
+                    (SELECT state FROM remote_scan_run WHERE source_id=?1),
+                    (SELECT status FROM remote_scan_config WHERE source_id=?1)",
+            [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(state, ("Failed".into(), "cancelled".into(), "CANCELLED".into(), "cancelled".into()));
+        let leftovers: (i64,i64,i64,i64,i64,i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM remote_scan_listing_pages WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_dir_progress WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_listing_stage WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_pending WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_cover_stage WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_preview WHERE source_id=?1)",
+            [&source], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+        ).unwrap();
+        assert_eq!(leftovers, (0,0,0,0,0,0), "cancel must discard all uncommitted staging/preview/work");
+        let cancelled_jobs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM remote_cover_job WHERE source_id=?1 AND state='cancelled'",
+            [&source], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(cancelled_jobs, 1, "queued preview cover jobs of the cancelled generation are cancelled");
+        drop(conn);
+        // Already terminal: a stale/duplicate stop cannot mutate a newer state.
+        assert!(persist_stop(&job, "cancelled").is_err());
+    }
+
+    #[test]
+    fn pause_stop_keeps_progress_and_resume_continues_from_durable_cursor() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("p2-stop-pause");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let (source, _epoch1) = seed_partial_scan(&ns, 7);
+        let job = p2_job(&source, 7);
+        persist_stop(&job, "paused").expect("pause stop commits");
+        let conn = db::get().lock().unwrap();
+        let state: (String, String, String) = conn.query_row(
+            "SELECT (SELECT status FROM remote_scan_state WHERE source_id=?1),
+                    (SELECT state FROM remote_scan_run WHERE source_id=?1),
+                    (SELECT status FROM remote_scan_config WHERE source_id=?1)",
+            [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(state, ("paused".into(), "PAUSED".into(), "paused".into()));
+        let kept: (i64,i64,i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM remote_scan_dir_progress WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_listing_pages WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_preview WHERE source_id=?1)",
+            [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(kept, (1,1,1), "pause keeps durable progress/preview");
+        // Same logical scan rotation + rebind + frontier rebuild continues mid-directory.
+        let epoch2 = persistence::advance_logical_scan_on(&conn, &source, 1, "/", 8).unwrap().unwrap();
+        persistence::rebind_resumed_epoch_on(&conn, &source, 1, &epoch2).unwrap();
+        let tasks = persistence::rebuild_resume_frontier_on(&conn, &source, 1, &epoch2, "/", "full", false).unwrap();
+        let root = tasks.iter().find(|t| t.logical_path == "/").expect("root progress resumes");
+        assert_eq!(root.cursor.as_deref(), Some("cursor-next"));
+        assert_eq!(root.resumed_pages, 1);
+        assert!(!tasks.iter().any(|t| t.logical_path == "/later"), "pending rows are claimed from the durable queue, not seeded twice");
+        let later = persistence::take_pending_task_for_session(&conn, &source, 1, 8).unwrap().expect("pending task is claimable in the new epoch");
+        assert_eq!(later.logical_path, "/later");
+        assert_eq!(later.cursor.as_deref(), Some("later-cursor"));
+        assert_eq!(later.resumed_pages, 2);
+    }
+
+    #[test]
+    fn paused_scan_can_be_cancelled_after_worker_restart_and_is_cleaned() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("p2-pause-cancel");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let (source, _epoch) = seed_partial_scan(&ns, 7);
+        let job = p2_job(&source, 7);
+        persist_stop(&job, "paused").expect("pause stop commits");
+        // Simulate app restart: no live worker/job entry remains.
+        drop(job);
+        jobs().lock().unwrap().remove(&source);
+        remote_scan_cancel(source.clone()).expect("paused persisted scan can be cancelled");
+        let conn = db::get().lock().unwrap();
+        let state: (String, String, String, String) = conn.query_row(
+            "SELECT (SELECT status FROM remote_scan_state WHERE source_id=?1),
+                    (SELECT error_code FROM remote_scan_state WHERE source_id=?1),
+                    (SELECT state FROM remote_scan_run WHERE source_id=?1),
+                    (SELECT status FROM remote_scan_config WHERE source_id=?1)",
+            [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(state, ("Failed".into(), "cancelled".into(), "CANCELLED".into(), "cancelled".into()));
+        let leftovers: (i64,i64,i64,i64,i64,i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM remote_scan_listing_pages WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_dir_progress WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_listing_stage WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_pending WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_cover_stage WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_preview WHERE source_id=?1)",
+            [&source], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
+        ).unwrap();
+        assert_eq!(leftovers, (0,0,0,0,0,0));
+        let cancelled_jobs: i64 = conn.query_row("SELECT COUNT(*) FROM remote_cover_job WHERE source_id=?1 AND state='cancelled'", [&source], |r| r.get(0)).unwrap();
+        assert_eq!(cancelled_jobs, 1);
+    }
+
+    struct PagedFailureAdapter {
+        pages: Mutex<std::collections::VecDeque<Result<(Vec<crate::remote_scan::model::RemoteEntry>, Option<String>), crate::remote_scan::adapter::RemoteScanError>>>,
+    }
+    impl crate::remote_scan::adapter::RemoteProviderAdapter for PagedFailureAdapter {
+        fn list(&self, _path: &str, _cursor: Option<&str>) -> Result<(Vec<crate::remote_scan::model::RemoteEntry>, Option<String>), crate::remote_scan::adapter::RemoteScanError> {
+            self.pages.lock().unwrap().pop_front().expect("configured page")
+        }
+        fn read_range(&self, _path: &str, _offset: u64, _length: u64) -> Result<Vec<u8>, crate::remote_scan::adapter::RemoteScanError> {
+            Err(crate::remote_scan::adapter::RemoteScanError::Unsupported)
+        }
+        fn read_file_limited(&self, _path: &str, _max_bytes: u64) -> Result<Vec<u8>, crate::remote_scan::adapter::RemoteScanError> {
+            Err(crate::remote_scan::adapter::RemoteScanError::Unsupported)
+        }
+        fn normalize_path(&self, path: &str) -> String { normalize_path(path) }
+        fn capabilities(&self, _path: &str, _fingerprint: &str) -> Result<crate::remote_scan::adapter::RemoteCapabilities, crate::remote_scan::adapter::RemoteScanError> {
+            Ok(crate::remote_scan::adapter::RemoteCapabilities::default())
+        }
+    }
+
+    #[test]
+    fn permanent_failure_after_partial_pages_clears_progress_and_finalizes_partial() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("p2-partial-permanent-fail");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-source");
+        let epoch;
+        {
+            let conn = db::get().lock().unwrap();
+            conn.execute(
+                "INSERT INTO book_sources(id,type,name,path,fingerprint) VALUES(?1,'webdav','fixture','/',?2)",
+                params![&source, format!("{ns}-fp")],
+            ).unwrap();
+            epoch = persistence::bind_scan_epoch(&conn, &source, 1, "/", 7).unwrap();
+            conn.execute("INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'Running','Snapshot',1)", [&source]).unwrap();
+            conn.execute("INSERT INTO remote_scan_config(source_id,source_type,root_path,mode,generation,status,updated_at) VALUES(?1,'webdav','/','full',1,'running',1)", [&source]).unwrap();
+            persistence::set_scan_run_state_on(&conn, &source, 1, "SCANNING", None, 0, false).unwrap();
+        }
+        let first_page = crate::remote_scan::model::RemoteEntry {
+            name: "a.cbz".into(), logical_path: "/a.cbz".into(), provider_path: None,
+            is_dir: false, size: Some(1), mtime: None,
+            asset_kind: crate::remote_scan::model::RemoteAssetKind::ArchiveFile,
+        };
+        let adapter = Arc::new(PagedFailureAdapter {
+            pages: Mutex::new(std::collections::VecDeque::from([
+                Ok((vec![first_page], Some("cursor-2".into()))),
+                Err(crate::remote_scan::adapter::RemoteScanError::Forbidden),
+            ])),
+        });
+        let sink_impl = Arc::new(SqliteScanSink::new(7, false).with_source(&source));
+        let sink: Arc<dyn crate::remote_scan::engine::ScanCommitSink> = sink_impl.clone();
+        let engine = crate::remote_scan::engine::RemoteScanEngine::from_dyn(
+            adapter, sink, 8, 8, crate::remote_scan::engine::RetryPolicy::default(), CancellationToken::new(),
+        );
+        engine.enqueue_directory(ScanDirectoryTask::new(&source, "/", 1).with_session_epoch(epoch.clone())).unwrap();
+        let mut steps = 0;
+        while engine.run_next().unwrap() {
+            steps += 1;
+            assert!(steps < 10, "failed directory must not loop forever");
+        }
+        let conn = db::get().lock().unwrap();
+        let leftovers: (i64, i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM remote_scan_listing_pages WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_dir_progress WHERE source_id=?1),
+                    (SELECT COUNT(*) FROM remote_scan_preview WHERE source_id=?1)",
+            [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(leftovers, (0, 0, 0), "permanent failure must clear partial pages/progress/preview of that directory");
+        let failed: i64 = conn.query_row("SELECT COUNT(*) FROM remote_scan_dir_task WHERE source_id=?1 AND state='failed'", [&source], |r| r.get(0)).unwrap();
+        assert_eq!(failed, 1);
+        let resume_tasks = persistence::rebuild_resume_frontier_on(&conn, &source, 1, &epoch, "/", "full", false).unwrap();
+        assert!(resume_tasks.is_empty(), "permanently failed directory must not be re-enqueued on resume: {resume_tasks:?}");
+        let partial = persistence::finalize_scan_fenced(&conn, &source, 1, &epoch, "/", "full", None, None)
+            .expect("permanent directory failure after partial pages must reach PARTIAL, not storage error");
+        assert!(partial, "conclusion must be PARTIAL");
+        let terminal: (String, String, String) = conn.query_row(
+            "SELECT (SELECT status FROM remote_scan_state WHERE source_id=?1),
+                    (SELECT state FROM remote_scan_run WHERE source_id=?1),
+                    (SELECT error_code FROM remote_scan_state WHERE source_id=?1)",
+            [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(terminal, ("Failed".into(), "PARTIAL".into(), "partialDirectories".into()));
+    }
+
+    struct OpaqueMappingAdapter {
+        requests: Mutex<Vec<String>>,
+        path_ids: Mutex<std::collections::HashMap<String, String>>,
+    }
+    impl OpaqueMappingAdapter {
+        fn new() -> Self { Self { requests: Mutex::new(Vec::new()), path_ids: Mutex::new(std::collections::HashMap::new()) } }
+    }
+    impl crate::remote_scan::adapter::RemoteProviderAdapter for OpaqueMappingAdapter {
+        fn list(&self, path: &str, cursor: Option<&str>) -> Result<(Vec<crate::remote_scan::model::RemoteEntry>, Option<String>), crate::remote_scan::adapter::RemoteScanError> {
+            self.list_page(path, cursor)
+        }
+        fn list_page(&self, path: &str, _cursor: Option<&str>) -> Result<(Vec<crate::remote_scan::model::RemoteEntry>, Option<String>), crate::remote_scan::adapter::RemoteScanError> {
+            self.requests.lock().unwrap().push(path.to_string());
+            match path {
+                "/0" => {
+                    self.path_ids.lock().unwrap().insert("/0/sub".into(), "fid-sub".into());
+                    Ok((vec![crate::remote_scan::model::RemoteEntry {
+                        name: "sub".into(), logical_path: "/0/sub".into(), provider_path: Some("fid-sub".into()),
+                        is_dir: true, size: None, mtime: None,
+                        asset_kind: crate::remote_scan::model::RemoteAssetKind::PlainDir,
+                    }], None))
+                }
+                "/0/sub" => {
+                    if self.path_ids.lock().unwrap().get(path).map(String::as_str) != Some("fid-sub") {
+                        return Err(crate::remote_scan::adapter::RemoteScanError::MalformedResponse("opaque_path_not_registered".into()));
+                    }
+                    Ok((vec![crate::remote_scan::model::RemoteEntry {
+                        name: "book.txt".into(), logical_path: "/0/sub/book.txt".into(), provider_path: Some("fid-book".into()),
+                        is_dir: false, size: Some(9), mtime: None,
+                        asset_kind: crate::remote_scan::model::RemoteAssetKind::PlainDir,
+                    }], None))
+                }
+                _ => Err(crate::remote_scan::adapter::RemoteScanError::MalformedResponse("unexpected_opaque_path".into())),
+            }
+        }
+        fn supports_list_pages(&self) -> bool { true }
+        fn read_range(&self, _path: &str, _offset: u64, _length: u64) -> Result<Vec<u8>, crate::remote_scan::adapter::RemoteScanError> {
+            Err(crate::remote_scan::adapter::RemoteScanError::Unsupported)
+        }
+        fn read_file_limited(&self, _path: &str, _max_bytes: u64) -> Result<Vec<u8>, crate::remote_scan::adapter::RemoteScanError> {
+            Err(crate::remote_scan::adapter::RemoteScanError::Unsupported)
+        }
+        fn normalize_path(&self, path: &str) -> String { normalize_path(path) }
+        fn register_path(&self, logical_path: &str, provider_path: &str) {
+            self.path_ids.lock().unwrap().insert(normalize_path(logical_path), provider_path.to_string());
+        }
+        fn capabilities(&self, _path: &str, _fingerprint: &str) -> Result<crate::remote_scan::adapter::RemoteCapabilities, crate::remote_scan::adapter::RemoteScanError> {
+            Ok(crate::remote_scan::adapter::RemoteCapabilities::default())
+        }
+    }
+
+    #[test]
+    fn opaque_nested_directory_keeps_logical_hierarchy_across_worker_rebuild() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("p2-opaque-route");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-source");
+        let epoch;
+        {
+            let conn = db::get().lock().unwrap();
+            conn.execute(
+                "INSERT INTO book_sources(id,type,name,path,root_id,fingerprint) VALUES(?1,'quark','fixture','/0','0',?2)",
+                params![&source, format!("{ns}-fp")],
+            ).unwrap();
+            epoch = persistence::bind_scan_epoch(&conn, &source, 1, "/0", 7).unwrap();
+            conn.execute("INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'Running','Snapshot',1)", [&source]).unwrap();
+            conn.execute("INSERT INTO remote_scan_config(source_id,source_type,root_path,mode,generation,status,updated_at) VALUES(?1,'quark','/0','full',1,'running',1)", [&source]).unwrap();
+            persistence::set_scan_run_state_on(&conn, &source, 1, "SCANNING", None, 0, false).unwrap();
+        }
+        // First worker only finishes root, then is dropped (simulated crash).
+        let adapter1 = Arc::new(OpaqueMappingAdapter::new());
+        let sink1_impl = Arc::new(SqliteScanSink::new(7, false).with_source(&source));
+        let sink1: Arc<dyn crate::remote_scan::engine::ScanCommitSink> = sink1_impl.clone();
+        let engine1 = crate::remote_scan::engine::RemoteScanEngine::from_dyn(
+            adapter1.clone(), sink1, 8, 8, crate::remote_scan::engine::RetryPolicy::default(), CancellationToken::new(),
+        );
+        engine1.enqueue_directory(ScanDirectoryTask::new(&source, "/0", 1).with_session_epoch(epoch.clone())).unwrap();
+        assert!(engine1.run_next().unwrap());
+        assert_eq!(adapter1.requests.lock().unwrap().as_slice(), &["/0".to_string()]);
+        drop(engine1);
+        drop(adapter1);
+
+        let (tasks, adapter2) = {
+            let conn = db::get().lock().unwrap();
+            let tasks = persistence::rebuild_resume_frontier_on(&conn, &source, 1, &epoch, "/0", "full", false).unwrap();
+            let adapter2 = Arc::new(OpaqueMappingAdapter::new());
+            register_persisted_adapter_routes(&conn, adapter2.as_ref(), &source);
+            crate::remote_scan::adapter::RemoteProviderAdapter::register_path(adapter2.as_ref(), "/0", "0");
+            (tasks, adapter2)
+        };
+        assert_eq!(tasks.iter().map(|t| t.logical_path.as_str()).collect::<Vec<_>>(), vec!["/0/sub"]);
+        let sink2_impl = Arc::new(SqliteScanSink::new(7, false).with_source(&source));
+        let sink2: Arc<dyn crate::remote_scan::engine::ScanCommitSink> = sink2_impl.clone();
+        let engine2 = crate::remote_scan::engine::RemoteScanEngine::from_dyn(
+            adapter2.clone(), sink2, 8, 8, crate::remote_scan::engine::RetryPolicy::default(), CancellationToken::new(),
+        );
+        engine2.mark_resumed_epoch(&epoch);
+        engine2.activate_frontier(source.clone(), 1);
+        engine2.seed_resume_tasks(tasks);
+        let mut steps = 0;
+        while engine2.run_next().unwrap() {
+            steps += 1;
+            assert!(steps < 10);
+        }
+        assert_eq!(adapter2.requests.lock().unwrap().as_slice(), &["/0/sub".to_string()], "adapter must receive the logical parent path, not fid-sub");
+        let conn = db::get().lock().unwrap();
+        let sub_json: String = conn.query_row(
+            "SELECT entries_json FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=1 AND logical_path='/0/sub' AND directory_complete=1",
+            [&source], |r| r.get(0),
+        ).unwrap();
+        let sub_entries: Vec<crate::remote_scan::model::RemoteEntry> = serde_json::from_str(&sub_json).unwrap();
+        assert_eq!(sub_entries.iter().map(|e| e.logical_path.as_str()).collect::<Vec<_>>(), vec!["/0/sub/book.txt"]);
+        let preview_parent: String = conn.query_row(
+            "SELECT parent_asset_id FROM remote_scan_preview WHERE source_id=?1 AND generation=1 AND logical_path='/0/sub/book.txt'",
+            [&source], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(preview_parent, db::library_index_id(&format!("{ns}-fp"), "/0/sub"));
+        assert!(!persistence::finalize_scan_fenced(&conn, &source, 1, &epoch, "/0", "full", None, None).unwrap());
+        let view = crate::remote_scan::catalog::directory_view_on(&conn, &source, "/0/sub", 0, 200).unwrap();
+        assert_eq!(view.entries.iter().map(|e| e.logical_path.as_str()).collect::<Vec<_>>(), vec!["/0/sub/book.txt"]);
+        assert!(view.listing_complete);
+        let terminal: String = conn.query_row("SELECT state FROM remote_scan_run WHERE source_id=?1", [&source], |r| r.get(0)).unwrap();
+        assert_eq!(terminal, "ENUMERATED");
+    }
+
+    #[test]
+    fn cancel_and_storage_errors_keep_partial_progress_for_resume() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("p2-cancel-storage-preserve");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        for (index, injected) in [
+            crate::remote_scan::adapter::RemoteScanError::Cancelled,
+            crate::remote_scan::adapter::RemoteScanError::Io("injected storage failure".into()),
+        ].into_iter().enumerate() {
+            let source = format!("{ns}-source-{index}");
+            let epoch;
+            {
+                let conn = db::get().lock().unwrap();
+                conn.execute(
+                    "INSERT INTO book_sources(id,type,name,path,fingerprint) VALUES(?1,'webdav','fixture','/',?2)",
+                    params![&source, format!("{ns}-fp-{index}")],
+                ).unwrap();
+                epoch = persistence::bind_scan_epoch(&conn, &source, 1, "/", 7).unwrap();
+                conn.execute("INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'Running','Snapshot',1)", [&source]).unwrap();
+                conn.execute("INSERT INTO remote_scan_config(source_id,source_type,root_path,mode,generation,status,updated_at) VALUES(?1,'webdav','/','full',1,'running',1)", [&source]).unwrap();
+                persistence::set_scan_run_state_on(&conn, &source, 1, "SCANNING", None, 0, false).unwrap();
+            }
+            let first_page = crate::remote_scan::model::RemoteEntry {
+                name: "a.cbz".into(), logical_path: "/a.cbz".into(), provider_path: None,
+                is_dir: false, size: Some(1), mtime: None,
+                asset_kind: crate::remote_scan::model::RemoteAssetKind::ArchiveFile,
+            };
+            let adapter = Arc::new(PagedFailureAdapter {
+                pages: Mutex::new(std::collections::VecDeque::from([
+                    Ok((vec![first_page], Some("cursor-2".into()))),
+                    Err(injected.clone()),
+                ])),
+            });
+            let sink_impl = Arc::new(SqliteScanSink::new(7, false).with_source(&source));
+            let sink: Arc<dyn crate::remote_scan::engine::ScanCommitSink> = sink_impl.clone();
+            let engine = crate::remote_scan::engine::RemoteScanEngine::from_dyn(
+                adapter, sink, 8, 8, crate::remote_scan::engine::RetryPolicy::default(), CancellationToken::new(),
+            );
+            engine.enqueue_directory(ScanDirectoryTask::new(&source, "/", 1).with_session_epoch(epoch.clone())).unwrap();
+            let error = engine.run_next().expect_err("cancellation/storage must propagate as an error");
+            assert_eq!(error, injected);
+            let conn = db::get().lock().unwrap();
+            let kept: (i64, i64, i64, i64, i64) = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM remote_scan_listing_pages WHERE source_id=?1),
+                        (SELECT COUNT(*) FROM remote_scan_dir_progress WHERE source_id=?1),
+                        (SELECT COUNT(*) FROM remote_scan_preview WHERE source_id=?1),
+                        (SELECT COUNT(*) FROM remote_scan_dir_task WHERE source_id=?1),
+                        (SELECT COUNT(*) FROM remote_scan_pending WHERE source_id=?1)",
+                [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            ).unwrap();
+            assert_eq!(kept, (1, 1, 1, 0, 0), "cancelled/storage failures must not write failed rows or delete committed progress: {injected:?}");
+            let tasks = persistence::rebuild_resume_frontier_on(&conn, &source, 1, &epoch, "/", "full", false).unwrap();
+            let root = tasks.iter().find(|t| t.logical_path == "/").expect("directory must remain resumable");
+            assert_eq!(root.cursor.as_deref(), Some("cursor-2"));
+            assert_eq!(root.resumed_pages, 1);
+            drop(conn);
+        }
+    }
+
+    #[test]
+    fn failed_directory_cleanup_escapes_like_and_bumps_view_revision() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("p2-like-escape");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-source");
+        let epoch;
+        {
+            let conn = db::get().lock().unwrap();
+            conn.execute(
+                "INSERT INTO book_sources(id,type,name,path,fingerprint) VALUES(?1,'webdav','fixture','/',?2)",
+                params![&source, format!("{ns}-fp")],
+            ).unwrap();
+            epoch = persistence::bind_scan_epoch(&conn, &source, 1, "/", 7).unwrap();
+            conn.execute("INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'Running','Snapshot',1)", [&source]).unwrap();
+            conn.execute("INSERT INTO remote_scan_config(source_id,source_type,root_path,mode,generation,status,updated_at) VALUES(?1,'webdav','/','full',1,'running',1)", [&source]).unwrap();
+            persistence::set_scan_run_state_on(&conn, &source, 1, "SCANNING", None, 0, false).unwrap();
+        }
+        let insert_preview = |conn: &rusqlite::Connection, path: &str, parent: &str| {
+            conn.execute(
+                "INSERT OR REPLACE INTO remote_scan_preview(source_id,generation,asset_id,parent_asset_id,logical_path,name,entry_type,asset_kind,source_fingerprint,session_epoch,sort_key)
+                 VALUES(?1,1,?2,?3,?4,?5,'file','ArchiveFile',?6,?7,'k')",
+                params![&source, format!("asset-{}", path.replace('/', "_")), parent, path, path.rsplit('/').next().unwrap_or(path), format!("{ns}-fp"), &epoch],
+            ).unwrap();
+        };
+        let preview_count = |conn: &rusqlite::Connection, path: &str| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM remote_scan_preview WHERE source_id=?1 AND logical_path=?2", params![&source, path], |r| r.get(0)).unwrap()
+        };
+        // R7 fresh-attempt cleanup in commit_listing_page_fenced.
+        {
+            let conn = db::get().lock().unwrap();
+            insert_preview(&conn, "/foo_bar/own.cbz", "parent-own");
+            insert_preview(&conn, "/foo/bar/sibling.cbz", "parent-sibling");
+            insert_preview(&conn, "/Foo_bar/case.cbz", "parent-case");
+            persistence::commit_listing_page_fenced(
+                &conn, &source, "/foo_bar", &[], 1, &epoch, "fresh", Some("c2"),
+                &crate::remote_scan::model::RemoteAssetKind::PlainDir, false, false, false, false, false, false,
+            ).unwrap();
+            assert_eq!(preview_count(&conn, "/foo_bar/own.cbz"), 0, "own descendant removed");
+            assert_eq!(preview_count(&conn, "/foo/bar/sibling.cbz"), 1, "underscore in /foo_bar must not wildcard-match /foo/bar");
+            assert_eq!(preview_count(&conn, "/Foo_bar/case.cbz"), 1, "case-only sibling subtree must survive");
+            // Literal percent / backslash-style metadata in a directory name.
+            insert_preview(&conn, "/pct%dir/own.cbz", "parent-pct-own");
+            insert_preview(&conn, "/pctXdir/sibling.cbz", "parent-pct-sibling");
+            persistence::commit_listing_page_fenced(
+                &conn, &source, "/pct%dir", &[], 1, &epoch, "fresh2", Some("c3"),
+                &crate::remote_scan::model::RemoteAssetKind::PlainDir, false, false, false, false, false, false,
+            ).unwrap();
+            assert_eq!(preview_count(&conn, "/pct%dir/own.cbz"), 0, "literal percent directory's own descendant removed");
+            assert_eq!(preview_count(&conn, "/pctXdir/sibling.cbz"), 1, "percent must not wildcard-match sibling");
+        }
+        // R7 materialize_preview_listing must use the same exact prefix.
+        {
+            let conn = db::get().lock().unwrap();
+            insert_preview(&conn, "/foo_bar/own.cbz", "parent-own");
+            insert_preview(&conn, "/foo/bar/sibling.cbz", "parent-sibling");
+            insert_preview(&conn, "/Foo_bar/case.cbz", "parent-case");
+            persistence::materialize_preview_listing(
+                &conn, &source, "/foo_bar", &[], 1, &epoch, "fp", crate::remote_scan::model::RemoteAssetKind::PlainDir,
+            ).unwrap();
+            assert_eq!(preview_count(&conn, "/foo_bar/own.cbz"), 0);
+            assert_eq!(preview_count(&conn, "/foo/bar/sibling.cbz"), 1);
+            assert_eq!(preview_count(&conn, "/Foo_bar/case.cbz"), 1);
+        }
+        // R7/R8 permanent failure cleanup + revision notification.
+        {
+            use crate::remote_scan::engine::ScanCommitSink as _;
+            let before;
+            {
+                let conn = db::get().lock().unwrap();
+                insert_preview(&conn, "/foo_bar/own.cbz", "parent-own");
+                insert_preview(&conn, "/foo/bar/sibling.cbz", "parent-sibling");
+                insert_preview(&conn, "/Foo_bar/case.cbz", "parent-case");
+                before = crate::remote_scan::cover_store::view_revision(&conn, &source).unwrap();
+            }
+            let sink = SqliteScanSink::new(7, false).with_source(&source);
+            let task = ScanDirectoryTask::new(&source, "/foo_bar", 1).with_session_epoch(epoch.clone());
+            crate::remote_scan::cover_revision_stream::reset_wake_decided_count();
+            sink.record_directory_failure(&task, &crate::remote_scan::adapter::RemoteScanError::Forbidden).unwrap();
+            assert_eq!(crate::remote_scan::cover_revision_stream::wake_decided_count(), 1, "cleanup that removed preview must notify once after commit");
+            let conn = db::get().lock().unwrap();
+            assert_eq!(preview_count(&conn, "/foo_bar/own.cbz"), 0);
+            assert_eq!(preview_count(&conn, "/foo/bar/sibling.cbz"), 1, "sibling subtree preview must survive");
+            assert_eq!(preview_count(&conn, "/Foo_bar/case.cbz"), 1, "case-only sibling preview must survive");
+            let after = crate::remote_scan::cover_store::view_revision(&conn, &source).unwrap();
+            assert!(after > before, "cleaning failed-directory preview must bump the view revision");
+            let failed: i64 = conn.query_row("SELECT COUNT(*) FROM remote_scan_dir_task WHERE source_id=?1 AND state='failed'", [&source], |r| r.get(0)).unwrap();
+            assert_eq!(failed, 1);
+        }
+    }
+
+    #[test]
+    fn worker_failure_decision_only_directory_scoped_errors_become_partial() {
+        use crate::remote_scan::adapter::RemoteScanError as E;
+        for error in [
+            E::Provider("request_queue_full".into()),
+            E::Unsupported,
+            E::RangeUnavailable,
+            E::Io("listing_page_commit_failed".into()),
+            E::Cancelled,
+            E::RateLimited { retry_after_ms: Some(1) },
+            E::TransientNetwork("transient".into()),
+            E::Unauthorized,
+        ] {
+            let decision = worker_failure_decision(&Err(error.clone()));
+            assert!(matches!(decision, WorkerFailureDecision::Interrupted(_)), "{error:?} must not finalize as PARTIAL: {decision:?}");
+        }
+        for error in [
+            E::DirectoryForbidden,
+            E::Forbidden,
+            E::NotFound,
+            E::MalformedResponse("bad_page".into()),
+            E::HttpStatus { stage: "list".into(), status: 500 },
+        ] {
+            let decision = worker_failure_decision(&Err(error.clone()));
+            assert_eq!(decision, WorkerFailureDecision::Partial(error_code(&error)), "directory-scoped errors keep PARTIAL: {error:?}");
+        }
+        assert_eq!(worker_failure_decision(&Ok(())), WorkerFailureDecision::Complete);
+    }
+
+    #[test]
+    fn worker_non_directory_errors_keep_progress_or_empty_root_and_resume_without_partial() {
+        let _guard = crate::test_globals::db_test_lock();
+        use crate::remote_scan::adapter::RemoteScanError as E;
+        let errors = [
+            E::Provider("request_queue_full".into()),
+            E::Unsupported,
+            E::RangeUnavailable,
+        ];
+        let mut idx = 0usize;
+        for error in errors {
+            for with_progress in [false, true] {
+                idx += 1;
+                let ns = crate::test_globals::namespace(&format!("p2-worker-recover-{idx}"));
+                let _rows = crate::test_globals::ScopedRows::new(&ns);
+                let source = format!("{ns}-source");
+                let epoch;
+                {
+                    let conn = db::get().lock().unwrap();
+                    conn.execute(
+                        "INSERT INTO book_sources(id,type,name,path,fingerprint) VALUES(?1,'webdav','fixture','/',?2)",
+                        params![&source, format!("{ns}-fp")],
+                    ).unwrap();
+                    epoch = persistence::bind_scan_epoch(&conn, &source, 1, "/", 7).unwrap();
+                    conn.execute("INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'Running','Snapshot',1)", [&source]).unwrap();
+                    conn.execute("INSERT INTO remote_scan_config(source_id,source_type,root_path,mode,generation,status,updated_at) VALUES(?1,'webdav','/','full',1,'running',1)", [&source]).unwrap();
+                    persistence::set_scan_run_state_on(&conn, &source, 1, "SCANNING", None, 0, false).unwrap();
+                    if with_progress {
+                        let entry = crate::remote_scan::model::RemoteEntry {
+                            name: "p1.cbz".into(), logical_path: "/p1.cbz".into(), provider_path: None,
+                            is_dir: false, size: Some(1), mtime: None,
+                            asset_kind: crate::remote_scan::model::RemoteAssetKind::ArchiveFile,
+                        };
+                        persistence::commit_listing_page_fenced(
+                            &conn, &source, "/", &[entry], 1, &epoch, "pf", Some("cur"),
+                            &crate::remote_scan::model::RemoteAssetKind::ArchiveFile,
+                            false, false, false, false, false, false,
+                        ).unwrap();
+                    }
+                }
+                let job = p2_job(&source, 7);
+                jobs().lock().unwrap().insert(source.clone(), Arc::clone(&job));
+                let code = error_code(&error);
+                finalize_worker_outcome(&job, 1, &epoch, Err(error.clone()));
+                {
+                    let status = job.status.lock().unwrap();
+                    assert_eq!(status.status, "degraded", "worker memory state must be degraded for {error:?}");
+                    assert_eq!(status.error_code.as_deref(), Some(code));
+                }
+                // Simulate the worker thread exiting (ScanCompletionGuard sets completion=true).
+                *job.completion.state.lock().unwrap() = Some(true);
+                let dto = remote_scan_status(source.clone()).expect("live degraded DTO");
+                assert_eq!(dto.status, "degraded");
+                assert_eq!(dto.error_code.as_deref(), Some(code));
+                assert_eq!(dto.source_state, "", "PAUSED ledger is cleared for degraded status, never shown as PARTIAL/ENUMERATED");
+                assert_eq!(dto.failed_directories, 0);
+                assert!(!dto.discovery_complete);
+                assert!(jobs().lock().unwrap().contains_key(&source), "non-retry error keeps its visible job until next start");
+                {
+                    let conn = db::get().lock().unwrap();
+                    let state: (String, String, String) = conn.query_row(
+                        "SELECT (SELECT status FROM remote_scan_state WHERE source_id=?1),
+                                (SELECT error_code FROM remote_scan_state WHERE source_id=?1),
+                                (SELECT state FROM remote_scan_run WHERE source_id=?1)",
+                        [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    ).unwrap();
+                    assert_eq!(state, ("interrupted".into(), code.into(), "PAUSED".into()));
+                    let failed: i64 = conn.query_row("SELECT COUNT(*) FROM remote_scan_dir_task WHERE source_id=?1", [&source], |r| r.get(0)).unwrap();
+                    assert_eq!(failed, 0, "{error:?} must never record a permanently failed directory");
+                    let (pages, prog, preview): (i64, i64, i64) = conn.query_row(
+                        "SELECT (SELECT COUNT(*) FROM remote_scan_listing_pages WHERE source_id=?1),
+                                (SELECT COUNT(*) FROM remote_scan_dir_progress WHERE source_id=?1),
+                                (SELECT COUNT(*) FROM remote_scan_preview WHERE source_id=?1)",
+                        [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    ).unwrap();
+                    let expected = if with_progress { 1 } else { 0 };
+                    assert_eq!((pages, prog, preview), (expected, expected, expected), "pages/progress/preview must be preserved on non-directory failure");
+                    let stage: i64 = conn.query_row("SELECT COUNT(*) FROM remote_scan_listing_stage WHERE source_id=?1", [&source], |r| r.get(0)).unwrap();
+                    assert_eq!(stage, 0, "terminal function must NOT have entered finalize/publish");
+                    assert!(persistence::finalize_scan_fenced(&conn, &source, 1, &epoch, "/", "full", None, None).is_err(), "interrupted error must not finalize as PARTIAL");
+                    let epoch2 = persistence::advance_logical_scan_on(&conn, &source, 1, "/", 8).unwrap().unwrap();
+                    persistence::rebind_resumed_epoch_on(&conn, &source, 1, &epoch2).unwrap();
+                    let tasks = persistence::rebuild_resume_frontier_on(&conn, &source, 1, &epoch2, "/", "full", false).unwrap();
+                    let root = tasks.iter().find(|t| t.logical_path == "/").expect("root must be recoverable after non-directory error");
+                    if with_progress {
+                        assert_eq!(root.cursor.as_deref(), Some("cur"));
+                        assert_eq!(root.resumed_pages, 1);
+                    } else {
+                        assert_eq!(root.cursor, None);
+                    }
+                }
+                jobs().lock().unwrap().remove(&source);
+            }
+        }
     }
 }

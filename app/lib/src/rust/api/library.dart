@@ -6,7 +6,8 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_book_query`, `cloud_has_credentials`, `local_archive_path_predicate_sql`, `normalized_library_path_sql`, `preview_readable_comic_predicate_sql`, `query_random_library_candidates`, `random_book_key_sql`, `readable_comic_candidate_predicate_sql`, `remote_preview_tables_available`, `run_book_query`, `source_status`
+// These functions are ignored because they are not marked as `pub`: `build_book_query_parts`, `build_book_query`, `cloud_has_credentials`, `local_archive_path_predicate_sql`, `normalized_library_path_sql`, `preview_readable_comic_predicate_sql`, `query_random_library_candidates`, `random_book_key_sql`, `readable_comic_candidate_predicate_sql`, `remote_preview_tables_available`, `remote_progress_table_available`, `run_book_query`, `run_book_search_page_on`, `source_status`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `BookQueryParts`
 
 /// 某书源离线索引总数（浏览模式判定：有索引 → 离线优先）。
 Future<PlatformInt64> dbSourceIndexCount({required String sourceId}) =>
@@ -60,6 +61,21 @@ Future<List<BookSearchDto>> dbSearchBooks({
   required PlatformInt64 limit,
   required PlatformInt64 offset,
 }) => RustLib.instance.api.crateApiLibraryDbSearchBooks(
+  query: query,
+  tags: tags,
+  includeRemote: includeRemote,
+  limit: limit,
+  offset: offset,
+);
+
+/// 跨设备资料库搜索分页 + 真实总数（total 与 items 使用完全相同的过滤条件）。
+Future<BookSearchPageDto> dbSearchBooksPage({
+  required String query,
+  required List<String> tags,
+  required bool includeRemote,
+  required PlatformInt64 limit,
+  required PlatformInt64 offset,
+}) => RustLib.instance.api.crateApiLibraryDbSearchBooksPage(
   query: query,
   tags: tags,
   includeRemote: includeRemote,
@@ -144,6 +160,25 @@ class BookSearchDto {
           status == other.status &&
           lastReadAt == other.lastReadAt &&
           tags == other.tags;
+}
+
+/// 跨书源搜索分页结果：total 为满足条件的真实总条数（不受 limit/offset 影响）。
+class BookSearchPageDto {
+  final List<BookSearchDto> items;
+  final PlatformInt64 total;
+
+  const BookSearchPageDto({required this.items, required this.total});
+
+  @override
+  int get hashCode => items.hashCode ^ total.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BookSearchPageDto &&
+          runtimeType == other.runtimeType &&
+          items == other.items &&
+          total == other.total;
 }
 
 /// library_index 目录条目（书源内离线浏览）。

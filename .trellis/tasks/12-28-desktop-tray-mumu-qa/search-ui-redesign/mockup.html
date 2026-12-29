@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RCH · 跨书源搜索 UI 改版示意</title>
+<style>
+  :root{
+    --page:#09080D; --screen:#121117; --surface:#1A1922; --surface2:#22212C; --surface3:#2C2A38;
+    --outline:#302E3B; --outlineStrong:#433E55; --text:#F4F1F9; --muted:#A9A3B7; --faint:#7C768B;
+    --accent:#F4C86A; --accentSoft:rgba(244,200,106,.13); --accentLine:rgba(244,200,106,.42);
+    --lav:#B7A6FF; --lavSoft:rgba(183,166,255,.14); --green:#78D9A7; --greenSoft:rgba(120,217,167,.13);
+    --pink:#FF9DB5; --pinkSoft:rgba(255,157,181,.13);
+  }
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-font-smoothing:antialiased}
+  body{
+    width:1820px;height:1160px;overflow:hidden;color:var(--text);
+    font-family:"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",sans-serif;
+    background:
+      radial-gradient(900px 420px at 12% -8%,rgba(244,200,106,.075),transparent 62%),
+      radial-gradient(900px 520px at 92% 6%,rgba(183,166,255,.085),transparent 64%),
+      var(--page);
+  }
+  .page{padding:34px 46px 28px;height:100%;display:flex;flex-direction:column}
+  header{display:flex;justify-content:space-between;align-items:center;padding:0 6px 24px}
+  .brand{display:flex;align-items:center;gap:14px}
+  .brandmark{
+    width:44px;height:44px;border-radius:14px;display:grid;place-items:center;
+    background:linear-gradient(145deg,#F7D783,#E4A845);color:#241908;font-weight:900;font-size:23px;
+    box-shadow:0 8px 24px rgba(244,200,106,.22);font-family:Georgia,serif;
+  }
+  h1{font-size:27px;font-weight:700;letter-spacing:.4px}
+  .brand p{margin-top:5px;color:var(--muted);font-size:13px;letter-spacing:.2px}
+  .meta{text-align:right;color:var(--faint);font-size:12px;line-height:1.7}
+  .meta b{color:var(--lav);font-weight:600}
+  .phones{display:flex;gap:24px;justify-content:space-between;align-items:flex-start}
+  .frame{width:410px}
+  .device{
+    width:410px;height:866px;padding:10px;border-radius:54px;background:#07070B;
+    border:1px solid #2B2934;box-shadow:0 30px 60px rgba(0,0,0,.55),0 0 0 5px rgba(255,255,255,.026);
+  }
+  .screen{
+    width:390px;height:846px;border-radius:44px;overflow:hidden;background:var(--screen);
+    display:flex;flex-direction:column;position:relative;border:1px solid rgba(255,255,255,.05);
+  }
+  .status{height:36px;padding:0 25px 0 27px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
+  .status .time{font-size:12px;font-weight:600;letter-spacing:.2px}
+  .status .right{display:flex;align-items:center;gap:6px}
+  .sig{display:flex;align-items:flex-end;gap:2px;height:11px}
+  .sig i{display:block;width:3px;background:var(--text);border-radius:1px}
+  .sig i:nth-child(1){height:4px}.sig i:nth-child(2){height:6px}.sig i:nth-child(3){height:8px}.sig i:nth-child(4){height:10px}
+  .net{font-size:10px;font-weight:600;color:var(--muted)}
+  .battery{width:21px;height:11px;border:1.4px solid var(--muted);border-radius:3px;position:relative;padding:1.4px}
+  .battery::after{content:"";display:block;height:100%;width:78%;background:var(--text);border-radius:1px}
+  .battery::before{content:"";position:absolute;right:-3.4px;top:2.6px;width:2px;height:4px;border-radius:0 1px 1px 0;background:var(--muted)}
+  .topbar{height:60px;padding:0 18px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0}
+  .topbar h2{font-size:22px;font-weight:650;letter-spacing:.3px}
+  .actions{display:flex;align-items:center;gap:7px}
+  .icon-btn{width:40px;height:40px;border-radius:14px;display:grid;place-items:center;color:var(--muted);background:transparent}
+  .icon-btn.search-entry{
+    color:var(--accent);background:var(--accentSoft);border:1px solid var(--accentLine);
+    box-shadow:0 0 0 4px rgba(244,200,106,.055),0 6px 18px rgba(0,0,0,.2);
+  }
+  .icon{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+  .icon.sm{width:16px;height:16px}.icon.xs{width:13px;height:13px}
+  .exit-btn{
+    height:36px;padding:0 12px 0 10px;border-radius:18px;display:flex;align-items:center;gap:5px;
+    background:var(--surface2);border:1px solid var(--outlineStrong);color:var(--text);
+    font-size:12.5px;font-weight:600;box-shadow:0 4px 14px rgba(0,0,0,.22);
+  }
+  .exit-btn .icon{width:15px;height:15px;color:var(--accent)}
+  .content{flex:1;min-height:0;padding:0 16px;display:flex;flex-direction:column}
+  .nav{
+    height:78px;flex-shrink:0;display:flex;align-items:flex-start;justify-content:space-around;
+    padding:8px 9px 0;background:rgba(18,17,23,.96);border-top:1px solid rgba(255,255,255,.06);
+  }
+  .nav-item{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;color:var(--faint);font-size:10.5px;font-weight:500;padding-top:2px}
+  .nav-pill{width:58px;height:30px;border-radius:16px;display:grid;place-items:center}
+  .nav-item.active .nav-pill{background:#4D456D;color:#F5EEFF;box-shadow:0 5px 14px rgba(77,69,109,.34)}
+  .nav-item.active{color:#ECE5F8;font-weight:600}
+  .nav-icon{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+
+  /* Screen 1 : home entry */
+  .hero{
+    margin-top:4px;padding:14px;border-radius:21px;display:flex;gap:14px;min-height:155px;
+    background:linear-gradient(145deg,#211F2B 0%,#191821 82%);border:1px solid rgba(255,255,255,.065);
+    box-shadow:0 12px 28px rgba(0,0,0,.2);
+  }
+  .cover{position:relative;border-radius:11px;overflow:hidden;flex-shrink:0;background:#24222E;box-shadow:0 7px 16px rgba(0,0,0,.32)}
+  .cover::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,transparent 52%,rgba(0,0,0,.56));pointer-events:none}
+  .cover .glyph{position:absolute;right:5px;bottom:2px;z-index:2;font-family:"KaiTi","STKaiti","Microsoft YaHei",serif;font-weight:700;color:rgba(255,255,255,.9);text-shadow:0 2px 8px rgba(0,0,0,.45)}
+  .cover .blade{position:absolute;z-index:1;height:7px;width:150%;left:-24%;top:46%;transform:rotate(-38deg);background:linear-gradient(90deg,transparent 0%,#FFE6AC 22%,#FFFFFF 50%,#FFE6AC 78%,transparent 100%);box-shadow:0 0 14px rgba(255,210,128,.75)}
+  .cover .halo{position:absolute;width:78px;height:78px;border-radius:50%;border:1px solid rgba(255,255,255,.22);right:-20px;top:-14px;z-index:1}
+  .cover.c-warm{background:radial-gradient(70px 70px at 28% 20%,rgba(255,194,115,.9),transparent 65%),linear-gradient(150deg,#39101A,#A72430 55%,#E06A45)}
+  .cover.c-warm .glyph{font-size:30px}
+  .hero-cover{width:88px;height:125px;border-radius:13px}
+  .hero-cover .glyph{font-size:42px;right:7px;bottom:1px}
+  .hero-info{flex:1;min-width:0;display:flex;flex-direction:column}
+  .eyebrow{font-size:11.5px;font-weight:700;color:var(--accent);letter-spacing:.6px;display:flex;align-items:center;gap:5px}
+  .eyebrow::before{content:"";width:4px;height:4px;border-radius:50%;background:var(--accent);box-shadow:0 0 7px var(--accent)}
+  .hero-title{margin-top:5px;font-size:17.5px;line-height:1.35;font-weight:650;letter-spacing:.1px}
+  .hero-meta{margin-top:5px;color:var(--muted);font-size:11.8px}
+  .hero-btn{
+    margin-top:auto;height:42px;border-radius:12px;display:flex;align-items:center;justify-content:center;gap:7px;
+    background:linear-gradient(145deg,#F8D27A,#EFB955);color:#281C08;font-size:13px;font-weight:800;
+    box-shadow:0 8px 18px rgba(239,185,85,.19);
+  }
+  .hero-btn .icon{width:17px;height:17px;stroke-width:2.1}
+  .section-head{margin-top:22px;display:flex;align-items:center;justify-content:space-between}
+  .section-head h3{font-size:15px;font-weight:650;letter-spacing:.2px}
+  .soft-btn{
+    height:30px;padding:0 10px;border-radius:11px;display:flex;align-items:center;gap:5px;color:var(--muted);
+    background:var(--surface);border:1px solid rgba(255,255,255,.06);font-size:11.5px;font-weight:600;
+  }
+  .soft-btn .icon{width:14px;height:14px}
+  .history-row{margin-top:11px;display:flex;gap:11px}
+  .h-item{flex:1;min-width:0}
+  .h-cover{height:140px;border-radius:14px}
+  .h-cover .glyph{font-size:32px}
+  .h-title{margin-top:7px;font-size:12.3px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .h-meta{margin-top:2px;font-size:10.3px;color:var(--faint)}
+  .cover.c-teal{background:radial-gradient(60px 60px at 74% 20%,rgba(110,226,215,.65),transparent 64%),linear-gradient(150deg,#0E2630,#16596A 55%,#2FA8A0)}
+  .cover.c-teal .glyph{color:rgba(240,255,252,.94)}
+  .cover.c-ink{background:radial-gradient(64px 64px at 28% 22%,rgba(184,167,255,.72),transparent 65%),linear-gradient(150deg,#191331,#47338D 58%,#8B6EE6)}
+  .cover.c-ink .glyph{font-size:29px}
+  .cover.c-amber{background:radial-gradient(62px 62px at 72% 18%,rgba(255,221,142,.76),transparent 64%),linear-gradient(150deg,#2C1E10,#7B4A1B 58%,#CC8C3C)}
+  .cover.c-amber .glyph{font-size:30px;color:#FFF3D7}
+  .home-note{margin-top:20px;padding:11px 12px;border-radius:13px;background:rgba(244,200,106,.065);border:1px dashed rgba(244,200,106,.25);color:var(--muted);font-size:11px;line-height:1.65;display:flex;gap:8px;align-items:flex-start}
+  .home-note b{color:var(--accent);font-weight:650}
+  .home-note .icon{width:15px;height:15px;color:var(--accent);flex-shrink:0;margin-top:1px}
+
+  /* Search shared */
+  .searchbox{
+    margin-top:6px;height:54px;border-radius:16px;display:flex;align-items:center;gap:10px;padding:0 12px 0 14px;
+    background:#1D1C26;border:1px solid var(--accentLine);box-shadow:0 0 0 4px rgba(244,200,106,.055);
+  }
+  .searchbox .lead{color:var(--accent);flex-shrink:0;display:grid;place-items:center}
+  .searchbox .lead .icon{width:21px;height:21px;stroke-width:2}
+  .placeholder{color:#8D879D;font-size:15px;letter-spacing:.1px;flex:1}
+  .search-text{color:var(--text);font-size:16px;font-weight:550;letter-spacing:.2px;flex:1;display:flex;align-items:center;gap:6px;min-width:0}
+  .caret{width:1.8px;height:20px;border-radius:2px;background:var(--accent);display:inline-block;margin-left:1px}
+  .clear-btn{width:24px;height:24px;border-radius:50%;background:var(--surface3);color:var(--muted);display:grid;place-items:center;flex-shrink:0}
+  .search-hint{margin-top:10px;padding-left:3px;font-size:11.3px;color:var(--faint);display:flex;align-items:center;gap:6px}
+  .search-hint i{width:4px;height:4px;border-radius:50%;background:var(--lav);display:inline-block}
+  .sec-head{margin-top:25px;display:flex;align-items:center;justify-content:space-between;padding:0 2px}
+  .sec-title{display:flex;align-items:center;gap:7px;font-size:14.5px;font-weight:650;letter-spacing:.2px}
+  .sec-title .icon{width:16px;height:16px;color:var(--lav)}
+  .link-btn{font-size:12px;color:var(--muted);font-weight:550;padding:6px 4px}
+  .history-list{margin-top:9px;border-radius:17px;background:var(--surface);border:1px solid rgba(255,255,255,.06);overflow:hidden;box-shadow:0 12px 25px rgba(0,0,0,.17)}
+  .hist-row{height:49px;padding:0 10px 0 14px;display:flex;align-items:center;gap:10px;border-bottom:1px solid rgba(255,255,255,.045)}
+  .hist-row:last-child{border-bottom:none}
+  .hist-row .clock{width:15px;height:15px;color:var(--faint);flex-shrink:0}
+  .hist-row .q{flex:1;font-size:14.2px;font-weight:500;letter-spacing:.15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .hist-row .q .hash{color:var(--lav);font-weight:600}
+  .row-del{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;color:var(--faint);flex-shrink:0}
+  .foot-note{margin-top:14px;text-align:center;color:var(--faint);font-size:10.8px;letter-spacing:.1px}
+
+  /* Results */
+  .result-meta{margin-top:17px;margin-bottom:9px;display:flex;align-items:baseline;justify-content:space-between;padding:0 2px}
+  .count-line{display:flex;align-items:baseline;gap:4px;color:var(--muted);font-size:12.2px}
+  .count-line b{font-size:17px;line-height:1;color:var(--accent);font-weight:750;letter-spacing:.2px;margin:0 1px}
+  .all-shown{font-size:11px;color:var(--faint)}
+  .result-list{display:flex;flex-direction:column;gap:10px}
+  .result-card{
+    display:flex;align-items:center;gap:12px;padding:11px 10px 11px 11px;border-radius:17px;
+    background:linear-gradient(135deg,#1E1D27 0%,#191821 85%);border:1px solid rgba(255,255,255,.065);
+    box-shadow:0 7px 18px rgba(0,0,0,.17);min-height:110px;
+  }
+  .result-card .cover{width:64px;height:88px;border-radius:10px}
+  .result-card .cover .glyph{font-size:29px}
+  .result-main{flex:1;min-width:0;align-self:stretch;display:flex;flex-direction:column;padding:1px 0}
+  .r-title{font-size:15.2px;font-weight:650;letter-spacing:.1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .r-title .ext{color:var(--muted);font-weight:500;font-size:13.5px;margin-left:1px}
+  .r-meta{margin-top:5px;display:flex;align-items:center;gap:7px;min-width:0;color:var(--muted);font-size:11.2px}
+  .source-badge{display:inline-flex;align-items:center;gap:4px;padding:2.5px 6px;border-radius:6px;font-size:10.2px;font-weight:650;flex-shrink:0}
+  .source-badge.quark{background:var(--accentSoft);color:var(--accent)}
+  .source-badge.other{background:var(--lavSoft);color:var(--lav)}
+  .source-badge i{width:4px;height:4px;border-radius:50%;background:currentColor;display:inline-block}
+  .folder{display:flex;align-items:center;gap:3px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .folder .icon{width:12px;height:12px;stroke-width:1.8;flex-shrink:0;color:var(--faint)}
+  .r-bottom{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .tag-row{display:flex;align-items:center;gap:5px;min-width:0}
+  .tag-chip{display:inline-flex;align-items:center;padding:3px 7px;border-radius:7px;background:var(--lavSoft);color:var(--lav);font-size:10.2px;font-weight:600;letter-spacing:.1px}
+  .status-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 8px 3px 7px;border-radius:999px;background:var(--greenSoft);color:var(--green);font-size:10.4px;font-weight:650;flex-shrink:0}
+  .status-pill i{width:4.5px;height:4.5px;border-radius:50%;background:currentColor;display:inline-block}
+  .status-pill.index{background:rgba(255,157,181,.12);color:var(--pink)}
+  .chev{color:#5F5A6E;display:grid;place-items:center;flex-shrink:0}
+  .chev .icon{width:16px;height:16px}
+  .fav-badge{position:absolute;z-index:4;left:4px;top:4px;width:19px;height:19px;border-radius:7px;background:rgba(16,14,22,.72);display:grid;place-items:center;color:#FFD56E;backdrop-filter:blur(4px)}
+  .fav-badge .icon{width:11px;height:11px;fill:currentColor;stroke-width:0}
+  .end-line{margin-top:15px;display:flex;align-items:center;gap:10px;color:var(--faint);font-size:10.6px;white-space:nowrap}
+  .end-line::before,.end-line::after{content:"";height:1px;flex:1;background:rgba(255,255,255,.07)}
+
+  /* Empty / tag state */
+  .token{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 7px 0 8px;border-radius:8px;background:var(--lavSoft);border:1px solid rgba(183,166,255,.32);color:var(--lav);font-size:13px;font-weight:650;flex-shrink:0}
+  .token .icon{width:11px;height:11px;stroke-width:2.1}
+  .token-text{color:var(--text);font-size:15.5px;font-weight:500}
+  .empty-wrap{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding-bottom:72px}
+  .empty-art{width:104px;height:104px;border-radius:50%;display:grid;place-items:center;position:relative;background:radial-gradient(circle at 35% 30%,#272435,#181720 72%);border:1px solid rgba(255,255,255,.07);box-shadow:0 16px 36px rgba(0,0,0,.26)}
+  .empty-art::before{content:"";position:absolute;inset:-9px;border-radius:50%;border:1px dashed rgba(183,166,255,.2)}
+  .empty-art .icon{width:38px;height:38px;color:var(--lav);stroke-width:1.55;opacity:.9}
+  .empty-dot{position:absolute;right:16px;top:18px;width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px rgba(244,200,106,.55)}
+  .empty-title{margin-top:25px;font-size:16px;font-weight:650;letter-spacing:.2px}
+  .empty-sub{margin-top:9px;max-width:235px;text-align:center;color:var(--muted);font-size:12.3px;line-height:1.75}
+  .empty-actions{margin-top:20px;display:flex;gap:9px;align-items:center}
+  .btn-tonal{height:37px;padding:0 13px;border-radius:11px;display:inline-flex;align-items:center;gap:5px;background:var(--surface2);border:1px solid var(--outlineStrong);color:var(--text);font-size:12px;font-weight:600}
+  .btn-tonal .icon{width:13px;height:13px;color:var(--lav)}
+  .btn-ghost{height:37px;padding:0 10px;border-radius:11px;display:inline-flex;align-items:center;color:var(--muted);font-size:12px;font-weight:550}
+
+  /* captions */
+  .caption{padding:19px 9px 0}
+  .cap-head{display:flex;align-items:center;gap:9px}
+  .num{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;font-size:11.5px;font-weight:750;color:var(--accent);background:var(--accentSoft);border:1px solid rgba(244,200,106,.25);letter-spacing:.3px}
+  .caption h3{font-size:16px;font-weight:650;letter-spacing:.25px}
+  .caption p{margin-top:8px;color:var(--muted);font-size:12.1px;line-height:1.72;padding-left:37px}
+  .caption p b{color:#E7DFF9;font-weight:600}
+  footer{margin-top:auto;padding:16px 8px 0;display:flex;justify-content:space-between;align-items:center;color:var(--faint);font-size:11.3px}
+  footer .legend{display:flex;gap:18px;align-items:center}
+  .legend span{display:inline-flex;align-items:center;gap:6px}
+  .dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5 21 21"/></symbol>
+  <symbol id="i-dice" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="8.5" cy="8.5" r="1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="8.5" r="1" fill="currentColor" stroke="none"/><circle cx="8.5" cy="15.5" r="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3 1.8"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-exit" viewBox="0 0 24 24"><path d="M10 4H5.5A1.5 1.5 0 0 0 4 5.5v13A1.5 1.5 0 0 0 5.5 20H10"/><path d="M15 8l4 4-4 4M19 12H9"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M2.5 5h6a3.5 3.5 0 0 1 3.5 3.5V20a3 3 0 0 0-3-3h-6.5z"/><path d="M21.5 5h-6A3.5 3.5 0 0 0 12 8.5V20a3 3 0 0 1 3-3h6.5z"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2.5h7.4A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 5.5l6.5 6.5L9 18.5"/></symbol>
+  <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6 3.5h12v17l-6-4-6 4z"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 4v4.5H8"/><path d="M12 7.5V12l3 1.8"/></symbol>
+  <symbol id="i-stats" viewBox="0 0 24 24"><path d="M5 20v-7M12 20V4M19 20v-11"/></symbol>
+  <symbol id="i-tag" viewBox="0 0 24 24"><path d="M20.4 13.4l-7 7a2 2 0 0 1-2.8 0L2.5 12.3V2.5h9.8l8.1 8.1a2 2 0 0 1 0 2.8z"/><circle cx="7.2" cy="7.2" r="1.1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></symbol>
+</svg>
+
+<div class="page">
+  <header>
+    <div class="brand">
+      <div class="brandmark">R</div>
+      <div>
+        <h1>跨书源搜索 · UI 改版方案</h1>
+        <p>去掉搜索范围选择，统一为跨书源搜索 · 移动端深色主题 · 可访问性与信息层级同步优化</p>
+      </div>
+    </div>
+    <div class="meta"><b>设计示意稿</b> · 2026-12-28 · 390 × 846 逻辑像素<br>原创占位封面，示例书目仅作版式展示</div>
+  </header>
+
+  <div class="phones">
+    <!-- 01 Home entry -->
+    <section class="frame">
+      <div class="device"><div class="screen">
+        <div class="status"><span class="time">21:45</span><span class="right"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="net">5G</span><span class="battery"></span></span></div>
+        <div class="topbar">
+          <h2>最近阅读</h2>
+          <div class="actions">
+            <div class="icon-btn search-entry"><svg class="icon"><use href="#i-search"/></svg></div>
+            <div class="icon-btn"><svg class="icon"><use href="#i-dice"/></svg></div>
+          </div>
+        </div>
+        <div class="content">
+          <div class="hero">
+            <div class="cover hero-cover c-warm"><span class="halo"></span><span class="blade"></span><span class="glyph">妖</span></div>
+            <div class="hero-info">
+              <div class="eyebrow">上次阅读</div>
+              <div class="hero-title">001 妖刀浩劫.pdf</div>
+              <div class="hero-meta">读到第 2 页 · 看过 1 次</div>
+              <div class="hero-btn"><svg class="icon"><use href="#i-book"/></svg>继续阅读</div>
+            </div>
+          </div>
+          <div class="section-head">
+            <h3>阅读历史</h3>
+            <div class="soft-btn"><svg class="icon"><use href="#i-dice"/></svg>随机一本</div>
+          </div>
+          <div class="history-row">
+            <div class="h-item"><div class="cover h-cover c-teal"><span class="halo"></span><span class="glyph">9</span></div><div class="h-title">9.epub</div><div class="h-meta">读到第 1 页</div></div>
+            <div class="h-item"><div class="cover h-cover c-ink"><span class="halo"></span><span class="blade" style="opacity:.6"></span><span class="glyph">殊</span></div><div class="h-title">029 殊色凋零.pdf</div><div class="h-meta">读到第 1 页</div></div>
+            <div class="h-item"><div class="cover h-cover c-amber"><span class="halo"></span><span class="glyph">4</span></div><div class="h-title">4.pdf</div><div class="h-meta">读到第 5 页</div></div>
+          </div>
+          <div class="home-note"><svg class="icon"><use href="#i-spark"/></svg><div><b>入口只有一个：</b>右上角放大镜直接进入统一的跨书源搜索，不再弹出「筛选最近阅读 / 跨书源搜索」菜单。</div></div>
+        </div>
+        <div class="nav">
+          <div class="nav-item active"><div class="nav-pill"><svg class="nav-icon"><use href="#i-history"/></svg></div><span>最近</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-stats"/></svg></div><span>统计</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-tag"/></svg></div><span>标签</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-cloud"/></svg></div><span>书源</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-gear"/></svg></div><span>设置</span></div>
+        </div>
+      </div></div>
+      <div class="caption">
+        <div class="cap-head"><span class="num">01</span><h3>首页入口 · 直达搜索</h3></div>
+        <p>点击右上角<b>放大镜直接进入跨书源搜索</b>并自动聚焦输入框；不再出现「搜索范围」二级菜单，也不再有「筛选最近阅读」入口。</p>
+      </div>
+    </section>
+
+    <!-- 02 Search landing / history -->
+    <section class="frame">
+      <div class="device"><div class="screen">
+        <div class="status"><span class="time">21:45</span><span class="right"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="net">5G</span><span class="battery"></span></span></div>
+        <div class="topbar">
+          <h2>跨书源搜索</h2>
+          <div class="exit-btn"><svg class="icon"><use href="#i-exit"/></svg>退出</div>
+        </div>
+        <div class="content">
+          <div class="searchbox">
+            <span class="lead"><svg class="icon"><use href="#i-search"/></svg></span>
+            <span class="placeholder">搜索标题、文件名或 #标签</span>
+          </div>
+          <div class="search-hint"><i></i>一次搜索本机全部书源 · 支持 #标签 缩小范围</div>
+          <div class="sec-head">
+            <div class="sec-title"><svg class="icon"><use href="#i-history"/></svg>搜索历史</div>
+            <span class="link-btn">清空</span>
+          </div>
+          <div class="history-list">
+            <div class="hist-row"><svg class="icon clock"><use href="#i-clock"/></svg><span class="q">C106</span><span class="row-del"><svg class="icon xs"><use href="#i-x"/></svg></span></div>
+            <div class="hist-row"><svg class="icon clock"><use href="#i-clock"/></svg><span class="q">妖刀</span><span class="row-del"><svg class="icon xs"><use href="#i-x"/></svg></span></div>
+            <div class="hist-row"><svg class="icon clock"><use href="#i-clock"/></svg><span class="q"><span class="hash">#已读</span></span><span class="row-del"><svg class="icon xs"><use href="#i-x"/></svg></span></div>
+            <div class="hist-row"><svg class="icon clock"><use href="#i-clock"/></svg><span class="q">殊色凋零</span><span class="row-del"><svg class="icon xs"><use href="#i-x"/></svg></span></div>
+            <div class="hist-row"><svg class="icon clock"><use href="#i-clock"/></svg><span class="q">Maruantei</span><span class="row-del"><svg class="icon xs"><use href="#i-x"/></svg></span></div>
+          </div>
+          <div class="foot-note">搜索历史仅保存在本机，最多保留 12 条 · 可在设置中关闭记录</div>
+        </div>
+        <div class="nav">
+          <div class="nav-item active"><div class="nav-pill"><svg class="nav-icon"><use href="#i-history"/></svg></div><span>最近</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-stats"/></svg></div><span>统计</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-tag"/></svg></div><span>标签</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-cloud"/></svg></div><span>书源</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-gear"/></svg></div><span>设置</span></div>
+        </div>
+      </div></div>
+      <div class="caption">
+        <div class="cap-head"><span class="num">02</span><h3>搜索首页 · 历史记录</h3></div>
+        <p>进入后<b>原放大镜位置变为「退出」键</b>，再点回到最近阅读；未输入时展示本机<b>搜索历史</b>，点击即可重搜，支持单条删除与一键清空；不再显示误导性的「跨书源搜索 100 本」。</p>
+      </div>
+    </section>
+
+    <!-- 03 Results with covers -->
+    <section class="frame">
+      <div class="device"><div class="screen">
+        <div class="status"><span class="time">21:45</span><span class="right"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="net">5G</span><span class="battery"></span></span></div>
+        <div class="topbar">
+          <h2>跨书源搜索</h2>
+          <div class="exit-btn"><svg class="icon"><use href="#i-exit"/></svg>退出</div>
+        </div>
+        <div class="content">
+          <div class="searchbox">
+            <span class="lead"><svg class="icon"><use href="#i-search"/></svg></span>
+            <span class="search-text">妖刀<span class="caret"></span></span>
+            <span class="clear-btn"><svg class="icon xs"><use href="#i-x"/></svg></span>
+          </div>
+          <div class="result-meta">
+            <div class="count-line">共<b>3</b>本</div>
+            <div class="all-shown">已显示全部</div>
+          </div>
+          <div class="result-list">
+            <div class="result-card">
+              <div class="cover c-warm"><span class="fav-badge"><svg class="icon"><use href="#i-bookmark"/></svg></span><span class="halo"></span><span class="blade"></span><span class="glyph">妖</span></div>
+              <div class="result-main">
+                <div class="r-title">001 妖刀浩劫<span class="ext">.pdf</span></div>
+                <div class="r-meta"><span class="source-badge quark"><i></i>夸克 · 漫画</span><span class="folder"><svg class="icon"><use href="#i-folder"/></svg>C-藏锋行 248话+番外</span></div>
+                <div class="r-bottom"><div class="tag-row"><span class="tag-chip">#已读</span></div><span class="status-pill"><i></i>可读</span></div>
+              </div>
+              <span class="chev"><svg class="icon"><use href="#i-chev"/></svg></span>
+            </div>
+            <div class="result-card">
+              <div class="cover c-ink"><span class="halo"></span><span class="blade" style="opacity:.55"></span><span class="glyph">妖</span></div>
+              <div class="result-main">
+                <div class="r-title">026 妖刀赤眼<span class="ext">.pdf</span></div>
+                <div class="r-meta"><span class="source-badge quark"><i></i>夸克 · 漫画</span><span class="folder"><svg class="icon"><use href="#i-folder"/></svg>C-藏锋行 248话+番外</span></div>
+                <div class="r-bottom"><div class="tag-row"></div><span class="status-pill"><i></i>可读</span></div>
+              </div>
+              <span class="chev"><svg class="icon"><use href="#i-chev"/></svg></span>
+            </div>
+            <div class="result-card">
+              <div class="cover c-teal"><span class="halo"></span><span class="blade" style="opacity:.72"></span><span class="glyph">妖</span></div>
+              <div class="result-main">
+                <div class="r-title">054 妖刀天裂<span class="ext">.pdf</span></div>
+                <div class="r-meta"><span class="source-badge other"><i></i>115 · 115</span><span class="folder"><svg class="icon"><use href="#i-folder"/></svg>日漫 · 示例文件夹</span></div>
+                <div class="r-bottom"><div class="tag-row"></div><span class="status-pill"><i></i>可读</span></div>
+              </div>
+              <span class="chev"><svg class="icon"><use href="#i-chev"/></svg></span>
+            </div>
+          </div>
+          <div class="end-line">已显示全部 3 本</div>
+        </div>
+        <div class="nav">
+          <div class="nav-item active"><div class="nav-pill"><svg class="nav-icon"><use href="#i-history"/></svg></div><span>最近</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-stats"/></svg></div><span>统计</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-tag"/></svg></div><span>标签</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-cloud"/></svg></div><span>书源</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-gear"/></svg></div><span>设置</span></div>
+        </div>
+      </div></div>
+      <div class="caption">
+        <div class="cap-head"><span class="num">03</span><h3>搜索结果 · 封面卡片</h3></div>
+        <p>计数显示<b>真实总数</b>（如「妖刀」共 3 本；全部漫画为 638 本，不再是页大小 100）。卡片依次呈现<b>封面、标题、书源徽标与目录、#标签、可读状态</b>，长路径不再整行堆叠。</p>
+      </div>
+    </section>
+
+    <!-- 04 Tag & empty -->
+    <section class="frame">
+      <div class="device"><div class="screen">
+        <div class="status"><span class="time">21:45</span><span class="right"><span class="sig"><i></i><i></i><i></i><i></i></span><span class="net">5G</span><span class="battery"></span></span></div>
+        <div class="topbar">
+          <h2>跨书源搜索</h2>
+          <div class="exit-btn"><svg class="icon"><use href="#i-exit"/></svg>退出</div>
+        </div>
+        <div class="content">
+          <div class="searchbox">
+            <span class="lead"><svg class="icon"><use href="#i-search"/></svg></span>
+            <span class="search-text"><span class="token">#已读<svg class="icon"><use href="#i-x"/></svg></span><span class="token-text">即</span><span class="caret"></span></span>
+            <span class="clear-btn"><svg class="icon xs"><use href="#i-x"/></svg></span>
+          </div>
+          <div class="search-hint"><i></i>淡紫 token 是标签，其余文字是关键词 · 两者同时匹配</div>
+          <div class="result-meta">
+            <div class="count-line">共<b>0</b>本</div>
+            <div class="all-shown">当前条件： #已读 + “即”</div>
+          </div>
+          <div class="empty-wrap">
+            <div class="empty-art"><span class="empty-dot"></span><svg class="icon"><use href="#i-search"/></svg></div>
+            <div class="empty-title">没有找到匹配的漫画</div>
+            <div class="empty-sub">试试减少关键词，或检查已选标签是否需要保留；也可以直接移除上方标签重新搜索。</div>
+            <div class="empty-actions">
+              <span class="btn-tonal"><svg class="icon"><use href="#i-x"/></svg>移除 #已读</span>
+              <span class="btn-ghost">清空搜索</span>
+            </div>
+          </div>
+        </div>
+        <div class="nav">
+          <div class="nav-item active"><div class="nav-pill"><svg class="nav-icon"><use href="#i-history"/></svg></div><span>最近</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-stats"/></svg></div><span>统计</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-tag"/></svg></div><span>标签</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-cloud"/></svg></div><span>书源</span></div>
+          <div class="nav-item"><div class="nav-pill"><svg class="nav-icon"><use href="#i-gear"/></svg></div><span>设置</span></div>
+        </div>
+      </div></div>
+      <div class="caption">
+        <div class="cap-head"><span class="num">04</span><h3>标签输入与空状态</h3></div>
+        <p>截图中的「#已读 即」实际是<b>标签 #已读 + 关键词「即」</b>同时生效，所以 0 条并不奇怪；新设计把标签做成独立可删 token，空结果文案说明原因并给出<b>一键移除标签 / 清空搜索</b>。</p>
+      </div>
+    </section>
+  </div>
+
+  <footer>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--accent)"></i>夸克 / 主强调色</span>
+      <span><i class="dot" style="background:var(--lav)"></i>115 / 标签与辅助色</span>
+      <span><i class="dot" style="background:var(--green)"></i>可读状态</span>
+      <span>封面为原创渐变占位插画，仅作版式示意</span>
+    </div>
+    <div>RCH · 跨书源搜索 UI 提案 · v1</div>
+  </footer>
+</div>
+</body>
+</html>

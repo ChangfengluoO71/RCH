@@ -42,7 +42,9 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('real Dart -> Rust DLL -> SQLite remote scan chain', () async {
-    final dll = File('rust/target/debug/rust_lib_app.dll').absolute;
+    final dll = File(
+      Platform.environment['RCH_RUST_LIB_PATH'] ?? 'rust/target/debug/rust_lib_app.dll',
+    ).absolute;
     expect(dll.existsSync(), isTrue, reason: 'build the debug DLL first');
     final base = Platform.environment['RCH_QUARK_API_BASE'];
     expect(base, isNotNull,

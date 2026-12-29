@@ -78,6 +78,8 @@ pub struct DirectoryView {
     pub entries: Vec<CatalogEntry>,
 }
 
+/// 保留 parent_id/deleted 以兼容旧目录投影诊断；当前目录视图不再读取这两列。
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct IndexRow {
     id: String,
@@ -132,6 +134,8 @@ fn has_sort_key_column(conn: &Connection) -> bool {
     .unwrap_or(false)
 }
 
+/// 保留旧整表目录加载器供契约/回归对照；新视图路径按目录查询，不再调用它。
+#[allow(dead_code)]
 fn load_rows(conn: &Connection, source_id: &str) -> Result<Vec<IndexRow>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {INDEX_ROW_COLUMNS} FROM library_index WHERE source_id=?1"
@@ -180,6 +184,7 @@ fn load_children_page(
 /// eligible only while the persisted scan is running and the source
 /// fingerprint/session epoch still match; after publish the rows are removed
 /// and the normal library index becomes authoritative again.
+#[allow(dead_code)]
 fn load_preview_rows(
     conn: &Connection,
     source_id: &str,
@@ -289,10 +294,12 @@ fn provider_path_for(conn: &Connection, source_id: &str, asset_id: &str) -> Resu
     Ok(route)
 }
 
+#[allow(dead_code)]
 fn row_is_valid(rows: &HashMap<String, IndexRow>, id: &str) -> bool {
     rows.get(id).is_some_and(|row| !row.deleted)
 }
 
+#[allow(dead_code)]
 fn descendants_representative(
     rows: &HashMap<String, IndexRow>,
     by_parent: &HashMap<String, Vec<String>>,
@@ -344,6 +351,7 @@ fn descendants_representative(
     None
 }
 
+#[allow(dead_code)]
 fn representative_for(
     conn: &Connection,
     source_id: &str,
@@ -505,6 +513,12 @@ pub fn directory_view_on(
     // A staged (still running, or resumed) page is authoritative for this
     // parent's children until the directory completes and is published.  Detect
     // it without loading any rows.
+    // A directory is staged for the running generation in one of two states:
+    //   * in-progress (remote_scan_dir_progress, P2-only table): preview grows
+    //     page by page and listing_complete is false;
+    //   * complete (remote_scan_listing_stage complete row): the legacy table
+    //     only ever holds COMPLETE directories, so older builds can never
+    //     publish a half directory; preview already holds every page.
     let generation: Option<i64> = conn
         .query_row(
             "SELECT generation FROM remote_scan_state
@@ -513,24 +527,50 @@ pub fn directory_view_on(
             |row| row.get(0),
         )
         .optional()?;
-    let staged_page: Option<(bool, i64)> = match generation {
-        Some(generation) => conn
-            .query_row(
-                "SELECT directory_complete, generation FROM remote_scan_listing_stage
-                 WHERE source_id=?1 AND generation=?2 AND logical_path=?3
-                   AND session_epoch=(SELECT session_epoch FROM remote_scan_epoch
-                                      WHERE source_id=?1 AND generation=?2)",
-                params![source_id, generation, path],
-                |row| Ok((row.get::<_, i64>(0)? != 0, row.get(1)?)),
-            )
-            .optional()?,
-        None => None,
+    let has_progress_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_scan_dir_progress')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    let mut in_progress_generation: Option<i64> = None;
+    let mut complete_stage_generation: Option<i64> = None;
+    if let Some(generation) = generation {
+        if has_progress_table {
+            in_progress_generation = conn
+                .query_row(
+                    "SELECT generation FROM remote_scan_dir_progress
+                     WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+                    params![source_id, generation, path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+        }
+        if in_progress_generation.is_none() {
+            complete_stage_generation = conn
+                .query_row(
+                    "SELECT generation FROM remote_scan_listing_stage
+                     WHERE source_id=?1 AND generation=?2 AND logical_path=?3
+                       AND directory_complete<>0
+                       AND session_epoch=(SELECT session_epoch FROM remote_scan_epoch
+                                          WHERE source_id=?1 AND generation=?2)",
+                    params![source_id, generation, path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+        }
+    }
+    let staged_page: Option<(bool, i64)> = if let Some(generation) = in_progress_generation {
+        Some((false, generation))
+    } else {
+        complete_stage_generation.map(|generation| (true, generation))
     };
 
     let listing_complete: bool;
     let mut entries: Vec<CatalogEntry> = Vec::new();
 
-    if let Some((_, generation)) = staged_page {
+    if let Some((directory_complete, generation)) = staged_page {
         // Preview projection: only the requested parent's children, ordered
         // in memory (a single directory page is bounded by the directory
         // itself, not by the source).  Staged preview rows override library
@@ -569,11 +609,9 @@ pub fn directory_view_on(
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        // A staged directory that is not yet complete has not published its
-        // final child set: the children observed so far are real, and
-        // listing_complete stays false so the compatibility listing path can
-        // still show the live remote result.
-        listing_complete = false;
+        // In-progress directories keep listing_complete=false; a complete
+        // staged directory's preview already holds every persisted page.
+        listing_complete = directory_complete;
         let mut children = preview_rows;
         children.sort_by(natural_cmp);
         let has_more = children.len() > skip.saturating_add(requested);

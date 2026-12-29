@@ -57,6 +57,21 @@ class LibraryCatalogStore extends ChangeNotifier {
         offset: offset,
       );
 
+  /// 跨设备资料库搜索分页 + 真实总数（total 不受 limit/offset 影响）。
+  Future<frb.BookSearchPageDto> searchBooksPage({
+    String query = '',
+    List<String> tags = const [],
+    bool includeRemote = true,
+    int limit = 100,
+    int offset = 0,
+  }) => frb.dbSearchBooksPage(
+    query: query,
+    tags: tags,
+    includeRemote: includeRemote,
+    limit: limit,
+    offset: offset,
+  );
+
   /// 某书源下的漫画（分页；书源节点展开时懒加载）。
   Future<List<frb.BookSearchDto>> sourceBooks({
     required String sourceId,

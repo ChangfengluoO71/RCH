@@ -1,17 +1,17 @@
-# RCH 项目接管指令（2026-12-27 版）
+# RCH 项目接管指令（2026-12-29 更新）
 
 > 交给任何要接手 RCH 的 Agent 或人。先读本文件，再读 `AGENTS.md`、`.trellis/workflow.md` 与
 > `docs/project/CURRENT_STATE.md`。本文件只描述**现在**的仓库状态与下一阶段的边界，历史过程见
 > `.trellis/tasks/` 下各任务目录。
+>
+> **2026-12-29 更新**：v0.7.7 已发布（tag `v0.7.7`，GitHub Release 工作流产出正式签名的 Windows 安装包与 Android 分 ABI APK）。
+> 下面 2026-12-27 版中“未推送/未发布/冻结”等状态已被 v0.7.7 发布取代，仅保留为历史背景。
 
-## 1. 项目与仓库（2026-12-27 实测）
+## 1. 项目与仓库（2026-12-29 更新）
 
 - 唯一活跃工作树：`D:/Projects/RCH-v071`（Flutter + Rust；Windows / Android 桌面与移动端漫画阅读器 RCH）。
-- git：本地仓库是 2026-12-27 从 GitHub master 0a96cd4 的源码压缩包重建的（原仓库 `.git` 被误删，提交历史未恢复）：
-  - `cc6d8d1` restore: master 0a96cd4 snapshot（v0.7.6 全部内容 + 12-27 的 P1/P2 改动）
-  - `17b22e6` docs: 文档整理（活文档 / docs/archive）
-  - `7a42406` docs: 修正归档后 research 引用路径
-  - `origin` = https://github.com/ChangfengluoO71/RCH.git。**未推送**；远端 master 仍是 0a96cd4。
+- git：本地仓库的 `cc6d8d1` 是 2026-12-27 从 GitHub master `0a96cd4` 的源码压缩包重建的快照（v0.7.6 全部内容 + 12-27 的 P1/P2 改动），原始提交历史当时未恢复；v0.7.7 发布时已把本地快照历史与远端 master（含 `0a96cd4` 及之前全部历史）合并接回，**没有 force-push**，原先的本地提交 `cc6d8d1` / `17b22e6` / `7a42406` / `2a53464` 以及 v0.7.7 发布提交均保留在 `master` 上。
+- `origin` = https://github.com/ChangfengluoO71/RCH.git。`master` 已推送 v0.7.7 发布提交；annotated tag `v0.7.7` 已推送，发布页：https://github.com/ChangfengluoO71/RCH/releases/tag/v0.7.7 。
 - 备份目录（确认可删后删除）：`D:/Projects/RCH-v071-worktree-save`（删除前工作树原样 + 独立 git）、
   `D:/Projects/RCH-v071-backup-20261227`（src/lib/docs/.trellis 纯拷贝）。
 - 其它：`D:/rch-p1-work`（6 MB，旧隔离 stage）、`/d/Cache/rust-target` 已删（首次跑 Rust 需冷编，约 6 分钟）。
@@ -22,48 +22,28 @@
   `review.md` / `task.json`。**开工前**先确认对应任务目录存在或按流程创建新任务（需用户同意）。
 - 活文档：`docs/README.md`（入口）、`docs/project/CURRENT_STATE.md`（唯一状态入口）、
   `docs/project/CHANGELOG.md`、`docs/project/catalog-production-invariants.md`、`docs/user-guide.md`、
-  `docs/architecture.md`、`docs/development/setup.md`。
+  `docs/architecture.md`、`docs/development/setup.md`。当前版本的发布说明放 `docs/releases/`（Release 工作流读取 `docs/releases/release_notes_${tag}.md`）。
 - 归档（只读，不再更新）：`docs/archive/{project,releases,superpowers,research,reports}`。
 - 发布信息以 GitHub Release 为准；功能/验收分层以 CURRENT_STATE 为准。
 
 ## 3. 当前版本与已落地能力（简）
 
-- 当前发布 **v0.7.6**（pubspec `0.7.6+100706`）。v0.7.1–v0.7.6 连续发布：平板 UI、139 登录、扫描/阅读速度、
-  收藏、115 重登封面恢复、添加书源即自动扫描、BFS + 首次扫描渐进写索引、启动续扫 interrupted。
-- 验证口径：本地 Rust lib 隔离 636 通过/6 忽略；Flutter 675 通过/1 跳过；真机 115 6541 页 ZIP 流式跳页、
-  条漫 4997/4998 无转圈；其余 NOT_RUN 见 CURRENT_STATE。
+- 当前发布 **v0.7.7**（`app/pubspec.yaml` 为 `0.7.7+100707`，tag `v0.7.7`，Android versionCode `100707`）。
+  v0.7.7 包含：远程大书源扫描 P1 安全修复 + P2 逐页暂存收敛（独立进度/页表、末页整目录收口与指纹、断点续扫/暂停/取消 fencing、迁移与完成证明口径保持 ENUMERATED/PARTIAL）；opaque 云端源影子索引清理与跨书源搜索修复；跨书源搜索 UI 改版（真实总数/历史最多 12 条/手机直达与 token/宽屏双列卡片与空输入历史浮层）；Windows 桌面退出行为与系统托盘；继承 v0.7.6 的添加书源即自动扫描、浅层优先 BFS、首次扫描渐进索引、预览与续扫。
+- v0.7.7 验证口径：`flutter analyze --no-pub` 无问题；Flutter 全量 **689 passed / 1 skipped**；Rust `RUSTFLAGS=-D warnings cargo check --locked --all-targets` 通过；Rust 全量串行 lib **658 passed / 6 ignored** 且全部集成测试通过；Windows/Android debug 构建完成，MuMu 实测夸克在线重连/全量扫描/封面/随机/流式阅读/重启持久化、115/夸克影子行清理（1594→1049 行，非规范 0）与跨书源搜索去重；Windows 宽屏历史浮层实拍 OCR 与点击外部收起。
+- NOT_RUN（截至发布）：收敛后 P2 的 10,000/100,000 条规模压测、真实 Provider 与真实进程强杀恢复端到端、Windows 托盘菜单人工点击/实拍、正式签名安装包/Release APK 的安装验收。发布说明见 [release_notes_v0.7.7.md](../releases/release_notes_v0.7.7.md)，完整状态见 [CURRENT_STATE.md](CURRENT_STATE.md)。
 
-## 4. 进行中的改造：远程大书源（P1 安全 + P2 逐页暂存）
+## 4. 已并入 v0.7.7 的改造（原 12-27 / 12-28 任务，保留为证据）
 
-任务目录：`.trellis/tasks/12-27-p1-remote-safety/`（design.md = 第一阶段修复计划，implement.md = 已实施内容）。
-**状态：已实施、未推送、未发布、未验收；独立只读复审判为不通过（静态发现），合并与发布冻结。**
-
-已实施（见 CURRENT_STATE 2026-12-27 段）：
-- P1 第一阶段：legacy 整源替换只允许 local 缺席删除、远程/未知 fail closed、拒绝远程显式墓碑；
-  终态（正常/部分）并入单一 fenced 写事务、不吞错；永久失败目录不回 pending 热重试。
-- P1 第二批：续扫 rebind（同逻辑扫描旧 epoch 行在事务内改挂新 epoch，旧 worker 被拒）；缺失 ledger 时
-  generation 不再被遮蔽；非永久错误/终态存储失败 fenced 持久化（DB 不可写时仅内存 degraded）。
-- P2 原型：引擎逐页持久化（每页 fenced 事务折进暂存并推进游标），目录总条数不受 20,000 累计上限约束；
-  预览逐页追加、末页收口（listing_state / library_index / 首次扫描索引）；内存只保留子目录、压缩包、
-  图片条目。旧 sink（测试用 recording sink）保持原整目录路径（`commits_pages_incrementally() == false`）。
-
-验证现状（Rust 全量串行、隔离 APPDATA/TEMP、离线）：
-- 645 passed / 0 failed / 6 ignored；remote_scan_contract 19、remote_scan_p1_contract 12（1 ignored）、
-  remote_cover_nested_wake_contract 5 通过。
-- 假夸克源端到端（`tests/remote_scan_p1_contract.rs::e2e_fake_quark`，`#[ignore]`，需 `RCH_E2E_QUARK_BOOKS`）：
-  30 条 3s；500 条/250 页 58s；2,500 条/10 页 39s；10,000 条（100/页、100 页）一轮 383s、二轮含 429 重试通过；
-  **100,000 条一轮 1500s 内未完成（NOT_RUN，超时）**。
-- 未做：P2 设计复审（分页暂存 schema/迁移/回滚边界、断点续扫游标语义、旧 schema 兼容）、Dart→DLL FFI 回归、
-  隔离窗口复验、Android 真机、封面预算/失效条目等后续阶段。
+- **远程大书源（P1 安全 + P2 逐页暂存收敛）**：任务目录 `.trellis/tasks/12-27-p1-remote-safety/`。已实施并纳入 v0.7.7；第六轮 fresh-context 独立只读复审 PASS 仅限隔离自动化范围（无 Critical/Important），真实 Provider/真机、10 万条规模、真实恢复链路等 NOT_RUN。后续工作仍不得放宽旧 worker fencing、预览/终态口径，也不得改测试断言换取通过。
+- **Windows 桌面退出行为/托盘 + MuMu 全链路**：任务目录 `.trellis/tasks/12-28-desktop-tray-mumu-qa/`。退出行为设置、首次退出弹窗、系统托盘与真实退出流程已并入；MuMu 夸克在线全链路、115/夸克影子行修复与跨书源搜索修复、搜索 UI 改版及宽屏历史浮层已并入并记录在该目录（`search-ui-redesign/`）。Windows 托盘菜单人工点击/实拍 NOT_RUN。
 
 ## 5. 接手后第一件事（按顺序）
 
-1. `git status` 应为干净、`git log --oneline` 见上面 3 个提交；读 `CURRENT_STATE.md` 与任务目录。
-2. 先读独立复审结论（`.trellis/tasks/12-27-p1-remote-safety/` 与聊天记录里的 review），不要在没有复核
-   的情况下放宽旧 worker fencing 或改测试断言来换取通过。
-3. 决定 P2 是否按设计评审意见收敛（断点续扫、取消/回滚、旧数据迁移），再谈合入；合入前需要：全量串行、
-   契约、Dart→DLL 真实调用、隔离窗口、独立只读复审、真机/规模证据（NOT_RUN 不得算 PASS）。
-4. 如需历史提交追溯，远端 GitHub master 仍有 0a96cd4 及之前全部提交；本地已无历史。
+1. `git fetch origin` 后确认 `git status` 干净、`git log --oneline --decorate -10` 可见 `release: v0.7.7 …` 提交与 `tag: v0.7.7`，且本地 `master` 与 `origin/master` 一致；发布结果看 GitHub Actions Release 工作流与 Release 页资产。
+2. 读 `CURRENT_STATE.md` 顶部 v0.7.7 小节及“v0.7.7 版本基线”，再按任务读 `.trellis/tasks/12-27-p1-remote-safety/` 与 `.trellis/tasks/12-28-desktop-tray-mumu-qa/` 的设计、实施、验证与复审记录。
+3. 先列清 NOT_RUN 与限制，再决定下一步；未验证的大改继续建任务目录、保留隔离证据并在合入前独立只读复审。发布新版本按 `docs/development/setup.md`「发布」章节：升 `app/pubspec.yaml` → 提交并等 `master` CI 全绿 → 写 `docs/releases/release_notes_vX.Y.Z.md` → annotated tag → push tag → 核对 Release 资产。
+4. 历史提交追溯可直接用远端 GitHub 或已合并接回历史的本地 `master`。
 
 ## 6. 红线
 

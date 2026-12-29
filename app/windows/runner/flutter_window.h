@@ -28,6 +28,14 @@ class FlutterWindow : public Win32Window {
 
  private:
   bool ExitReaderFullscreen(bool notify = true);
+  // System-tray support for the desktop "exit to tray" behavior.
+  bool EnsureTrayIcon();
+  void RemoveTrayIcon();
+  bool HideToTray();
+  void ShowFromTray();
+  void ShowTrayMenu();
+  void RequestTrayExit();
+  bool tray_icon_added_ = false;
   OwnedReaderFullscreen reader_fullscreen_;
   int64_t reader_fullscreen_revision_ = 0;
 
@@ -40,6 +48,10 @@ class FlutterWindow : public Win32Window {
   // Kept for the engine lifetime; the handler is unregistered on teardown.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_material_channel_;
+
+  // Native side of the desktop tray bridge (rch/desktop_tray).
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      tray_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

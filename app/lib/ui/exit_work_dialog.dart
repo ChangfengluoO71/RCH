@@ -156,3 +156,111 @@ class _ExitWorkDialogState extends State<ExitWorkDialog> {
     );
   }
 }
+
+/// First-exit (and reusable) choice for the desktop window close behavior.
+/// Pops [DesktopExitBehavior.tray] or [DesktopExitBehavior.direct], or null
+/// when the user cancels.
+class DesktopExitBehaviorDialog extends StatelessWidget {
+  const DesktopExitBehaviorDialog({super.key});
+
+  static const String trayValue = 'tray';
+  static const String directValue = 'exit';
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AlertDialog(
+      key: const ValueKey('desktop-exit-behavior-dialog'),
+      icon: const Icon(Icons.power_settings_new_outlined),
+      title: const Text('选择关闭窗口的方式'),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 500),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('这是你第一次退出 RCH，请选择以后关闭主窗口时的行为，之后可在「设置 → 外观与布局 → 退出行为」中修改。'),
+            const SizedBox(height: 12),
+            _ExitOptionCard(
+              icon: Icons.minimize_outlined,
+              title: '退出到托盘',
+              description: '隐藏主窗口并保留系统托盘图标，扫描、封面、监控等桌面后台任务继续以低占用运行；点击托盘图标可恢复窗口或从托盘完全退出。',
+              onTap: () => Navigator.of(context).pop(trayValue),
+            ),
+            const SizedBox(height: 8),
+            _ExitOptionCard(
+              icon: Icons.power_settings_new,
+              title: '直接退出',
+              description: '结束 RCH。如果仍有正在运行的本地任务，会先提示确认并暂停可暂停的任务。',
+              onTap: () => Navigator.of(context).pop(directValue),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '可在设置中随时更改。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('desktop-exit-cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ExitOptionCard extends StatelessWidget {
+  const _ExitOptionCard({
+    required this.icon,
+    required this.title,
+    required this.description,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String description;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final key = title == '退出到托盘' ? 'desktop-exit-choose-tray' : 'desktop-exit-choose-direct';
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        key: ValueKey(key),
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, color: theme.colorScheme.primary),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 3),
+                    Text(description, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right, size: 20),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

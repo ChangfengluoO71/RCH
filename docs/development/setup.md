@@ -170,6 +170,8 @@ git push origin master --tags
 # 3. 检查 GitHub Actions Release 工作流结果，必要时在 Release 页补 notes 后发布
 ```
 
+发布说明请放在 `docs/releases/release_notes_vX.Y.Z.md`（文件名含 `v` 前缀，与 tag 一致）：Release 工作流会读取该文件作为 GitHub Release 正文；缺省时只显示指向 CHANGELOG 的占位文本。发布前同步更新 README、CHANGELOG、CURRENT_STATE 与 HANDOVER。
+
 ### CI 门禁（**发布前必读**，2026-09-21 补）
 
 打 tag 之前，`ci.yml` 必须在 `master` 上**全绿**（Flutter Analyze / Rust Test / Windows Build，

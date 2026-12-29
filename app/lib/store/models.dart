@@ -454,6 +454,10 @@ class AppSettings {
   String appFont; // systemDefault | systemSerif | wenKaiGbLite | zhiMangXing
   bool useSystemDynamicColors;
   String windowMaterial; // standard | mica
+  /// Desktop close behavior: '' = not chosen yet (ask on first exit),
+  /// 'tray' = hide to system tray and keep background tasks running,
+  /// 'exit' = run the normal exit flow.
+  String desktopExitBehavior;
   String overlayMaterial; // standard | acrylic
   String taskIndicatorStyle; // bar | circle
   String tabletOverlayMaterial; // standard | frosted (Android tablet)
@@ -493,6 +497,7 @@ class AppSettings {
     this.appFont = 'systemDefault',
     this.useSystemDynamicColors = false,
     this.windowMaterial = 'standard',
+    this.desktopExitBehavior = '',
     this.overlayMaterial = 'standard',
     this.taskIndicatorStyle = 'bar',
     this.tabletOverlayMaterial = 'standard',
@@ -533,6 +538,7 @@ class AppSettings {
     'appFont': appFont,
     'useSystemDynamicColors': useSystemDynamicColors,
     'windowMaterial': windowMaterial,
+    'desktopExitBehavior': desktopExitBehavior,
     'overlayMaterial': overlayMaterial,
     'taskIndicatorStyle': taskIndicatorStyle,
     'tabletOverlayMaterial': tabletOverlayMaterial,
@@ -592,6 +598,10 @@ class AppSettings {
     windowMaterial: const {'standard', 'mica'}.contains(j['windowMaterial'])
         ? j['windowMaterial'] as String
         : 'standard',
+    desktopExitBehavior:
+        const {'tray', 'exit'}.contains(j['desktopExitBehavior'])
+        ? j['desktopExitBehavior'] as String
+        : '',
     taskIndicatorStyle:
         const {'bar', 'circle'}.contains(j['taskIndicatorStyle'])
         ? j['taskIndicatorStyle'] as String

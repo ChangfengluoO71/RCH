@@ -72,6 +72,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BookSearchDto dco_decode_book_search_dto(dynamic raw);
 
   @protected
+  BookSearchPageDto dco_decode_book_search_page_dto(dynamic raw);
+
+  @protected
   BookSourceDto dco_decode_book_source_dto(dynamic raw);
 
   @protected
@@ -652,6 +655,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BookSearchDto sse_decode_book_search_dto(SseDeserializer deserializer);
+
+  @protected
+  BookSearchPageDto sse_decode_book_search_page_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   BookSourceDto sse_decode_book_source_dto(SseDeserializer deserializer);
@@ -1378,6 +1386,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_book_search_dto(BookSearchDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_book_search_page_dto(
+    BookSearchPageDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_book_source_dto(BookSourceDto self, SseSerializer serializer);

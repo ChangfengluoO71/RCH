@@ -762,6 +762,8 @@ pub(crate) fn init_tables(conn: &Connection) -> Result<()> {
     normalize_legacy_tag_ids(conn)?;
     // ADR-020：存量书源 fingerprint 回填（幂等；新库无 NULL 行，零成本）。
     backfill_source_fingerprints(conn)?;
+    // 自愈：清理旧版“浏览即索引”写入 opaque 源 library_index 的 provider ID 影子行。
+    cleanup_opaque_provider_shadow_index_on(conn)?;
     Ok(())
 }
 
@@ -3260,6 +3262,58 @@ fn ensure_parent_chain_on(
 /// `parent_path`：Some = 显式父目录（**扁平路径源如夸克/115 必须传**，其 path 是
 /// fid 无层级前缀，从条目 path 推导父目录会错误地把子目录文件挂到根下）；
 /// None = 从条目 path 推导（本地/WebDAV 等层级路径源）。
+/// 远端 opaque provider（115/quark/百度/移动云盘）的浏览/下载标识是素材 ID，
+/// 不是 library_index 的规范逻辑路径。规范索引只由 remote_scan 发布。
+fn is_opaque_provider_source_type(source_type: &str) -> bool {
+    matches!(source_type, "115" | "quark" | "baidu" | "139")
+}
+
+/// opaque 源只允许源根（如 /3481445593719506553）及其子路径的规范逻辑路径。
+fn is_canonical_opaque_logical_path(root_norm: &str, path: &str) -> bool {
+    if root_norm.is_empty() || root_norm == "/" || !path.starts_with('/') {
+        return false;
+    }
+    let root = root_norm.trim_end_matches('/');
+    if root.is_empty() || root == "/" {
+        return false;
+    }
+    let root_prefix = if root.starts_with('/') {
+        root.to_string()
+    } else {
+        format!("/{root}")
+    };
+    path == root_prefix || path.starts_with(&format!("{root_prefix}/"))
+}
+
+/// 清理旧版“浏览即索引”遗留的 opaque provider ID 影子行（幂等自愈）。
+///
+/// 仅删除同时满足以下条件的行，避免影响未扫描/旧版本用户的合法离线索引：
+/// - 书源类型是 opaque provider；
+/// - 行本身没有 asset_kind / scan_generation（旧浏览快照或 legacy 爬取写入）；
+/// - path 不是以 '/' 开头的规范逻辑路径；
+/// - 该书源已经存在扫描发布的规范行（asset_kind/scan_generation 非空且存活）。
+fn cleanup_opaque_provider_shadow_index_on(conn: &Connection) -> Result<usize> {
+    let removed = conn.execute(
+        "DELETE FROM library_index
+         WHERE asset_kind IS NULL
+           AND scan_generation IS NULL
+           AND path NOT LIKE '/%'
+           AND source_id IN (
+               SELECT s.id FROM book_sources s
+               WHERE s.type IN ('115', 'quark', 'baidu', '139')
+                 AND EXISTS (
+                     SELECT 1 FROM library_index canonical
+                     WHERE canonical.source_id = s.id
+                       AND canonical.deleted = 0
+                       AND canonical.asset_kind IS NOT NULL
+                       AND canonical.scan_generation IS NOT NULL
+                 )
+           )",
+        [],
+    )?;
+    Ok(removed)
+}
+
 pub(crate) fn ensure_index_entry_on(
     conn: &Connection,
     source_id: &str,
@@ -3270,11 +3324,17 @@ pub(crate) fn ensure_index_entry_on(
     modified_at: Option<i64>,
     parent_path: Option<&str>,
 ) -> Result<()> {
-    let Some((fp, root)) = conn
+    let Some((fp, root, source_type)) = conn
         .query_row(
-            "SELECT fingerprint, path FROM book_sources WHERE id = ?1 AND deleted = 0",
+            "SELECT fingerprint, path, type FROM book_sources WHERE id = ?1 AND deleted = 0",
             params![source_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         )
         .optional()?
     else {
@@ -3296,6 +3356,26 @@ pub(crate) fn ensure_index_entry_on(
     if norm.is_empty() {
         return Ok(());
     }
+    let opaque_provider = is_opaque_provider_source_type(&source_type);
+    if opaque_provider && !is_canonical_opaque_logical_path(&root_norm, &norm) {
+        // 115/quark 等浏览快照与 legacy 爬取输入的是 provider 素材 ID；
+        // 它们绝不能被当作 library_index 路径落库，否则会生成第二棵影子树。
+        return Ok(());
+    }
+    // opaque 源的显式 parent_path 也必须位于规范命名空间；原始 ID 父目录
+    // 直接忽略并回退为按规范 path 推导父链。
+    let parent_path = if opaque_provider {
+        parent_path.and_then(|tp| {
+            let tp_norm = normalize_index_path(tp);
+            if is_canonical_opaque_logical_path(&root_norm, &tp_norm) {
+                Some(tp)
+            } else {
+                None
+            }
+        })
+    } else {
+        parent_path
+    };
     let now = now_ms();
 
     // 目标父目录：显式 parent_path 优先；否则从条目 path 推导。
@@ -7205,7 +7285,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_index_entry_flat_path_uses_explicit_parent_and_keeps_dir_name() {
+    fn ensure_index_entry_opaque_canonical_path_preserves_explicit_parent_and_dir_name() {
         let conn = schema_conn();
         let fp = compute_source_fingerprint("quark", None, "", Some("root-fid"));
         conn.execute(
@@ -7215,18 +7295,20 @@ mod tests {
         )
         .unwrap();
         let root_id = library_index_id(&fp, "root-fid");
+        let parent_path = "/root-fid/汉化组";
+        let parent_id = library_index_id(&fp, parent_path);
 
-        // 父目录条目已存在（浏览即索引写入的中文名）
+        // 规范扫描已发布的父目录（中文名/asset_kind 不能被浏览行覆盖）
         upsert_library_index_on(
             &conn,
             &LibraryIndexRow {
-                id: library_index_id(&fp, "dir-fid"),
+                id: parent_id.clone(),
                 source_id: "q1".into(),
                 parent_id: Some(root_id.clone()),
                 name: "汉化组".into(),
-                path: "dir-fid".into(),
+                path: parent_path.into(),
                 entry_type: "dir".into(),
-                asset_kind: None,
+                asset_kind: Some("ContainerDir".into()),
                 size: None,
                 modified_at: None,
                 cover_path: None,
@@ -7237,7 +7319,65 @@ mod tests {
         )
         .unwrap();
 
-        // 打标签补文件：显式父目录 = dir-fid（扁平路径，不能从 path 推导）
+        // 规范逻辑路径 + 显式父目录：落到规范 id，不按原始 provider id 建行
+        let file_path = "/root-fid/汉化组/某漫画.zip";
+        ensure_index_entry_on(
+            &conn,
+            "q1",
+            file_path,
+            "file",
+            "某漫画",
+            None,
+            None,
+            Some(parent_path),
+        )
+        .unwrap();
+        let (pid, name, path): (String, String, String) = conn
+            .query_row(
+                "SELECT parent_id, name, path FROM library_index WHERE id=?1",
+                params![library_index_id(&fp, file_path)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(pid, parent_id);
+        assert_eq!(name, "某漫画");
+        assert_eq!(path, file_path);
+
+        let (dir_name, dir_kind): (String, Option<String>) = conn
+            .query_row(
+                "SELECT name, asset_kind FROM library_index WHERE id=?1",
+                params![parent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(dir_name, "汉化组");
+        assert_eq!(dir_kind.as_deref(), Some("ContainerDir"));
+
+        // 规范路径下未补过的父目录自动补链，且只使用规范路径命名空间
+        let other_parent = "/root-fid/另一组";
+        let other_file = "/root-fid/另一组/另一本.pdf";
+        ensure_index_entry_on(
+            &conn,
+            "q1",
+            other_file,
+            "file",
+            "另一本",
+            None,
+            None,
+            Some(other_parent),
+        )
+        .unwrap();
+        let (dir_path, dir_parent): (String, String) = conn
+            .query_row(
+                "SELECT path, parent_id FROM library_index WHERE id=?1",
+                params![library_index_id(&fp, other_parent)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(dir_path, other_parent);
+        assert_eq!(dir_parent, library_index_id(&fp, "/root-fid"));
+
+        // 原始 provider id（115/夸克浏览快照的旧输入）即使带显式父目录也被拒绝
         ensure_index_entry_on(
             &conn,
             "q1",
@@ -7249,54 +7389,25 @@ mod tests {
             Some("dir-fid"),
         )
         .unwrap();
-
-        let (pid, name): (String, String) = conn
+        let shadow_count: i64 = conn
             .query_row(
-                "SELECT parent_id, name FROM library_index WHERE id=?1",
-                params![library_index_id(&fp, "file-fid")],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(pid, library_index_id(&fp, "dir-fid"));
-        assert_eq!(name, "某漫画");
-
-        // 父目录的中文名不被覆盖（父链补全保留已有 name）
-        let dir_name: String = conn
-            .query_row(
-                "SELECT name FROM library_index WHERE id=?1",
-                params![library_index_id(&fp, "dir-fid")],
+                "SELECT COUNT(*) FROM library_index WHERE source_id='q1' AND path IN ('file-fid','dir-fid','dir-fid/file-fid')",
+                [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(dir_name, "汉化组");
-
-        // 未浏览过的父目录：显式 parent 会自动补父目录条目（挂根）
-        ensure_index_entry_on(
-            &conn,
-            "q1",
-            "file2-fid",
-            "file",
-            "另一本",
-            None,
-            None,
-            Some("dir2-fid"),
-        )
-        .unwrap();
-        let dir2: (String, String) = conn
+        assert_eq!(shadow_count, 0);
+        let total: i64 = conn
             .query_row(
-                "SELECT parent_id, entry_type FROM library_index WHERE id=?1",
-                params![library_index_id(&fp, "dir2-fid")],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT COUNT(*) FROM library_index WHERE source_id='q1'",
+                [],
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(dir2.0, root_id);
-        assert_eq!(dir2.1, "dir");
+        assert_eq!(total, 5, "existing parent + file + other parent/file + canonical /root-fid row");
     }
-
     #[test]
-    fn parent_chain_never_resets_existing_hierarchy() {
-        // 实测 bug：多级扁平目录（夸克/115），浏览深层时父链补全会把
-        // 已存在目录的 parent 错误重置为根，层级被逐层拍平。
+    fn parent_chain_never_resets_existing_hierarchy_for_canonical_paths() {
         let conn = schema_conn();
         let fp = compute_source_fingerprint("quark", None, "", Some("root-fid"));
         conn.execute(
@@ -7305,36 +7416,49 @@ mod tests {
             params![fp],
         )
         .unwrap();
-        let root_id = library_index_id(&fp, "root-fid");
+        let root_row_id = library_index_id(&fp, "/root-fid");
+        // 规范根行已由扫描/父链发布
+        upsert_library_index_on(
+            &conn,
+            &LibraryIndexRow {
+                id: root_row_id.clone(),
+                source_id: "q1".into(),
+                parent_id: Some(library_index_id(&fp, "root-fid")),
+                name: "root-fid".into(),
+                path: "/root-fid".into(),
+                entry_type: "dir".into(),
+                asset_kind: Some("PlainDir".into()),
+                size: None,
+                modified_at: None,
+                cover_path: None,
+                hash: None,
+                updated_at: 1,
+                deleted: false,
+            },
+        )
+        .unwrap();
 
-        // 浏览 A（根下）：A.parent = root
-        ensure_index_entry_on(
-            &conn,
-            "q1",
-            "fidA",
-            "dir",
-            "A",
-            None,
-            None,
-            Some("root-fid"),
-        )
-        .unwrap();
-        // 浏览 B（A 下）：B.parent = A；父链补 A（已存在，不动）
-        ensure_index_entry_on(&conn, "q1", "fidB", "dir", "B", None, None, Some("fidA")).unwrap();
-        // 浏览 C（B 下，含漫画）：C.parent = B；父链补 B（**不得重置为 root**）
-        ensure_index_entry_on(&conn, "q1", "fidC", "dir", "C", None, None, Some("fidB")).unwrap();
-        // C 下打标签的书：file.parent = C；父链补 C（不得重置）
-        ensure_index_entry_on(
-            &conn,
-            "q1",
-            "fileF",
-            "file",
-            "漫画",
-            None,
-            None,
-            Some("fidC"),
-        )
-        .unwrap();
+        let paths = [
+            "/root-fid/A",
+            "/root-fid/A/B",
+            "/root-fid/A/B/C",
+            "/root-fid/A/B/C/漫画.zip",
+        ];
+        for (idx, path) in paths.iter().enumerate() {
+            let parent = if idx == 0 { "/root-fid" } else { paths[idx - 1] };
+            let is_file = idx == paths.len() - 1;
+            ensure_index_entry_on(
+                &conn,
+                "q1",
+                path,
+                if is_file { "file" } else { "dir" },
+                if is_file { "漫画.zip" } else { path.rsplit('/').next().unwrap() },
+                None,
+                None,
+                Some(parent),
+            )
+            .unwrap();
+        }
 
         let parent_of = |id: &str| -> String {
             conn.query_row(
@@ -7344,21 +7468,36 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(parent_of(&library_index_id(&fp, "fidA")), root_id);
+        assert_eq!(parent_of(&library_index_id(&fp, paths[0])), root_row_id);
         assert_eq!(
-            parent_of(&library_index_id(&fp, "fidB")),
-            library_index_id(&fp, "fidA")
+            parent_of(&library_index_id(&fp, paths[1])),
+            library_index_id(&fp, paths[0])
         );
         assert_eq!(
-            parent_of(&library_index_id(&fp, "fidC")),
-            library_index_id(&fp, "fidB")
+            parent_of(&library_index_id(&fp, paths[2])),
+            library_index_id(&fp, paths[1])
         );
         assert_eq!(
-            parent_of(&library_index_id(&fp, "fileF")),
-            library_index_id(&fp, "fidC")
+            parent_of(&library_index_id(&fp, paths[3])),
+            library_index_id(&fp, paths[2])
         );
+        let root_kind: Option<String> = conn
+            .query_row(
+                "SELECT asset_kind FROM library_index WHERE id=?1",
+                params![root_row_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(root_kind.as_deref(), Some("PlainDir"));
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM library_index WHERE source_id='q1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 5);
     }
-
     #[test]
     fn replace_library_index_soft_deletes_removed_entries() {
         let conn = schema_conn();
@@ -8013,5 +8152,52 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM read_records", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn cleanup_removes_only_opaque_shadow_rows_when_canonical_scan_exists() {
+        let conn = schema_conn();
+        conn.execute_batch(
+            "INSERT INTO book_sources (id, type, name, path, url, fingerprint, updated_at, deleted) VALUES
+             ('q115','115','115','3481445593719506553',NULL,'fp115',1,0),
+             ('qquark','quark','漫画','39954038aa',NULL,'fpquark',1,0),
+             ('qlegacy','115','旧115','oldroot',NULL,'fpold',1,0),
+             ('qlocal','local','本地','D:/Comics',NULL,'fplocal',1,0);
+             INSERT INTO library_index (id,source_id,parent_id,name,path,entry_type,asset_kind,scan_generation,deleted,updated_at) VALUES
+             ('c1','q115',NULL,'C106.zip','/3481445593719506553/日漫/C106.zip','dir','ContainerDir',1,0,1),
+             ('c2','q115',NULL,'C106.zip','/3481445593719506553/日漫/C106.zip/C106.zip','file','ArchiveFile',1,0,1),
+             ('s1','q115',NULL,'C106.zip','3502050270244767738','dir',NULL,NULL,0,1),
+             ('s2','q115',NULL,'C106.zip','e50m0byhn8o5jzhro','file',NULL,NULL,0,1),
+             ('c3','qquark',NULL,'root','/39954038aa','dir','PlainDir',1,0,1),
+             ('s3','qquark',NULL,'妖刀.pdf','91f050ab24994f33bc036f739a030b31','file',NULL,NULL,0,1),
+             ('s4','qlegacy',NULL,'旧书.zip','1234567890','file',NULL,NULL,0,1),
+             ('c4','qlocal',NULL,'a.cbz','D:/Comics/a.cbz','file',NULL,NULL,0,1);
+             INSERT INTO read_records (key,source_id,source_type,path,title,last_page,read_count,last_read_at,stable_id,updated_at,deleted)
+             VALUES ('rec1','q115','115','e50m0byhn8o5jzhro','C106',0,1,1,NULL,1,0);",
+        )
+        .unwrap();
+
+        let removed = cleanup_opaque_provider_shadow_index_on(&conn).unwrap();
+        assert_eq!(
+            removed, 3,
+            "only scanned opaque sources lose legacy provider-ID rows"
+        );
+
+        let remaining: Vec<String> = conn
+            .prepare("SELECT id FROM library_index ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert_eq!(remaining, vec!["c1", "c2", "c3", "c4", "s4"]);
+        let rec: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM read_records WHERE key='rec1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rec, 1, "cleanup must not touch reading records");
     }
 }

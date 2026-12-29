@@ -14,6 +14,7 @@ import 'package:app/store/eh_daily_coordinator.dart';
 import 'package:app/store/eh_daily_background_bootstrap.dart';
 import 'package:app/store/eh_daily_background_sources.dart';
 import 'package:app/store/credential_vault.dart';
+import 'package:app/store/desktop_tray_controller.dart';
 import 'package:app/store/eh_subscription_store.dart';
 import 'package:app/store/cloud115_bt_daily_workflow.dart';
 import 'package:app/store/cloud115_session.dart';
@@ -391,6 +392,7 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
   String? _lastWindowCaptionKey;
   late final AppLifecycleListener _windowLifecycleListener;
   final ExitRequestGate _exitRequestGate = ExitRequestGate();
+  bool _bypassTrayOnce = false;
 
   bool get _isWindows => defaultTargetPlatform == TargetPlatform.windows;
 
@@ -400,6 +402,9 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _windowLifecycleListener = AppLifecycleListener(onResume: _onWindowResume);
     if (_isWindows) {
+      DesktopTrayController.install(
+        onTrayExitRequested: _handleTrayExitRequested,
+      );
       final settings = LibraryStore.instance.settings;
       _lastWindowMaterialSetting = settings.windowMaterial;
       _lastWindowThemeModeSetting = settings.themeMode;
@@ -414,7 +419,56 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
     action: _handleAppExitRequest,
   );
 
+  Future<void> _handleTrayExitRequested() async {
+    if (!mounted) return;
+    // Tray menu "退出 RCH" must run the real exit flow once, bypassing the
+    // tray-hide branch while still honoring active-task protection.
+    _bypassTrayOnce = true;
+    await DesktopTrayController.requestClose();
+  }
+
   Future<AppExitResponse> _handleAppExitRequest() async {
+    if (_isWindows) {
+      final bypassTray = _bypassTrayOnce;
+      _bypassTrayOnce = false;
+      var saved = LibraryStore.instance.settings.desktopExitBehavior;
+      var route = DesktopExitBehavior.route(
+        savedBehavior: saved,
+        bypassTray: bypassTray,
+      );
+      if (route == DesktopExitRoute.ask) {
+        final dialogContext = AiUpscaleManager.navigatorKey.currentContext;
+        if (dialogContext == null || !dialogContext.mounted) {
+          return AppExitResponse.cancel;
+        }
+        final choice = await showRchDialog<String>(
+          context: dialogContext,
+          barrierDismissible: false,
+          builder: (_) => const DesktopExitBehaviorDialog(),
+        );
+        if (choice == null) return AppExitResponse.cancel;
+        saved = DesktopExitBehavior.normalize(choice);
+        route = DesktopExitBehavior.route(savedBehavior: saved);
+        final store = LibraryStore.instance;
+        store.settings.desktopExitBehavior = saved;
+        store.updateSettings(store.settings);
+        unawaited(store.flushPendingSave());
+      }
+      if (route == DesktopExitRoute.hideToTray) {
+        // Do NOT take the exit barriers: background scan/cover/monitor work
+        // must keep running while the main window is hidden in the tray.
+        final hidden = await DesktopTrayController.hideToTray();
+        if (!hidden) {
+          final ctx = AiUpscaleManager.navigatorKey.currentContext;
+          if (ctx != null && ctx.mounted) {
+            ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+              const SnackBar(content: Text('无法隐藏到系统托盘，RCH 保持打开。')),
+            );
+          }
+        }
+        return AppExitResponse.cancel;
+      }
+    }
     final registry = LongTaskRegistry.instance;
     final taskAdmissionBarrier = registry.beginExitBarrier();
     final nativeBarrierRequestId = BigInt.from(
@@ -698,6 +752,7 @@ class _RchAppState extends State<RchApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     if (_isWindows) {
       LibraryStore.instance.removeListener(_onSettingsChanged);
+      DesktopTrayController.uninstall();
     }
     _windowLifecycleListener.dispose();
     super.dispose();

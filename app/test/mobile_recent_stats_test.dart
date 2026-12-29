@@ -303,7 +303,7 @@ void main() {
     expect(find.text('还没有可读漫画'), findsNothing);
   });
 
-  testWidgets('最近阅读筛选无结果时显示专属空态和清除入口', (tester) async {
+  testWidgets('最近页无本地筛选入口：放大镜直达跨书源搜索并可退出回最近', (tester) async {
     final record = _recordFixture(
       path: 'latest.cbz',
       title: 'P1 Search Fixture',
@@ -317,18 +317,26 @@ void main() {
       catalogSources: [_availabilityFixture()],
     );
 
-    await tester.tap(find.byTooltip('搜索范围'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('筛选最近阅读'));
-    await tester.pump();
-    await tester.enterText(find.byType(TextField), 'not-present');
-    await tester.pump();
+    expect(find.byTooltip('搜索范围'), findsNothing);
+    expect(find.byTooltip('跨书源搜索'), findsOneWidget);
+    expect(find.text('P1 Search Fixture'), findsOneWidget);
 
-    expect(find.text('没有匹配的最近阅读'), findsOneWidget);
-    expect(find.text('清除筛选'), findsOneWidget);
-    await tester.tap(find.text('清除筛选'));
+    await tester.tap(find.byTooltip('跨书源搜索'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final field = find.byKey(const ValueKey<String>('cross-search-field'));
+    expect(field, findsOneWidget);
+    expect(find.text('筛选最近阅读'), findsNothing);
+    expect(find.text('搜索你的漫画库'), findsOneWidget);
+    await tester.enterText(field, 'not-present');
+    await tester.pump();
+    expect(find.text('没有匹配的最近阅读'), findsNothing);
+    expect(find.text('筛选最近阅读'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey<String>('cross-search-exit')));
     await tester.pump();
     expect(find.text('P1 Search Fixture'), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('cross-search-field')), findsNothing);
   });
 
   testWidgets('统计空态提供书源入口而不编造统计指标', (tester) async {

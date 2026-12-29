@@ -217,10 +217,9 @@ Future<void> dbUpsertLibraryIndexEntries({
   entries: entries,
 );
 
-/// 整源重建（首次全量刷新 / 增量合并后替换）：
-/// - 传入条目 upsert（deleted=0）；
-/// - 该源旧索引中**不在新集合**的条目改为软删（deleted=1, updated_at=now），
-///   使"文件消失"能以墓碑进入同步传播，而不是硬删除丢失历史。
+/// Legacy whole-source replacement. Local sources may tombstone absent rows;
+/// known remote sources only upsert live rows. Unknown or missing sources and
+/// remote tombstones are rejected without writing any rows.
 Future<void> dbReplaceSourceLibraryIndex({
   required String sourceId,
   required List<LibraryIndexDto> entries,

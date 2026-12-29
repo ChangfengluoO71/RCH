@@ -1,6 +1,34 @@
 # RCH 当前项目状态
 
-## 2026-12-27 远程大书源改造（P1 安全修复 + P2 逐页暂存原型，未发布）
+## 2026-12-29 v0.7.7 发布（远程扫描收敛、云端去重、搜索改版与桌面退出行为）
+
+状态：**v0.7.7 已发布**（tag `v0.7.7` 触发 GitHub Release 工作流构建 Windows 安装包与 Android 分 ABI APK；`master` 已推送并在发布前通过 CI 门禁）。本节取代下方 2026-12-28 / 2026-12-27 小节的“未提交/未推送/未发布”工作树状态；旧小节保留为历史证据，不再代表当前状态。
+
+- 版本与发布说明：`app/pubspec.yaml` 为 `0.7.7+100707`，Android versionCode `100707`；发布说明见 [release_notes_v0.7.7.md](../releases/release_notes_v0.7.7.md)，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+- 远程大书源扫描：P1 安全修复 + P2 逐页暂存收敛（独立 `remote_scan_dir_progress` / `remote_scan_listing_pages` / `remote_scan_schema_migrations`，末页单事务合并整目录条目与指纹，断点续扫/暂停/取消 fencing，迁移与完成证明口径保持 ENUMERATED/PARTIAL）；第六轮独立只读复审 PASS 仅限隔离自动化范围，10k/100k 规模、真实 Provider/强杀恢复仍 NOT_RUN。
+- 云端索引去重与搜索修复：opaque 云端源不再写入原始 provider ID 影子行，启动幂等清理旧影子行（MuMu 实测清理 115 252 行 + 夸克 293 行，总行 1594→1049，非规范行 0）；跨书源搜索仅返回可阅读漫画单元，修复 JOIN 排序歧义与空标题回退。
+- 跨书源搜索改版：真实总数分页接口与本地搜索历史（最多 12 条）、手机首页直达/token 化标签/封面卡片/加载错误空态重试/自动分页、宽屏居中双列卡片与空输入聚焦历史浮层；Windows 实拍 OCR 验证展开、回填/删除/清空与点击外部收起。
+- Windows 桌面退出行为：设置→外观与布局新增退出到托盘/直接退出，首次关闭弹窗选择并记住；托盘左键/双击恢复、右键显示主窗口/退出 RCH（复用真实关闭流程与活动任务保护）；托盘菜单人工点击/实拍 NOT_RUN。
+- 发布前验证：`flutter analyze --no-pub` 无问题；Flutter 全量 **689 passed / 1 skipped**；Rust `RUSTFLAGS=-D warnings cargo check --locked --all-targets` 通过；Rust 全量串行 lib **658 passed / 6 ignored** 且全部集成测试通过；Windows/Android debug 构建与验证完成。正式签名发布包由 tag 触发的 Release 工作流产出。
+- 文档：README、用户手册、CHANGELOG、CURRENT_STATE、HANDOVER、`docs/development/setup.md` 发布流程与 `docs/releases/release_notes_v0.7.7.md` 同步更新。
+
+## 历史：2026-12-28 P2 逐页暂存收敛（已纳入 v0.7.7 发布；第六轮独立复审 PASS 限隔离自动化）
+
+> 历史记录：以下为 2026-12-28 候选工作树状态，其中“未提交/未推送/未发布”已被上方 v0.7.7 发布取代。
+
+状态：**已实施、前五轮独立只读复审 FAIL 的代码级发现全部修复并在 v6 快照重跑隔离自动化验证通过；第六轮 fresh-context 独立只读复审 PASS（Status/Spec Compliance/Chain Integrity/Test Evidence PASS，仅限隔离自动化范围，无 Critical/Important）。不阻断提交/合入；仍为未提交/未推送/未发布/未验收候选，不可发布；真实设备/Provider、10 万条规模、真实恢复链路、E2E saw_waiting/recover_due 强断言等 NOT_RUN。**
+改动位于 `D:/Projects/RCH-v071` 工作树（HEAD `2a53464` 之上，未提交）；设计/实施/证据/复审记录见
+[`.trellis/tasks/12-27-p1-remote-safety/`](../../.trellis/tasks/12-27-p1-remote-safety/)（[p2-design.md](../../.trellis/tasks/12-27-p1-remote-safety/p2-design.md)、
+[implement.md](../../.trellis/tasks/12-27-p1-remote-safety/implement.md)、[verify.md](../../.trellis/tasks/12-27-p1-remote-safety/verify.md)、
+[review.md](../../.trellis/tasks/12-27-p1-remote-safety/review.md)）。下面 2026-12-27 小节保留为上一版原型状态，其中 P2 部分已被本节取代。
+
+- P2 收敛（本轮实施）：未完成页只写新表 `remote_scan_dir_progress/remote_scan_listing_pages`，旧 `remote_scan_listing_stage` 只写完整目录行（旧 build 不会发布半截目录）；一次性迁移 marker `p2-page-stage-v1` 丢弃原型半成品并清空不可靠游标，旧完整行仅在新增列时提升/保留；`commit_listing_page_fenced` 单事务提交页、累计目录分类/游标/resumed_pages/预览，末页全页合并计算整目录指纹并返回全部页 significant 条目（修复多 pass 丢子目录/封面、末页 plain 覆盖分类、unchanged 漏书）；`commit_listing_page_fenced`/stage_directory 均单事务并 commit 后通知 revision。
+- 断点续扫/取消（本轮实施+两轮复审修复）：`rebuild_resume_frontier_on` 从完整 stage + progress cursor + 未访问子目录重建前沿（读取 progress incremental、同深度按路径排序、跳过永久失败目录），worker 每 pass 重建 engine 后激活 durable frontier 并重注册 asset/directory/root 路由；`commit_listing_page_fenced` 同事务持久化子目录 opaque provider 路径，成功重列清除 waiting_retry 行；关键修复：adapter 始终接收逻辑 parent path（provider id 由 adapter path_ids 映射），避免 opaque 嵌套目录子项挂到 /fid-xxx；永久失败时同事务清除该目录 pending/pages/progress/子预览，不再阻塞 finalize；取消在 fenced 事务内复用 `discard_staged_generation_on` 清理未提交 pages/progress/stage/pending/cover_stage/preview 与 cover_job，允许暂停/中断后取消（含重启无内存 job fallback），已首次扫描渐进发布的目录保留；暂停保留进度并支持同逻辑扫描续跑；Cancelled 与 Io/storage 等非目录级错误绝不再写 failed 或清已提交暂存（仅真正 directory-scoped 永久失败清理），worker 终态仅真正 directory-scoped 错误进入 PARTIAL，其余错误保持 interrupted/degraded 与正确 error_code；三处预览后代清理改为 BINARY 精确前缀 substr（区分大小写、不解释 %/_/反斜杠），清理 preview 后 bump view revision 并通知。
+- 完成证明/视图：`completion_verified` 写入 stage 与 `remote_listing_state`（含 unchanged 快路径），本阶段终态保持硬性 `ENUMERATED/PARTIAL` 不升级 `VERIFIED`；`directory_view_on` 区分进行中 progress（listing_complete=false）与完整 stage preview（true），新 generation 原子复制完整 stage+preview 并清理旧代际未提交行；library 随机/搜索预览可读 predicate 接受 progress 证明，进行中页预览可读；`migrate` 不再无条件 promote legacy 行（新列 DEFAULT 1，legacy writer 拒绝 partial）。
+- 验证（2026-12-28 v6 最终快照，隔离 APPDATA/LOCALAPPDATA/TEMP/CARGO_TARGET_DIR、离线、假源）：Rust 全量串行（lib + `cargo test --tests`）828 passed / 0 failed / 7 ignored / 12 filtered（lib 655 passed/6 ignored）；`remote_scan_contract` 19、`remote_scan_p1_contract` 22 passed/1 ignored；worker 真实终态函数 `finalize_worker_outcome` 回归（Provider/Unsupported/RangeUnavailable × 有/无 progress：degraded+error_code/无 failed/pages+progress+preview 保留/未 finalize/恢复原根与 cursor）与精确前缀大小写敏感清理/notify 测试通过；假夸克端到端 500 本/50 页两轮含 429 重试 40.14s 通过；Flutter `analyze --no-pub` 无问题、`flutter test --no-pub` 676 passed/1 skipped，三份真实 DLL FFI smoke（含 remote scan 两轮 429）通过（DLL sha256 `e7c23c2f78afe1ca2ef473c31a12da464af5c10142744cc374e34e46b3535f37`）。
+- NOT_RUN/限制：10,000/100,000 条规模、Android/Windows 真机与安装包、真实 Provider、真实进程强杀重启、opaque provider 真实深层账号、429 后 worker 退出由 recover_due 自动恢复端到端均 NOT_RUN；P1/FFI 独立复审子代理因配额失败未形成结论。测试断言增强（失败记录/typed/去掉 if false 死代码；完整 stage preview=true），未放宽 fencing；降级兼容仅开发原型库旧列默认 0 的限制见 implement.md；详情/证据/复审见任务目录 implement.md/verify.md/review.md。
+
+## 2026-12-27 远程大书源改造（P1 安全修复 + P2 逐页暂存原型，未发布；P2 原型部分已被 12-28 收敛取代）
 
 状态：**未提交、未合入、未发布**；真实设备/Provider 与 10 万条规模 NOT_RUN。独立只读复审结论为不通过（静态发现三类问题），合并冻结。
 改动位于 `D:/Projects/RCH-v071` 工作树（v0.7.6 之上，未提交）；设计与交接记录在
@@ -21,9 +49,16 @@
 - 未做：P2 设计复审后的 schema/迁移（断点续扫回滚边界、旧 schema 兼容）、Dart→DLL 回归、隔离窗口、
   Android 真机；封面按需/预算、失效条目状态机留待后续阶段。
 
-> 当前状态唯一入口。最后核验：2026-12-25（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.6 收口记录见 [release notes](../archive/releases/release_notes_v0.7.6.md)；v0.7.5 收口记录见 [release notes](../archive/releases/release_notes_v0.7.5.md)；v0.7.4 收口记录见 [release notes](../archive/releases/release_notes_v0.7.4.md)、[收藏任务](../../.trellis/tasks/12-24-book-favorites/implement.md) 与 [115 重登封面恢复任务](../../.trellis/tasks/12-24-cover-relogin-recovery/implement.md)；v0.7.3 收口记录见 [release notes](../archive/releases/release_notes_v0.7.3.md)、[扫描/海报墙快路径任务](../../.trellis/tasks/12-22-scan-poster-fast-path/implement.md) 与 [EH/115 长任务与增量清理任务](../../.trellis/tasks/12-23-eh115-subscription-resilience/implement.md)。
+> 当前状态唯一入口。最后核验：2026-12-29（Asia/Shanghai）。版本发布信息以 GitHub Release 为准；功能/验收分层以本文件为准。历史证据见 [2026-10-25 核验报告](../../audit/rch-next-step-2026-10-25/EVIDENCE_REPORT.md) 与 2026-10-30 的 OpenList 协议验证记录；v0.7.7 收口记录见 [release notes](../releases/release_notes_v0.7.7.md)；v0.7.6 收口记录见 [release notes](../archive/releases/release_notes_v0.7.6.md)；v0.7.5 收口记录见 [release notes](../archive/releases/release_notes_v0.7.5.md)；v0.7.4 收口记录见 [release notes](../archive/releases/release_notes_v0.7.4.md)、[收藏任务](../../.trellis/tasks/12-24-book-favorites/implement.md) 与 [115 重登封面恢复任务](../../.trellis/tasks/12-24-cover-relogin-recovery/implement.md)；v0.7.3 收口记录见 [release notes](../archive/releases/release_notes_v0.7.3.md)、[扫描/海报墙快路径任务](../../.trellis/tasks/12-22-scan-poster-fast-path/implement.md) 与 [EH/115 长任务与增量清理任务](../../.trellis/tasks/12-23-eh115-subscription-resilience/implement.md)。
 
-## 版本与代码基线
+## v0.7.7 版本基线（当前，2026-12-29）
+
+- 当前发布版本：**v0.7.7**（`app/pubspec.yaml` 为 `0.7.7+100707`；Release 工作流 Android versionCode = `100000 + major*10000 + minor*100 + patch`，`0.7.7 → 100707`），tag `v0.7.7`，发布说明 [release_notes_v0.7.7.md](../releases/release_notes_v0.7.7.md)。
+- 当前发布基线：`master` 上的 v0.7.7 发布提交；包含远程大书源扫描 P1 安全修复 + P2 逐页暂存收敛、opaque 云端源影子索引清理与跨书源搜索修复、跨书源搜索 UI 改版（含宽屏搜索历史浮层）、Windows 桌面退出行为/系统托盘；继承 v0.7.6 的添加书源即自动扫描、浅层优先 BFS、首次扫描渐进索引、预览与续扫。
+- v0.7.7 已验证：`flutter analyze --no-pub` 无问题；Flutter 全量 **689 passed / 1 skipped**；Rust `RUSTFLAGS=-D warnings cargo check --locked --all-targets` 通过；Rust 全量串行测试 lib **658 passed / 6 ignored** 且全部集成测试通过；Windows debug 构建运行，Android debug APK 构建并在 MuMu 验证夸克在线全链路、115/夸克影子行清理（1594→1049 行，非规范 0）、跨书源搜索去重与重启持久化；Windows 宽屏历史浮层实拍展开与点击外部收起。正式签名 Windows 安装包与分 ABI Android APK 由 tag 触发 Release 工作流产出。
+- v0.7.7 NOT_RUN：收敛后 P2 的 10,000/100,000 条规模压测、真实 Provider 与真实进程强杀恢复端到端、Windows 托盘菜单人工点击/实拍、正式签名安装包/Release APK 的安装验收。任务证据见 [12-27 远程扫描任务](../../.trellis/tasks/12-27-p1-remote-safety/) 与 [12-28 桌面/MuMu/搜索任务](../../.trellis/tasks/12-28-desktop-tray-mumu-qa/)。
+
+## 版本与代码基线（v0.7.6 及以前，历史）
 
 - 当前发布版本：**v0.7.6**（仓库 `app/pubspec.yaml` 为 `0.7.6+100706`；Release 工作流按 tag 计算 Android versionCode = `100000 + major*10000 + minor*100 + patch`，`0.7.6 → 100706`）。
 - 当前发布基线：`master` 上的 v0.7.6 发布提交；v0.7.6 包含添加书源后立即自动扫描（复用验证会话不二次重连）、浅层优先 BFS、首次扫描渐进写入正式索引、扫描预览并入随机/计数/搜索/书源列表、启动自动续扫 interrupted 扫描，并继承 v0.7.5 的全格式流式优先级、条漫/阅读历史修复、首页路径与任务面板，及 v0.7.4 的漫画收藏、115 重登恢复、孤儿封面回收。

@@ -281,7 +281,7 @@ pub fn recover_all_interrupted_scans(conn: &Connection) -> Result<u32> {
 }
 
 /// 按 `source_id` 直连的 remote_* 表（**只列确有该列的表**；表名是白名单常量，非外部输入）。
-const REMOTE_SOURCE_SCOPED_TABLES: [&str; 15] = [
+const REMOTE_SOURCE_SCOPED_TABLES: [&str; 21] = [
     "remote_scan_state",
     "remote_scan_config",
     "remote_scan_epoch",
@@ -297,6 +297,12 @@ const REMOTE_SOURCE_SCOPED_TABLES: [&str; 15] = [
     "remote_listing_state",
     "remote_directory_cover",
     "remote_view_revision",
+    "remote_scan_run",
+    "remote_scan_dir_task",
+    "remote_scan_directory_route",
+    "remote_deletion_evidence",
+    "remote_scan_dir_progress",
+    "remote_scan_listing_pages",
 ];
 
 /// 按 `book_key` 前缀（`<type>|<source_id>|%`）关联的 remote_* 表。
@@ -700,12 +706,15 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         )?;
     }
     // Logical scan state machine + per-directory task state.
+    let mut added_stage_directory_complete = false;
     for (table, column, definition) in [
         ("remote_scan_pending", "cursor", "TEXT"),
         ("remote_scan_pending", "resumed_pages", "INTEGER NOT NULL DEFAULT 0"),
         ("remote_scan_pending", "copy_generation", "INTEGER") ,
-        ("remote_scan_listing_stage", "directory_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("remote_scan_listing_stage", "directory_complete", "INTEGER NOT NULL DEFAULT 1"),
         ("remote_scan_listing_stage", "completion_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("remote_scan_listing_stage", "force_recheck", "INTEGER NOT NULL DEFAULT 0"),
+        ("remote_scan_listing_stage", "descend_children", "INTEGER NOT NULL DEFAULT 1"),
         ("remote_listing_state", "completion_verified", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let exists: bool = conn.query_row(
@@ -718,13 +727,20 @@ pub fn migrate(conn: &Connection) -> Result<()> {
                 &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
                 [],
             )?;
+            if table == "remote_scan_listing_stage" && column == "directory_complete" {
+                added_stage_directory_complete = true;
+            }
         }
     }
-    // Older rows staged by pre-P1 code always represented a full directory.
-    conn.execute(
-        "UPDATE remote_scan_listing_stage SET directory_complete=1 WHERE directory_complete=0",
-        [],
-    )?;
+    // Pre-P2 rows staged by older builds always represented a full directory.
+    // Only the one-time ALTER that introduced the column may promote them;
+    // new partial progress never lives in this table at all.
+    if added_stage_directory_complete {
+        conn.execute(
+            "UPDATE remote_scan_listing_stage SET directory_complete=1 WHERE directory_complete=0",
+            [],
+        )?;
+    }
     // Natural sort key on published/preview rows and the parent lookup index
     // used by the bounded directory read path.  Existing rows start NULL and
     // are filled lazily by the next publish; the read path handles NULL.
@@ -788,8 +804,71 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             evidence_kind TEXT NOT NULL,
             recorded_at INTEGER NOT NULL,
             PRIMARY KEY(source_id,generation)
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS remote_scan_schema_migrations (
+            name TEXT PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+         );
+         -- P2 durable page progress. These two tables are intentionally new:
+         -- older builds only know remote_scan_listing_stage, which keeps the
+         -- legacy contract: one row = one complete staged directory.
+         CREATE TABLE IF NOT EXISTS remote_scan_dir_progress (
+            source_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            logical_path TEXT NOT NULL,
+            session_epoch TEXT NOT NULL DEFAULT '',
+            incremental INTEGER NOT NULL DEFAULT 0,
+            force_recheck INTEGER NOT NULL DEFAULT 0,
+            asset_kind TEXT NOT NULL DEFAULT 'PlainDir',
+            page_count INTEGER NOT NULL DEFAULT 0,
+            next_cursor TEXT,
+            resumed_pages INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(source_id,generation,logical_path)
+         );
+         CREATE TABLE IF NOT EXISTS remote_scan_listing_pages (
+            source_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            logical_path TEXT NOT NULL,
+            page_index INTEGER NOT NULL,
+            page_fingerprint TEXT NOT NULL,
+            entries_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(source_id,generation,logical_path,page_index)
+         );
+         CREATE INDEX IF NOT EXISTS idx_remote_listing_pages_progress
+            ON remote_scan_listing_pages(source_id,generation,logical_path,page_index);
+         CREATE INDEX IF NOT EXISTS idx_remote_dir_progress_gen
+            ON remote_scan_dir_progress(source_id,generation);",
     )?;
+    let p2_page_stage_migrated: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM remote_scan_schema_migrations WHERE name='p2-page-stage-v1')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !p2_page_stage_migrated {
+        // The prototype stored partial pages in the legacy table and kept
+        // cursors only in memory/an unreliable pending column. On the first
+        // execution of this migration discard those untrusted partial rows
+        // (old-schema rows promoted by ALTER carry directory_complete=1 and
+        // are NOT touched) and clear unreliable pending cursors. The frontier
+        // rebuild re-lists affected directories from scratch.
+        conn.execute(
+            "DELETE FROM remote_scan_listing_stage WHERE directory_complete=0",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE remote_scan_pending SET cursor=NULL,resumed_pages=0",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO remote_scan_schema_migrations(name,applied_at) VALUES('p2-page-stage-v1',?1)",
+            params![crate::db::now_ms()],
+        )?;
+    }
+    // Never promote legacy-table rows again after the one-time migration.
+    // From this version on, partial page progress lives ONLY in the new
+    // progress/page tables and the legacy table is complete-only by contract.
     Ok(())
 }
 
@@ -985,7 +1064,19 @@ pub(crate) fn record_interrupted_fenced(conn: &Connection, source_id: &str, gene
     if !current_generation_is_active_with_epoch(&tx, source_id, generation, "Running", epoch)? { return Err(rusqlite::Error::InvalidQuery); }
     if tx.execute("UPDATE remote_scan_state SET status='interrupted',error_code=?1 WHERE source_id=?2 AND generation=?3 AND status='Running'", params![code,source_id,generation])? != 1 { return Err(rusqlite::Error::InvalidQuery); }
     if tx.execute("UPDATE remote_scan_config SET status='degraded',updated_at=?1 WHERE source_id=?2 AND generation=?3", params![crate::db::now_ms(),source_id,generation])? != 1 { return Err(rusqlite::Error::InvalidQuery); }
-    set_scan_run_state_on(&tx,source_id,generation,"PAUSED",Some(code),0,false)?;
+    // Retry/auth pauses already recorded WAITING_RETRY or BLOCKED in the run
+    // ledger; keep that resumable deadline instead of overwriting it with a
+    // generic PAUSED while only the scan_state row becomes interrupted.
+    let current_run: Option<String> = tx
+        .query_row(
+            "SELECT state FROM remote_scan_run WHERE source_id=?1",
+            [source_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if !matches!(current_run.as_deref(), Some("WAITING_RETRY") | Some("BLOCKED")) {
+        set_scan_run_state_on(&tx,source_id,generation,"PAUSED",Some(code),0,false)?;
+    }
     tx.commit()
 }
 
@@ -1008,12 +1099,22 @@ pub fn rebind_resumed_epoch_on(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut changed = 0usize;
-    for table in ["remote_scan_pending", "remote_scan_listing_stage", "remote_cover_stage"] {
+    for table in [
+        "remote_scan_pending",
+        "remote_scan_listing_stage",
+        "remote_scan_dir_progress",
+        "remote_cover_stage",
+    ] {
         changed += tx.execute(
             &format!("UPDATE {table} SET session_epoch=?1 WHERE source_id=?2 AND generation=?3 AND session_epoch<>?1"),
             params![session_epoch, source_id, generation],
         )?;
     }
+    changed += tx.execute(
+        "UPDATE remote_scan_preview SET session_epoch=?1
+         WHERE source_id=?2 AND generation=?3 AND session_epoch<>?1",
+        params![session_epoch, source_id, generation],
+    )?;
     // Cover jobs discovered before the restart were bound to the previous
     // epoch; the cover worker only claims jobs bound to the current epoch,
     // so they must follow the same logical scan to the new fencing epoch.
@@ -1348,6 +1449,22 @@ pub(crate) fn invalidate_source_proof_on(conn: &Connection, source_id: &str) -> 
         "DELETE FROM remote_scan_listing_stage WHERE source_id=?1",
         [source_id],
     );
+    let _ = conn.execute(
+        "DELETE FROM remote_scan_listing_pages WHERE source_id=?1",
+        [source_id],
+    );
+    let _ = conn.execute(
+        "DELETE FROM remote_scan_dir_progress WHERE source_id=?1",
+        [source_id],
+    );
+    let _ = conn.execute(
+        "DELETE FROM remote_cover_stage WHERE source_id=?1",
+        [source_id],
+    );
+    let _ = conn.execute(
+        "DELETE FROM remote_scan_preview WHERE source_id=?1",
+        [source_id],
+    );
     Ok(())
 }
 
@@ -1400,6 +1517,7 @@ pub fn mark_scan_status(conn: &Connection, state: &RemoteScanState) -> Result<()
 }
 
 /// Commit a worker checkpoint only while its exact epoch is current.
+#[allow(dead_code)]
 pub(crate) fn mark_scan_status_fenced(conn: &Connection, state: &RemoteScanState, epoch: &str) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if !current_generation_is_active_with_epoch(&tx, &state.source_id, state.generation, "Running", epoch)? {
@@ -1416,6 +1534,7 @@ fn upsert_listing_on(
     generation: i64,
     fingerprint: &str,
     complete: bool,
+    completion_verified: bool,
 ) -> Result<()> {
     let source_fp: String = conn.query_row(
         "SELECT fingerprint FROM book_sources WHERE id=?1 AND fingerprint IS NOT NULL AND fingerprint <> ''",
@@ -1479,7 +1598,7 @@ fn upsert_listing_on(
         // 封面卡片不会因为一次“什么都没变”的增量扫描而重复刷新。
         conn.execute(
             "UPDATE remote_listing_state
-                SET scan_generation=?3,last_checked_at=?4,recheck_after=?5,unchanged_streak=?6
+                SET scan_generation=?3,last_checked_at=?4,recheck_after=?5,unchanged_streak=?6,completion_verified=?7
               WHERE source_id=?1 AND logical_path=?2",
             params![
                 source_id,
@@ -1487,7 +1606,8 @@ fn upsert_listing_on(
                 generation,
                 now,
                 recheck_after,
-                unchanged_streak
+                unchanged_streak,
+                completion_verified as i64
             ],
         )?;
         for entry in entries {
@@ -1574,15 +1694,16 @@ fn upsert_listing_on(
         )?;
     }
     conn.execute(
-        "INSERT INTO remote_listing_state(source_id,logical_path,content_fingerprint,scan_generation,listing_complete,last_checked_at,recheck_after,unchanged_streak)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+        "INSERT INTO remote_listing_state(source_id,logical_path,content_fingerprint,scan_generation,listing_complete,last_checked_at,recheck_after,unchanged_streak,completion_verified)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(source_id,logical_path) DO UPDATE SET
            content_fingerprint=excluded.content_fingerprint,
            scan_generation=excluded.scan_generation,
            listing_complete=excluded.listing_complete,
            last_checked_at=excluded.last_checked_at,
            recheck_after=excluded.recheck_after,
-           unchanged_streak=excluded.unchanged_streak",
+           unchanged_streak=excluded.unchanged_streak,
+           completion_verified=excluded.completion_verified",
         params![
             source_id,
             normalized_path,
@@ -1591,7 +1712,8 @@ fn upsert_listing_on(
             complete as i64,
             now,
             recheck_after,
-            unchanged_streak
+            unchanged_streak,
+            completion_verified as i64
         ],
     )?;
     let view_revision =
@@ -1718,6 +1840,7 @@ pub fn upsert_complete_listing(
         generation,
         fingerprint,
         complete,
+        false,
     )?;
     tx.commit()
 }
@@ -1929,6 +2052,11 @@ pub fn stage_listing_replace_verified(
     directory_complete: bool,
     completion_verified: bool,
 ) -> Result<()> {
+    // Legacy stage table is COMPLETE-only. Partial pages must be committed
+    // through commit_listing_page_fenced into the P2 progress/page tables.
+    if !directory_complete {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let conn = &tx;
     if source_schema_has_proof_fields(conn)?
@@ -2007,6 +2135,11 @@ pub fn stage_listing_page_verified(
     directory_complete: bool,
     completion_verified: bool,
 ) -> Result<()> {
+    // Legacy stage table is COMPLETE-only. Partial pages must be committed
+    // through commit_listing_page_fenced into the P2 progress/page tables.
+    if !directory_complete {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let conn = &tx;
     if source_schema_has_proof_fields(conn)?
@@ -2079,6 +2212,9 @@ pub fn stage_has_foreign_epoch(
             SELECT 1 FROM remote_scan_listing_stage
              WHERE source_id=?1 AND generation=?2 AND session_epoch<>?3
            UNION ALL
+           SELECT 1 FROM remote_scan_dir_progress
+             WHERE source_id=?1 AND generation=?2 AND session_epoch<>?3
+           UNION ALL
            SELECT 1 FROM remote_cover_stage
              WHERE source_id=?1 AND generation=?2 AND session_epoch<>?3
            UNION ALL
@@ -2118,286 +2254,440 @@ pub fn remember_directory_provider_path(
     Ok(())
 }
 
-/// Incremental page staging for very large directories.
-///
-/// Each fetched page is folded into the directory's durable staging entry and
-/// the page cursor task is advanced in ONE immediate transaction, fenced by
-/// the current (source, generation, epoch).  Memory stays bounded by one page:
-/// the caller never hands the accumulated directory.  Entries of earlier
-/// pages are merged by logical path (first observation wins), the same
-/// semantics the legacy whole-directory merge had; the fingerprint handed to
-/// the terminal publish is the last page's fingerprint.
-#[allow(clippy::too_many_arguments)]
-pub fn stage_incremental_page_fenced(
-    conn: &Connection,
-    source_id: &str,
-    path: &str,
-    entries: &[RemoteEntry],
-    generation: i64,
-    session_epoch: &str,
-    directory_complete: bool,
-    completion_verified: bool,
-    incremental: bool,
-) -> Result<()> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if !current_generation_is_active_with_epoch(&tx, source_id, generation, "Running", session_epoch)? {
-        return Err(rusqlite::Error::InvalidQuery);
+/// Summary returned to the engine when a directory's final page has been
+/// committed.  `entries` contains only significant entries (directories,
+/// archive files, image files) gathered across ALL persisted pages, so a
+/// multi-pass listing cannot silently drop child directories or cover work.
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Debug, Clone)]
+pub struct StagedDirectorySummary {
+    pub entries: Vec<RemoteEntry>,
+    pub fingerprint: String,
+    pub asset_kind: RemoteAssetKind,
+    pub changed: bool,
+}
+
+fn parse_stored_asset_kind(value: &str) -> RemoteAssetKind {
+    match value {
+        "ContainerDir" => RemoteAssetKind::ContainerDir,
+        "ImageFolder" => RemoteAssetKind::ImageFolder,
+        "ArchiveFile" => RemoteAssetKind::ArchiveFile,
+        "ImageFile" => RemoteAssetKind::ImageFile,
+        _ => RemoteAssetKind::PlainDir,
     }
-    let normalized_path = super::model::normalize_path(path);
-    let existing_json: Option<String> = tx
-        .query_row(
-            "SELECT entries_json FROM remote_scan_listing_stage
-             WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
-            params![source_id, generation, normalized_path],
-            |row| row.get(0),
+}
+
+/// Merge directory classification. ContainerDir (contains archives) dominates
+/// ImageFolder, which dominates PlainDir. Never let a later plain/empty page
+/// erase a classification proved by an earlier page.
+fn merge_stored_directory_kind(current: &mut RemoteAssetKind, page: &RemoteAssetKind) {
+    use RemoteAssetKind::*;
+    let rank = |kind: &RemoteAssetKind| match kind {
+        ContainerDir => 3,
+        ImageFolder => 2,
+        ArchiveFile => 1,
+        ImageFile => 1,
+        PlainDir | Other => 0,
+    };
+    if rank(page) > rank(current) {
+        *current = match page {
+            ArchiveFile | ContainerDir => ContainerDir,
+            ImageFile | ImageFolder => ImageFolder,
+            _ => PlainDir,
+        };
+    }
+}
+
+fn is_significant_entry(entry: &RemoteEntry) -> bool {
+    entry.is_dir
+        || matches!(
+            entry.asset_kind,
+            RemoteAssetKind::ArchiveFile | RemoteAssetKind::ImageFile
         )
-        .optional()?;
-    // Merge new entries over the previously staged ones (first observation
-    // wins) without a Vec<HashSet> full copy of the whole directory: entries
-    // are de-duplicated by normalized logical path in a map keyed by that
-    // path, so memory stays at most one directory's significant metadata.
-    let mut merged: std::collections::HashMap<String, RemoteEntry> =
-        std::collections::HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-    if let Some(json) = existing_json.as_deref() {
-        let previous = serde_json::from_str::<Vec<RemoteEntry>>(json).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-        })?;
-        for entry in previous {
-            let logical = super::model::normalize_path(&entry.logical_path);
-            if merged.contains_key(&logical) {
-                continue;
-            }
-            order.push(logical.clone());
-            merged.insert(logical, entry);
-        }
-    }
-    for entry in entries {
-        let logical = super::model::normalize_path(&entry.logical_path);
-        if merged.contains_key(&logical) {
-            continue;
-        }
-        order.push(logical.clone());
-        merged.insert(logical, entry.clone());
-    }
-    let kind = super::model::classify_directory(entries);
-    let fingerprint = super::model::fingerprint(entries);
-    let mut ordered: Vec<RemoteEntry> = Vec::with_capacity(order.len());
-    for logical in &order {
-        if let Some(entry) = merged.remove(logical) {
-            ordered.push(entry);
-        }
-    }
-    let json = serde_json::to_string(&ordered)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    // directory_complete: only the last page marks it; the asset kind is
-    // the directory's classification accumulated by the engine.
-    tx.execute(
-        "INSERT INTO remote_scan_listing_stage(source_id,generation,logical_path,content_fingerprint,asset_kind,entries_json,incremental,session_epoch,directory_complete,completion_verified) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-         ON CONFLICT(source_id,generation,logical_path) DO UPDATE SET content_fingerprint=CASE WHEN excluded.directory_complete=1 THEN excluded.content_fingerprint ELSE remote_scan_listing_stage.content_fingerprint END,asset_kind=excluded.asset_kind,entries_json=excluded.entries_json,incremental=excluded.incremental,session_epoch=excluded.session_epoch,directory_complete=excluded.directory_complete,completion_verified=excluded.completion_verified",
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_preview_entry_on(
+    conn: &Connection,
+    source_id: &str,
+    source_fp: &str,
+    generation: i64,
+    session_epoch: &str,
+    entry: &RemoteEntry,
+    _now: i64,
+) -> Result<()> {
+    let logical_path = super::model::normalize_path(&entry.logical_path);
+    let asset_id = crate::db::library_index_id(source_fp, &logical_path);
+    let child_parent_id = crate::db::library_index_id(source_fp, &parent_path(&logical_path));
+    conn.execute(
+        "INSERT INTO remote_scan_preview(
+            source_id,generation,asset_id,parent_asset_id,logical_path,name,
+            entry_type,asset_kind,size,modified_at,content_fingerprint,
+            provider_file_id,source_fingerprint,session_epoch,sort_key)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+         ON CONFLICT(source_id,generation,asset_id) DO UPDATE SET
+            parent_asset_id=excluded.parent_asset_id,
+            logical_path=excluded.logical_path,name=excluded.name,
+            entry_type=excluded.entry_type,asset_kind=excluded.asset_kind,
+            size=excluded.size,modified_at=excluded.modified_at,
+            content_fingerprint=excluded.content_fingerprint,
+            provider_file_id=excluded.provider_file_id,
+            source_fingerprint=excluded.source_fingerprint,
+            session_epoch=excluded.session_epoch,
+            sort_key=excluded.sort_key",
         params![
             source_id,
             generation,
-            normalized_path,
-            fingerprint,
-            format!("{:?}", kind),
-            json,
-            incremental as i64,
+            asset_id,
+            child_parent_id,
+            logical_path,
+            entry.name,
+            if entry.is_dir { "dir" } else { "file" },
+            format!("{:?}", entry.asset_kind),
+            entry.size.map(|value| value as i64),
+            entry.mtime,
+            entry_fingerprint(std::slice::from_ref(entry)),
+            entry.provider_path.as_deref(),
+            source_fp,
             session_epoch,
-            directory_complete as i64,
-            completion_verified as i64
+            crate::db::natural_sort_key(&entry.name),
         ],
     )?;
-    tx.commit()
+    Ok(())
 }
 
-/// Re-list variant of `stage_incremental_page_fenced`: a NEW attempt of a
-/// directory (fresh cursor, not a resumed one) replaces the previously staged
-/// rows of that directory instead of merging into them, so removed entries
-/// do not linger (same semantics as `stage_listing_replace_verified`).
-pub fn stage_incremental_page_replace_fenced(
+/// Commit ONE fetched directory page atomically:
+///   * fold the page into durable progress + append it to the new page table
+///     (never rewrite the accumulated directory JSON per page);
+///   * advance the persisted cursor/resumed_pages in the same transaction;
+///   * append the page to the non-authoritative preview projection;
+///   * on the final page, merge all persisted pages once, compute the
+///     directory-level classification and fingerprint, write the legacy
+///     `remote_scan_listing_stage` row only when it is a COMPLETE directory,
+///     and return the accumulated significant entries for child/cover work.
+///
+/// `overlap == false` means this is a fresh attempt of the directory and
+/// clears any earlier progress/preview for it in this generation.  Older
+/// builds only ever read `remote_scan_listing_stage`, which therefore never
+/// contains a half directory.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_listing_page_fenced(
     conn: &Connection,
     source_id: &str,
     path: &str,
     entries: &[RemoteEntry],
     generation: i64,
     session_epoch: &str,
+    page_fingerprint: &str,
+    next_cursor: Option<&str>,
+    page_asset_kind: &RemoteAssetKind,
+    incremental: bool,
+    force_recheck: bool,
     directory_complete: bool,
     completion_verified: bool,
-    incremental: bool,
-) -> Result<()> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if !current_generation_is_active_with_epoch(&tx, source_id, generation, "Running", session_epoch)? {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    let normalized_path = super::model::normalize_path(path);
-    tx.execute(
-        "DELETE FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
-        params![source_id, generation, normalized_path],
-    )?;
-    let kind = super::model::classify_directory(entries);
-    let fingerprint = super::model::fingerprint(entries);
-    let json = serde_json::to_string(entries)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    tx.execute(
-        "INSERT INTO remote_scan_listing_stage(source_id,generation,logical_path,content_fingerprint,asset_kind,entries_json,incremental,session_epoch,directory_complete,completion_verified) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-        params![
-            source_id,
-            generation,
-            normalized_path,
-            fingerprint,
-            format!("{:?}", kind),
-            json,
-            incremental as i64,
-            session_epoch,
-            directory_complete as i64,
-            completion_verified as i64
-        ],
-    )?;
-    tx.commit()
-}
-
-/// Finish an incrementally staged directory: the last page was already folded
-/// into `remote_scan_listing_stage`.  In one fenced transaction, project the
-/// complete directory into `remote_listing_state`/`library_index`/preview/
-/// first-scan public listing exactly like the legacy whole-directory
-/// `stage_directory` path, reading the entries from the durable stage.
-pub(crate) fn finalize_incremental_directory_fenced(
-    conn: &Connection,
-    source_id: &str,
-    path: &str,
-    generation: i64,
-    session_epoch: &str,
-    incremental: bool,
+    overlap: bool,
     progressive_first_publish: bool,
-) -> Result<()> {
+) -> Result<Option<StagedDirectorySummary>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if !current_generation_is_active_with_epoch(&tx, source_id, generation, "Running", session_epoch)? {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let normalized = super::model::normalize_path(path);
-    let (fingerprint, asset_kind, json): (String, String, String) = tx.query_row(
-        "SELECT content_fingerprint, asset_kind, entries_json FROM remote_scan_listing_stage
-         WHERE source_id=?1 AND generation=?2 AND logical_path=?3 AND directory_complete=1",
-        params![source_id, generation, normalized],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    let entries: Vec<RemoteEntry> = serde_json::from_str(&json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })?;
-    let kind = match asset_kind.as_str() {
-        "ContainerDir" => RemoteAssetKind::ContainerDir,
-        "ImageFolder" => RemoteAssetKind::ImageFolder,
-        _ => RemoteAssetKind::PlainDir,
-    };
-    upsert_listing_on(&tx, source_id, &normalized, &entries, generation, &fingerprint, true)?;
-    let paths: Vec<String> = entries
-        .iter()
-        .map(|entry| super::model::normalize_path(&entry.logical_path))
-        .collect();
-    replace_verified_children_on(&tx, source_id, &normalized, &paths, generation, true)?;
-    tx.execute(
-        "UPDATE library_index SET asset_kind=?1,content_fingerprint=?2,scan_generation=?3,listing_complete=1,updated_at=?4 WHERE source_id=?5 AND path=?6",
-        params![format!("{:?}", kind), fingerprint, generation, crate::db::now_ms(), source_id, normalized],
-    )?;
-    if progressive_first_publish {
-        publish_first_scan_listing_on(&tx, source_id, &normalized, &entries, generation, &fingerprint, kind)?;
-    }
-    let state = super::super::remote_scan::model::RemoteScanState {
-        source_id: source_id.into(),
-        status: super::model::RemoteScanStatus::Running,
-        mode: if incremental { super::model::RemoteScanMode::Incremental } else { super::model::RemoteScanMode::Snapshot },
-        generation,
-        checkpoint: Some(normalized.clone()),
-        last_success_at: None,
-        error_code: None,
-    };
-    mark_scan_status(&tx, &state)?;
-    tx.commit()
-}
-
-/// Incremental preview materialization: append one fetched page's entries to
-/// the preview projection of its parent directory WITHOUT deleting children
-/// already materialized by earlier pages of the same scan (the whole-directory
-/// `materialize_preview_listing` is a replace; a multi-page directory would
-/// otherwise show only its last page while scanning).
-pub fn materialize_preview_page_fenced(
-    conn: &Connection,
-    source_id: &str,
-    path: &str,
-    entries: &[RemoteEntry],
-    generation: i64,
-    session_epoch: &str,
-    directory_fingerprint: &str,
-    directory_kind: RemoteAssetKind,
-) -> Result<()> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if !current_generation_is_active_with_epoch(&tx, source_id, generation, "Running", session_epoch)? {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
+    let now = crate::db::now_ms();
     let source_fp: String = tx.query_row(
         "SELECT fingerprint FROM book_sources WHERE id=?1 AND fingerprint IS NOT NULL AND fingerprint <> ''",
         [source_id],
         |row| row.get(0),
     )?;
-    let normalized_path = super::model::normalize_path(path);
-    let parent_id = crate::db::library_index_id(&source_fp, &normalized_path);
-    let now = crate::db::now_ms();
-    for entry in entries {
-        let logical_path = super::model::normalize_path(&entry.logical_path);
-        let asset_id = crate::db::library_index_id(&source_fp, &logical_path);
-        let parent_path = parent_path(&logical_path);
-        let child_parent_id = crate::db::library_index_id(&source_fp, &parent_path);
+    let parent_id = crate::db::library_index_id(&source_fp, &normalized);
+    if !overlap {
+        // Fresh attempt: clear old partial progress, complete stage row (if
+        // the same directory is being re-listed within this generation) and
+        // preview children so removed entries cannot linger.
         tx.execute(
-            "INSERT INTO remote_scan_preview(
-                source_id,generation,asset_id,parent_asset_id,logical_path,name,
-                entry_type,asset_kind,size,modified_at,content_fingerprint,
-                provider_file_id,source_fingerprint,session_epoch,sort_key)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-             ON CONFLICT(source_id,generation,asset_id) DO UPDATE SET
-                parent_asset_id=excluded.parent_asset_id,
-                logical_path=excluded.logical_path,name=excluded.name,
-                entry_type=excluded.entry_type,asset_kind=excluded.asset_kind,
-                size=excluded.size,modified_at=excluded.modified_at,
-                content_fingerprint=excluded.content_fingerprint,
-                provider_file_id=excluded.provider_file_id,
-                source_fingerprint=excluded.source_fingerprint,
-                session_epoch=excluded.session_epoch,
-                sort_key=excluded.sort_key",
-            params![
-                source_id,
-                generation,
-                asset_id,
-                child_parent_id,
-                logical_path,
-                entry.name,
-                if entry.is_dir { "dir" } else { "file" },
-                format!("{:?}", entry.asset_kind),
-                entry.size.map(|value| value as i64),
-                entry.mtime,
-                entry_fingerprint(std::slice::from_ref(entry)),
-                entry.provider_path.as_deref(),
-                &source_fp,
-                session_epoch,
-                crate::db::natural_sort_key(&entry.name),
-            ],
+            "DELETE FROM remote_scan_listing_pages WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+            params![source_id, generation, normalized],
         )?;
+        tx.execute(
+            "DELETE FROM remote_scan_dir_progress WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+            params![source_id, generation, normalized],
+        )?;
+        tx.execute(
+            "DELETE FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+            params![source_id, generation, normalized],
+        )?;
+        let descendant_prefix = preview_descendant_prefix(&normalized);
+        tx.execute(
+            "DELETE FROM remote_scan_preview
+             WHERE source_id=?1 AND generation=?2
+               AND (parent_asset_id=?3
+                    OR (substr(logical_path,1,length(?4))=?4 AND logical_path<>?5))",
+            params![source_id, generation, &parent_id, descendant_prefix, &normalized],
+        )?;
+    }
+    let existing: Option<(String, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT asset_kind,page_count,resumed_pages,force_recheck FROM remote_scan_dir_progress
+             WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+            params![source_id, generation, normalized],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let (mut accumulated_kind, page_count, base_resumed, existing_force) = match existing {
+        Some((kind, count, resumed, force)) => (
+            parse_stored_asset_kind(&kind),
+            count.max(0),
+            resumed.max(count).max(0),
+            force != 0,
+        ),
+        None => (RemoteAssetKind::PlainDir, 0, 0, false),
+    };
+    merge_stored_directory_kind(&mut accumulated_kind, page_asset_kind);
+    let page_index = page_count;
+    let json = serde_json::to_string(entries)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    tx.execute(
+        "INSERT INTO remote_scan_listing_pages(
+            source_id,generation,logical_path,page_index,page_fingerprint,entries_json,created_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![source_id, generation, &normalized, page_index, page_fingerprint, json, now],
+    )?;
+    let new_page_count = page_index + 1;
+    let resumed_pages = base_resumed + 1;
+    let accumulated_text = format!("{:?}", accumulated_kind);
+    tx.execute(
+        "INSERT INTO remote_scan_dir_progress(
+            source_id,generation,logical_path,session_epoch,incremental,force_recheck,
+            asset_kind,page_count,next_cursor,resumed_pages,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(source_id,generation,logical_path) DO UPDATE SET
+            session_epoch=excluded.session_epoch,
+            incremental=excluded.incremental,
+            force_recheck=excluded.force_recheck,
+            asset_kind=excluded.asset_kind,
+            page_count=excluded.page_count,
+            next_cursor=excluded.next_cursor,
+            resumed_pages=excluded.resumed_pages,
+            updated_at=excluded.updated_at",
+        params![
+            source_id,
+            generation,
+            &normalized,
+            session_epoch,
+            incremental as i64,
+            (force_recheck || existing_force) as i64,
+            &accumulated_text,
+            new_page_count,
+            if directory_complete { None } else { next_cursor },
+            resumed_pages,
+            now,
+        ],
+    )?;
+
+    // Append this page to the preview projection in the same transaction.
+    for entry in entries {
+        upsert_preview_entry_on(&tx, source_id, &source_fp, generation, session_epoch, entry, now)?;
+        // Opaque-id providers (115/Quark/Baidu/139): remember the provider
+        // id of every discovered child directory in the SAME transaction so
+        // retry passes / worker rebuilds / restart can resolve it without the
+        // in-memory adapter map.
+        if entry.is_dir {
+            if let Some(provider_path) = entry
+                .provider_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                remember_directory_provider_path(
+                    &tx,
+                    source_id,
+                    &entry.logical_path,
+                    provider_path,
+                    generation,
+                    session_epoch,
+                )?;
+            }
+        }
     }
     tx.execute(
         "UPDATE remote_scan_preview
          SET asset_kind=?1,content_fingerprint=?2
          WHERE source_id=?3 AND generation=?4 AND asset_id=?5",
         params![
-            format!("{:?}", directory_kind),
-            directory_fingerprint,
+            accumulated_text,
+            page_fingerprint,
             source_id,
             generation,
-            parent_id,
+            &parent_id,
         ],
     )?;
+
+    if !directory_complete {
+        super::cover_store::bump_view_revision_on(&tx, source_id, generation, now)?;
+        tx.commit()?;
+        return Ok(None);
+    }
+
+    // Final page: merge ALL persisted pages once (first observation wins, in
+    // page/arrival order) and derive directory-level fingerprint + kind.
+    let mut merged: Vec<RemoteEntry> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut significant: Vec<RemoteEntry> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT entries_json FROM remote_scan_listing_pages
+             WHERE source_id=?1 AND generation=?2 AND logical_path=?3
+             ORDER BY page_index ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id, generation, &normalized], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            let page_json = row?;
+            let page_entries: Vec<RemoteEntry> = serde_json::from_str(&page_json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            for entry in page_entries {
+                let logical = super::model::normalize_path(&entry.logical_path);
+                if !seen.insert(logical) {
+                    continue;
+                }
+                if is_significant_entry(&entry) {
+                    significant.push(entry.clone());
+                }
+                merged.push(entry);
+            }
+        }
+    }
+    let directory_fingerprint = super::model::fingerprint(&merged);
+    let previous_listing: Option<(Option<String>, i64)> = tx
+        .query_row(
+            "SELECT content_fingerprint,listing_complete FROM remote_listing_state WHERE source_id=?1 AND logical_path=?2",
+            params![source_id, &normalized],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let changed = !previous_listing.is_some_and(|(prior_fp, prior_complete)| {
+        prior_complete != 0 && prior_fp.as_deref() == Some(directory_fingerprint.as_str())
+    });
+    let descend_children = !incremental || force_recheck || existing_force || changed;
+    let merged_json = serde_json::to_string(&merged)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    tx.execute(
+        "INSERT INTO remote_scan_listing_stage(
+            source_id,generation,logical_path,content_fingerprint,asset_kind,entries_json,
+            incremental,session_epoch,directory_complete,completion_verified,force_recheck,descend_children)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?10,?11)
+         ON CONFLICT(source_id,generation,logical_path) DO UPDATE SET
+            content_fingerprint=excluded.content_fingerprint,
+            asset_kind=excluded.asset_kind,
+            entries_json=excluded.entries_json,
+            incremental=excluded.incremental,
+            session_epoch=excluded.session_epoch,
+            directory_complete=1,
+            completion_verified=excluded.completion_verified,
+            force_recheck=excluded.force_recheck,
+            descend_children=excluded.descend_children",
+        params![
+            source_id,
+            generation,
+            &normalized,
+            &directory_fingerprint,
+            &accumulated_text,
+            merged_json,
+            incremental as i64,
+            session_epoch,
+            completion_verified as i64,
+            (force_recheck || existing_force) as i64,
+            descend_children as i64,
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM remote_scan_listing_pages WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+        params![source_id, generation, &normalized],
+    )?;
+    tx.execute(
+        "DELETE FROM remote_scan_dir_progress WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
+        params![source_id, generation, &normalized],
+    )?;
+    // A retry/auth pause records a waiting_retry directory row; a later
+    // successful complete re-list resolves it. Leaving it behind would block
+    // finalize forever because finalize counts every non-failed dir_task row.
+    clear_directory_failure_on(&tx, source_id, generation, &normalized)?;
+    tx.execute(
+        "UPDATE remote_scan_preview
+         SET asset_kind=?1,content_fingerprint=?2
+         WHERE source_id=?3 AND generation=?4 AND asset_id=?5",
+        params![
+            &accumulated_text,
+            &directory_fingerprint,
+            source_id,
+            generation,
+            &parent_id,
+        ],
+    )?;
+    // Existing-baseline rescans publish only at the terminal transaction.
+    // Progressive first-scan publication remains the one explicit per-dir
+    // authoritative projection (product feature), committed atomically here.
+    if progressive_first_publish {
+        upsert_listing_on(
+            &tx,
+            source_id,
+            &normalized,
+            &merged,
+            generation,
+            &directory_fingerprint,
+            true,
+            completion_verified,
+        )?;
+        let paths: Vec<String> = merged
+            .iter()
+            .map(|entry| super::model::normalize_path(&entry.logical_path))
+            .collect();
+        replace_verified_children_on(&tx, source_id, &normalized, &paths, generation, true)?;
+        tx.execute(
+            "UPDATE library_index SET asset_kind=?1,content_fingerprint=?2,scan_generation=?3,listing_complete=1,updated_at=?4 WHERE source_id=?5 AND path=?6",
+            params![
+                &accumulated_text,
+                &directory_fingerprint,
+                generation,
+                now,
+                source_id,
+                &normalized,
+            ],
+        )?;
+        // Only the progressive first-scan path projects remote_scan_state
+        // (Running checkpoint) before the terminal transaction. Existing-
+        // baseline rescans keep scan_state untouched until finalize.
+        let state = super::super::remote_scan::model::RemoteScanState {
+            source_id: source_id.into(),
+            status: super::model::RemoteScanStatus::Running,
+            mode: if incremental {
+                super::model::RemoteScanMode::Incremental
+            } else {
+                super::model::RemoteScanMode::Snapshot
+            },
+            generation,
+            checkpoint: Some(normalized.clone()),
+            last_success_at: None,
+            error_code: None,
+        };
+        mark_scan_status(&tx, &state)?;
+    }
     super::cover_store::bump_view_revision_on(&tx, source_id, generation, now)?;
-    tx.commit()
+    tx.commit()?;
+    Ok(Some(StagedDirectorySummary {
+        entries: significant,
+        fingerprint: directory_fingerprint,
+        asset_kind: accumulated_kind,
+        changed,
+    }))
 }
+
 
 /// Materialize one listing page into the non-authoritative preview projection.
 ///
@@ -2439,16 +2729,12 @@ pub fn materialize_preview_listing(
     // listing of an emptied/changed directory could leave stale preview
     // grandchildren visible. Preserve the row representing the directory
     // itself because its parent page still needs that card.
-    let descendant_prefix = if normalized_path == "/" {
-        "/%".to_string()
-    } else {
-        format!("{normalized_path}/%")
-    };
+    let descendant_prefix = preview_descendant_prefix(&normalized_path);
     tx.execute(
         "DELETE FROM remote_scan_preview
          WHERE source_id=?1 AND generation=?2
            AND (parent_asset_id=?3
-                OR (logical_path LIKE ?4 AND logical_path<>?5))",
+                OR (substr(logical_path,1,length(?4))=?4 AND logical_path<>?5))",
         params![
             source_id,
             generation,
@@ -2645,24 +2931,26 @@ pub fn publish_first_scan_listing(
 ) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if !current_generation_is_active(&tx, source_id, generation, "Running")? { return Err(rusqlite::Error::InvalidQuery); }
-    publish_first_scan_listing_on(&tx, source_id, path, entries, generation, fingerprint, asset_kind)?;
+    publish_first_scan_listing_on(&tx, source_id, path, entries, generation, fingerprint, asset_kind, false)?;
     tx.commit()
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn publish_first_scan_listing_fenced(
     conn: &Connection, source_id: &str, path: &str, entries: &[RemoteEntry],
     generation: i64, fingerprint: &str, asset_kind: RemoteAssetKind, epoch: &str,
 ) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if !current_generation_is_active_with_epoch(&tx, source_id, generation, "Running", epoch)? { return Err(rusqlite::Error::InvalidQuery); }
-    publish_first_scan_listing_on(&tx, source_id, path, entries, generation, fingerprint, asset_kind)?;
+    publish_first_scan_listing_on(&tx, source_id, path, entries, generation, fingerprint, asset_kind, false)?;
     tx.commit()
 }
 
 fn publish_first_scan_listing_on(
     conn: &Connection, source_id: &str, path: &str, entries: &[RemoteEntry],
     generation: i64, fingerprint: &str, asset_kind: RemoteAssetKind,
+    completion_verified: bool,
 ) -> Result<()> {
     let normalized = super::model::normalize_path(path);
     upsert_listing_on(
@@ -2673,6 +2961,7 @@ fn publish_first_scan_listing_on(
         generation,
         fingerprint,
         true,
+        completion_verified,
     )?;
     let paths = entries
         .iter()
@@ -2709,12 +2998,12 @@ pub fn publish_staged_generation(
 fn publish_staged_generation_on(conn: &Connection, source_id: &str, generation: i64) -> Result<bool> {
     let revision_before_tx = super::cover_store::view_revision(conn, source_id)?;
     loop {
-        let staged: Option<(String, String, String, String)> = conn.query_row(
-            "SELECT logical_path,content_fingerprint,asset_kind,entries_json FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2 AND directory_complete=1 AND session_epoch=COALESCE((SELECT session_epoch FROM remote_scan_epoch WHERE source_id=?1 AND generation=?2),'') ORDER BY logical_path LIMIT 1",
+        let staged: Option<(String, String, String, String, i64)> = conn.query_row(
+            "SELECT logical_path,content_fingerprint,asset_kind,entries_json,completion_verified FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2 AND directory_complete=1 AND session_epoch=COALESCE((SELECT session_epoch FROM remote_scan_epoch WHERE source_id=?1 AND generation=?2),'') ORDER BY logical_path LIMIT 1",
             params![source_id, generation],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ).optional()?;
-        let Some((path, directory_fingerprint, asset_kind, json)) = staged else {
+        let Some((path, directory_fingerprint, asset_kind, json, completion_verified)) = staged else {
             break;
         };
         let entries: Vec<RemoteEntry> = serde_json::from_str(&json).map_err(|error| {
@@ -2732,6 +3021,7 @@ fn publish_staged_generation_on(conn: &Connection, source_id: &str, generation: 
             generation,
             &directory_fingerprint,
             true,
+            completion_verified != 0,
         )?;
         let paths = entries
             .iter()
@@ -2876,7 +3166,7 @@ fn publish_staged_generation_on(conn: &Connection, source_id: &str, generation: 
 /// Atomically publish a completed or partial walk and its durable conclusion.
 /// Reject unproven roots, outstanding work, and stages left by another epoch.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_scan_fenced(
+pub fn finalize_scan_fenced(
     conn: &Connection, source_id: &str, generation: i64, session_epoch: &str,
     root: &str, mode: &str, forced_partial: Option<&str>, success_error: Option<&str>,
 ) -> Result<bool> {
@@ -2890,6 +3180,7 @@ pub(crate) fn finalize_scan_fenced(
         "SELECT (SELECT COUNT(*) FROM remote_scan_pending WHERE source_id=?1 AND generation=?2)
           + (SELECT COUNT(*) FROM remote_scan_dir_task WHERE source_id=?1 AND logical_scan_id=?2 AND state<>'failed')
           + (SELECT COUNT(*) FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2 AND (session_epoch<>?3 OR directory_complete<>1))
+          + (SELECT COUNT(*) FROM remote_scan_dir_progress WHERE source_id=?1 AND generation=?2)
           + (SELECT COUNT(*) FROM remote_cover_stage WHERE source_id=?1 AND generation=?2 AND session_epoch<>?3)",
         params![source_id, generation, session_epoch], |r| r.get(0))?;
     if pending != 0 { return Err(rusqlite::Error::InvalidQuery); }
@@ -2937,38 +3228,58 @@ pub(crate) fn finalize_scan_fenced(
     Ok(partial)
 }
 
+/// Remove the uncommitted staging/cover/preview state of one generation.
+/// The caller owns the transaction when this participates in a fenced stop
+/// (cancel/pause); `discard_staged_generation` keeps the old standalone API.
+pub(crate) fn discard_staged_generation_on(
+    conn: &Connection,
+    source_id: &str,
+    generation: i64,
+) -> Result<()> {
+    // Stop preview cover jobs before removing their stage/route context. A
+    // worker may already hold a lease; changing the durable state to
+    // cancelled makes its late publish fail the running-lease predicate.
+    conn.execute(
+        "UPDATE remote_cover_job SET state='cancelled',error_code='generationDiscarded',
+                lease_owner=NULL,lease_until=NULL,next_attempt_at=NULL,updated_at=?3
+         WHERE source_id=?1 AND generation=?2
+           AND state IN ('pending','running','retry_wait','blocked')",
+        params![source_id, generation, crate::db::now_ms()],
+    )?;
+    conn.execute(
+        "DELETE FROM remote_scan_listing_pages WHERE source_id=?1 AND generation=?2",
+        params![source_id, generation],
+    )?;
+    conn.execute(
+        "DELETE FROM remote_scan_dir_progress WHERE source_id=?1 AND generation=?2",
+        params![source_id, generation],
+    )?;
+    conn.execute(
+        "DELETE FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2",
+        params![source_id, generation],
+    )?;
+    conn.execute(
+        "DELETE FROM remote_scan_pending WHERE source_id=?1 AND generation=?2",
+        params![source_id, generation],
+    )?;
+    conn.execute(
+        "DELETE FROM remote_cover_stage WHERE source_id=?1 AND generation=?2",
+        params![source_id, generation],
+    )?;
+    conn.execute(
+        "DELETE FROM remote_scan_preview WHERE source_id=?1 AND generation=?2",
+        params![source_id, generation],
+    )?;
+    Ok(())
+}
+
 pub fn discard_staged_generation(
     conn: &Connection,
     source_id: &str,
     generation: i64,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    // Stop preview cover jobs before removing their stage/route context. A
-    // worker may already hold a lease; changing the durable state to
-    // cancelled makes its late publish fail the running-lease predicate.
-    tx.execute(
-        "UPDATE remote_cover_job SET state='cancelled',error_code='generationDiscarded',
-                lease_owner=NULL,lease_until=NULL,next_attempt_at=NULL,updated_at=?3
-         WHERE source_id=?1 AND generation=?2
-           AND state IN ('pending','running','retry_wait')",
-        params![source_id, generation, crate::db::now_ms()],
-    )?;
-    tx.execute(
-        "DELETE FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2",
-        params![source_id, generation],
-    )?;
-    tx.execute(
-        "DELETE FROM remote_scan_pending WHERE source_id=?1 AND generation=?2",
-        params![source_id, generation],
-    )?;
-    tx.execute(
-        "DELETE FROM remote_cover_stage WHERE source_id=?1 AND generation=?2",
-        params![source_id, generation],
-    )?;
-    tx.execute(
-        "DELETE FROM remote_scan_preview WHERE source_id=?1 AND generation=?2",
-        params![source_id, generation],
-    )?;
+    discard_staged_generation_on(&tx, source_id, generation)?;
     tx.commit()
 }
 
@@ -3145,6 +3456,18 @@ pub fn replace_verified_children(
     let tx = conn.unchecked_transaction()?;
     replace_verified_children_on(&tx, source_id, parent, paths, generation, complete)?;
     tx.commit()
+}
+
+/// Exact (case-sensitive, BINARY) prefix for strict descendants of a
+/// normalized logical path. Callers compare with
+/// `substr(logical_path,1,length(?prefix))=?prefix` instead of LIKE, so
+/// `_`, `%`, `\\` metadata and case-only siblings can never be matched.
+pub(crate) fn preview_descendant_prefix(normalized_path: &str) -> String {
+    if normalized_path == "/" {
+        "/".to_string()
+    } else {
+        format!("{normalized_path}/")
+    }
 }
 
 fn parent_path(path: &str) -> String {
@@ -3422,6 +3745,270 @@ pub fn pending_task_count(
         params![source_id, generation],
         |row| row.get::<_, i64>(0).map(|value| value.max(0) as u64),
     )
+}
+
+/// Carry completed staging work from a superseded generation into a new
+/// logical scan, and ALWAYS discard the old generation's uncommitted
+/// progress/pages/pending rows (even when no complete stage row exists).
+/// Returns true when complete staged directories were copied (caller should
+/// then rebuild the frontier); false means the new scan starts fresh from root.
+pub fn copy_completed_generation_on(
+    conn: &Connection,
+    source_id: &str,
+    old_generation: i64,
+    new_generation: i64,
+    session_epoch: &str,
+) -> Result<bool> {
+    if old_generation == new_generation {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let staged_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM remote_scan_listing_stage
+         WHERE source_id=?1 AND generation=?2 AND directory_complete=1",
+        params![source_id, old_generation],
+        |row| row.get(0),
+    )?;
+    if staged_count > 0 {
+        tx.execute(
+            "INSERT OR REPLACE INTO remote_scan_listing_stage
+             (source_id,generation,logical_path,content_fingerprint,asset_kind,entries_json,
+              incremental,session_epoch,directory_complete,completion_verified,force_recheck,descend_children)
+             SELECT source_id,?3,logical_path,content_fingerprint,asset_kind,entries_json,
+                    incremental,?4,1,completion_verified,force_recheck,descend_children
+               FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2 AND directory_complete=1",
+            params![source_id, old_generation, new_generation, session_epoch],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO remote_cover_stage
+             (source_id,generation,book_key,dependency_path,dependency_fingerprint,profile,session_epoch,queue_order)
+             SELECT source_id,?3,book_key,dependency_path,dependency_fingerprint,profile,?4,queue_order
+               FROM remote_cover_stage WHERE source_id=?1 AND generation=?2",
+            params![source_id, old_generation, new_generation, session_epoch],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO remote_scan_preview
+             (source_id,generation,asset_id,parent_asset_id,logical_path,name,entry_type,asset_kind,
+              size,modified_at,content_fingerprint,provider_file_id,source_fingerprint,session_epoch,sort_key)
+             SELECT source_id,?3,asset_id,parent_asset_id,logical_path,name,entry_type,asset_kind,
+                    size,modified_at,content_fingerprint,provider_file_id,source_fingerprint,?4,sort_key
+               FROM remote_scan_preview WHERE source_id=?1 AND generation=?2",
+            params![source_id, old_generation, new_generation, session_epoch],
+        )?;
+    }
+    for table in [
+        "remote_scan_listing_pages",
+        "remote_scan_dir_progress",
+        "remote_scan_pending",
+        "remote_cover_stage",
+        "remote_scan_preview",
+        "remote_scan_listing_stage",
+    ] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE source_id=?1 AND generation=?2"),
+            params![source_id, old_generation],
+        )?;
+    }
+    tx.commit()?;
+    Ok(staged_count > 0)
+}
+
+/// Rebuild the complete durable resume frontier for one running generation.
+///
+/// * complete staged directories (`remote_scan_listing_stage`) are never
+///   re-listed;
+/// * in-progress directories (`remote_scan_dir_progress`) resume with their
+///   persisted cursor/resumed_pages (or get their cursor copied into an
+///   existing pending row);
+/// * children of every complete staged directory that are not complete,
+///   pending or in progress are re-enqueued (so losing the in-memory BFS queue
+///   can never drop a subtree);
+/// * the root is enqueued fresh only when it is in none of those sets.
+pub fn rebuild_resume_frontier_on(
+    conn: &Connection,
+    source_id: &str,
+    generation: i64,
+    session_epoch: &str,
+    root: &str,
+    mode: &str,
+    force_recheck: bool,
+) -> Result<Vec<ScanDirectoryTask>> {
+    if !current_generation_is_active_with_epoch(conn, source_id, generation, "Running", session_epoch)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut queued: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut complete: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stage_rows: Vec<(String, String, i64, i64, i64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT logical_path,entries_json,incremental,force_recheck,descend_children
+             FROM remote_scan_listing_stage WHERE source_id=?1 AND generation=?2 AND directory_complete=1 ORDER BY logical_path",
+        )?;
+        let rows = stmt.query_map(params![source_id, generation], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (path, json, incremental, force, descend) = row?;
+            let normalized = super::model::normalize_path(&path);
+            complete.insert(normalized.clone());
+            queued.insert(normalized);
+            stage_rows.push((path, json, incremental, force, descend));
+        }
+    }
+    let mut progress_rows: Vec<(String, String, Option<String>, i64, i64, i64, i64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT logical_path,session_epoch,next_cursor,resumed_pages,force_recheck,page_count,incremental
+             FROM remote_scan_dir_progress WHERE source_id=?1 AND generation=?2 ORDER BY logical_path",
+        )?;
+        let rows = stmt.query_map(params![source_id, generation], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (path, epoch, cursor, resumed, force, pages, incremental) = row?;
+            let normalized = super::model::normalize_path(&path);
+            queued.insert(normalized.clone());
+            progress_rows.push((
+                normalized,
+                epoch,
+                cursor,
+                resumed.max(pages).max(0),
+                force,
+                pages,
+                incremental,
+            ));
+        }
+    }
+    // Permanently failed directories of this logical scan must never be
+    // re-enqueued from a completed parent's entries on resume: their failure
+    // evidence is what makes the terminal conclusion PARTIAL, and retrying
+    // them forever would block/duplicate the walk.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT logical_path FROM remote_scan_dir_task
+             WHERE source_id=?1 AND logical_scan_id=?2 AND state='failed'",
+        )?;
+        let rows = stmt.query_map(params![source_id, generation], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            queued.insert(super::model::normalize_path(&row?));
+        }
+    }
+    let mut pending_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT logical_path,session_epoch FROM remote_scan_pending WHERE source_id=?1 AND generation=?2",
+        )?;
+        let rows = stmt.query_map(params![source_id, generation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (path, epoch) = row?;
+            if epoch == session_epoch {
+                let normalized = super::model::normalize_path(&path);
+                queued.insert(normalized.clone());
+                pending_paths.insert(normalized);
+            }
+        }
+    }
+    let mut tasks: Vec<ScanDirectoryTask> = Vec::new();
+    for (path, _epoch, cursor, resumed, force, _pages, progress_incremental) in progress_rows {
+        if complete.contains(&path) {
+            continue;
+        }
+        if pending_paths.contains(&path) {
+            // Hydrate the existing pending row with the durable page cursor
+            // in the same place so take_pending_task_for_session resumes mid
+            // directory instead of restarting page 1.
+            if cursor.is_some() {
+                conn.execute(
+                    "UPDATE remote_scan_pending SET cursor=?1,resumed_pages=?2
+                     WHERE source_id=?3 AND generation=?4 AND logical_path=?5
+                       AND session_epoch=?6 AND COALESCE(resumed_pages,0)<=?2",
+                    params![cursor, resumed, source_id, generation, &path, session_epoch],
+                )?;
+            }
+            continue;
+        }
+        let task = ScanDirectoryTask::new(source_id, &path, generation)
+            .with_session_epoch(session_epoch)
+            .with_cursor(cursor, resumed as u32);
+        let task = if progress_incremental != 0 {
+            let task = task.incremental();
+            if force != 0 { task.force_recheck() } else { task }
+        } else {
+            task
+        };
+        tasks.push(task);
+    }
+    let root_normalized = super::model::normalize_path(root);
+    if !queued.contains(&root_normalized) {
+        queued.insert(root_normalized.clone());
+        let task = ScanDirectoryTask::new(source_id, root_normalized, generation)
+            .with_session_epoch(session_epoch);
+        let task = if mode == "incremental" {
+            let task = task.incremental();
+            if force_recheck { task.force_recheck() } else { task }
+        } else {
+            task
+        };
+        tasks.push(task);
+    }
+    for (_stage_path, json, incremental, force, descend) in stage_rows {
+        if incremental != 0 && force == 0 && descend == 0 {
+            continue;
+        }
+        let entries: Vec<RemoteEntry> = serde_json::from_str(&json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        for entry in entries {
+            if !entry.is_dir {
+                continue;
+            }
+            let child = super::model::normalize_path(&entry.logical_path);
+            if !queued.insert(child.clone()) {
+                continue;
+            }
+            let task = ScanDirectoryTask::new(source_id, child, generation)
+                .with_session_epoch(session_epoch);
+            let task = if incremental != 0 {
+                let task = task.incremental();
+                if force != 0 { task.force_recheck() } else { task }
+            } else {
+                task
+            };
+            tasks.push(task);
+        }
+    }
+    // Breadth-first: shallower directories first, preserving discovery order
+    // among the same depth (stable sort).
+    tasks.sort_by(|a, b| {
+        a.logical_path
+            .matches('/')
+            .count()
+            .cmp(&b.logical_path.matches('/').count())
+            .then_with(|| a.logical_path.cmp(&b.logical_path))
+    });
+    Ok(tasks)
 }
 
 /// Ask the running logical scan to list one directory next (the user just
@@ -3757,19 +4344,22 @@ mod verified_remote_deletion_tests {
         assert_eq!(counts, (1,1));
     }
     #[test]
-    fn terminal_stage_merge_fails_closed_on_bad_json_and_old_epoch() {
+    fn legacy_stage_writer_is_complete_only_and_fails_closed_on_bad_json_or_old_epoch() {
         let (conn, epoch1) = terminal_fixture(); terminal_stage_root(&conn, &epoch1, "broken-json");
-        let result = stage_listing_page_verified(&conn, "source", "/", &[], 1, "new", RemoteAssetKind::ContainerDir, false, &epoch1, true, false);
-        assert!(result.is_err());
+        // Partial writes into the legacy table are rejected outright: partial
+        // page progress must go through commit_listing_page_fenced.
+        assert!(stage_listing_page_verified(&conn, "source", "/", &[], 1, "new", RemoteAssetKind::ContainerDir, false, &epoch1, false, false).is_err());
+        // Complete legacy write still fails closed on existing bad JSON.
+        assert!(stage_listing_page_verified(&conn, "source", "/", &[], 1, "new", RemoteAssetKind::ContainerDir, false, &epoch1, true, false).is_err());
         let before: String = conn.query_row("SELECT entries_json FROM remote_scan_listing_stage", [], |r| r.get(0)).unwrap();
         assert_eq!(before, "broken-json");
         conn.execute("UPDATE remote_scan_listing_stage SET entries_json='[]'", []).unwrap();
         let epoch2 = advance_logical_scan_on(&conn, "source", 1, "/", 22).unwrap().unwrap();
         assert!(stage_listing_page_verified(&conn, "source", "/", &[], 1, "new", RemoteAssetKind::ContainerDir, false, &epoch1, true, false).is_err());
-        stage_listing_page_verified(&conn, "source", "/", &[], 1, "new", RemoteAssetKind::ContainerDir, false, &epoch2, false, false).unwrap();
+        assert!(stage_listing_page_verified(&conn, "source", "/", &[], 1, "new", RemoteAssetKind::ContainerDir, false, &epoch2, false, false).is_err());
+        stage_listing_page_verified(&conn, "source", "/", &[], 1, "new", RemoteAssetKind::ContainerDir, false, &epoch2, true, false).unwrap();
         let complete: i64 = conn.query_row("SELECT directory_complete FROM remote_scan_listing_stage", [], |r| r.get(0)).unwrap();
-        assert_eq!(complete, 0);
-        assert!(terminal_call(&conn, &epoch2, None).is_err());
+        assert_eq!(complete, 1);
     }
     #[test]
     fn terminal_cover_wake_follows_commit_and_is_exactly_once() {
@@ -4784,14 +5374,14 @@ mod scan_fast_path_tests {
             mtime: Some(1),
             asset_kind: super::super::model::RemoteAssetKind::ArchiveFile,
         }];
-        upsert_listing_on(&conn, "source", "/root", &entries, 1, "fp-1", true).unwrap();
+        upsert_listing_on(&conn, "source", "/root", &entries, 1, "fp-1", true, false).unwrap();
         let revision = super::super::cover_store::view_revision(&conn, "source").unwrap();
         conn.execute(
             "UPDATE library_index SET updated_at=123 WHERE source_id='source' AND path='/root/book.cbz'",
             [],
         )
         .unwrap();
-        upsert_listing_on(&conn, "source", "/root", &entries, 2, "fp-1", true).unwrap();
+        upsert_listing_on(&conn, "source", "/root", &entries, 2, "fp-1", true, false).unwrap();
         assert_eq!(
             super::super::cover_store::view_revision(&conn, "source").unwrap(),
             revision,

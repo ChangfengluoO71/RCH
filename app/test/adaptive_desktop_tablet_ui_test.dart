@@ -301,7 +301,8 @@ void main() {
 
       expect(find.byType(NavigationBar), findsNothing);
       expect(find.byType(DesktopHomeTaskLane), findsOneWidget);
-      expect(find.text('当前视图筛选'), findsOneWidget);
+      expect(find.text('当前视图筛选'), findsNothing);
+      expect(find.text('搜索漫画或 #标签'), findsOneWidget);
       expect(find.byTooltip('重载书源列表与本机索引视图'), findsOneWidget);
       expect(find.byType(WindowsWorkspaceRail), findsNothing);
       expect(find.byType(TabletHomeViewport), findsNothing);

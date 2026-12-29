@@ -65,6 +65,12 @@ pub struct BookSearchDto {
     pub tags: String,
 }
 
+/// 跨书源搜索分页结果：total 为满足条件的真实总条数（不受 limit/offset 影响）。
+pub struct BookSearchPageDto {
+    pub items: Vec<BookSearchDto>,
+    pub total: i64,
+}
+
 /// One deduplicated, currently indexed candidate for random reading.
 pub struct RandomBookCandidateDto {
     pub book_key: String,
@@ -239,7 +245,7 @@ pub fn db_source_tree() -> Result<Vec<SourceTreeNodeDto>, String> {
     let comic_predicate = readable_comic_candidate_predicate_sql();
     let preview_count_cte = if remote_preview_tables_available(&conn) {
         let preview_key = random_book_key_sql("p.logical_path");
-        let preview_predicate = preview_readable_comic_predicate_sql("p");
+        let preview_predicate = preview_readable_comic_predicate_sql("p", remote_progress_table_available(&conn));
         format!(
             ", preview_eligible AS (
                 SELECT p.source_id, {preview_key} AS comic_key
@@ -533,7 +539,7 @@ fn readable_comic_candidate_predicate_sql() -> String {
 /// readable when the owning directory page is still staged for the same
 /// running generation and session epoch; a cancelled/interrupted generation
 /// can therefore never leak into random reading or source counts.
-fn preview_readable_comic_predicate_sql(alias: &str) -> String {
+fn preview_readable_comic_predicate_sql(alias: &str, has_progress: bool) -> String {
     let parent_path = format!(
         "CASE \
             WHEN rtrim(substr({alias}.logical_path, 1, length({alias}.logical_path) - length({alias}.name)), '/') = '' \
@@ -541,10 +547,30 @@ fn preview_readable_comic_predicate_sql(alias: &str) -> String {
             ELSE rtrim(substr({alias}.logical_path, 1, length({alias}.logical_path) - length({alias}.name)), '/') \
             END"
     );
+    // P2: an in-progress directory lives only in remote_scan_dir_progress
+    // until its final page commits a complete legacy stage row. Preview rows
+    // of committed pages are readable when EITHER the complete legacy stage
+    // row OR the durable progress row proves the owning directory is current.
+    let progress_clause = if has_progress {
+        format!(
+            " OR EXISTS (
+                SELECT 1 FROM remote_scan_dir_progress progress
+                WHERE progress.source_id = {alias}.source_id
+                  AND progress.generation = {alias}.generation
+                  AND progress.session_epoch = {alias}.session_epoch
+                  AND progress.logical_path = CASE
+                      WHEN {alias}.entry_type = 'dir' THEN {alias}.logical_path
+                      ELSE ({parent_path})
+                  END
+            )"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "((({alias}.entry_type = 'file' AND {alias}.asset_kind = 'ArchiveFile') \
            OR ({alias}.entry_type = 'dir' AND {alias}.asset_kind = 'ImageFolder')) \
-          AND EXISTS (
+          AND (EXISTS (
               SELECT 1 FROM remote_scan_listing_stage stage
               WHERE stage.source_id = {alias}.source_id
                 AND stage.generation = {alias}.generation
@@ -553,8 +579,18 @@ fn preview_readable_comic_predicate_sql(alias: &str) -> String {
                     WHEN {alias}.entry_type = 'dir' THEN {alias}.logical_path
                     ELSE ({parent_path})
                 END
-          ))"
+          ){progress_clause}))"
     )
+}
+
+fn remote_progress_table_available(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_scan_dir_progress')",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .unwrap_or(false)
 }
 
 fn remote_preview_tables_available(conn: &rusqlite::Connection) -> bool {
@@ -698,7 +734,7 @@ fn query_random_library_candidates(
             "(s.type || '|' || s.id || '|' || {})",
             random_book_key_sql("p.logical_path")
         );
-        let preview_predicate = preview_readable_comic_predicate_sql("p");
+        let preview_predicate = preview_readable_comic_predicate_sql("p", remote_progress_table_available(&conn));
         format!(
             ", preview_eligible AS (
                 SELECT {preview_book_key} AS book_key, s.id AS source_id, s.type AS source_type,
@@ -770,18 +806,25 @@ fn query_random_library_candidates(
         .map_err(|e| e.to_string())
 }
 
-fn build_book_query(
+struct BookQueryParts {
+    select_sql: String,
+    count_sql: String,
+    params: Vec<Box<dyn rusqlite::ToSql>>,
+}
+
+fn build_book_query_parts(
     source_id: Option<&str>,
     own_id: &str,
     query: &str,
     tags: &[String],
     include_remote: bool,
     include_preview: bool,
-) -> String {
+    include_progress: bool,
+) -> BookQueryParts {
     let normalized_path = normalized_library_path_sql("li.path");
     let book_key_expr = format!("(s.type || '|' || s.id || '|' || {normalized_path})");
     let catalog_cte = if include_preview {
-        let preview_predicate = preview_readable_comic_predicate_sql("p");
+        let preview_predicate = preview_readable_comic_predicate_sql("p", include_progress);
         format!(
             "WITH catalog AS (
                 SELECT id, source_id, parent_id, name, path, entry_type, asset_kind, size, modified_at, deleted
@@ -815,27 +858,18 @@ fn build_book_query(
     } else {
         String::new()
     };
-    let mut sql = format!(
-        "{catalog_cte}SELECT li.id, s.id, s.name, s.type, li.path,
-                COALESCE(m.title, li.name),
-                s.remote_only, s.origin_device_id,
-                COALESCE(r.last_read_at, 0),
-                s.username, s.password, s.refresh_token, s.cookie, s.client_secret,
-                (SELECT GROUP_CONCAT(t.name, ',') FROM book_tags bt
-                 JOIN tags t ON t.id = bt.tag_id AND t.deleted = 0
-                 WHERE bt.deleted = 0
-                   AND bt.book_key = {book_key_expr}),
-                s.credential_ref, s.sftp_auth_method
-         FROM {table} li
+    let table = if include_preview { "catalog" } else { "library_index" };
+    let from_where = format!(
+        " FROM {table} li
          JOIN book_sources s ON s.id = li.source_id AND s.deleted = 0
          LEFT JOIN book_metas m ON m.key = {book_key_expr} AND m.deleted = 0
          LEFT JOIN read_records r ON r.key = {book_key_expr} AND r.deleted = 0
-         WHERE li.deleted = 0",
-        table = if include_preview { "catalog" } else { "library_index" }
+         WHERE li.deleted = 0"
     );
+    let mut filter = String::new();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(sid) = source_id {
-        sql.push_str(" AND s.id = ?1");
+        filter.push_str(" AND s.id = ?1");
         params.push(Box::new(sid.to_string()));
     }
     if !query.trim().is_empty() {
@@ -844,17 +878,17 @@ fn build_book_query(
         params.push(Box::new(q));
         let own_idx = params.len() + 1;
         params.push(Box::new(own_id.to_string()));
-        sql.push_str(&format!(
+        filter.push_str(&format!(
             " AND (li.name LIKE ?{q_idx} OR li.path LIKE ?{q_idx} OR m.title LIKE ?{q_idx} OR m.chinese_title LIKE ?{q_idx} OR m.series LIKE ?{q_idx} OR m.author LIKE ?{q_idx} OR s.name LIKE ?{q_idx} OR EXISTS (SELECT 1 FROM sync_devices sd WHERE sd.device_id = COALESCE(s.origin_device_id, ?{own_idx}) AND sd.device_name LIKE ?{q_idx}))"
         ));
     }
     if include_remote {
         // 无过滤
     } else {
-        sql.push_str(" AND s.remote_only = 0");
+        filter.push_str(" AND s.remote_only = 0");
     }
     if !tags.is_empty() {
-        sql.push_str(&format!(
+        filter.push_str(&format!(
             " AND EXISTS (
             SELECT 1 FROM book_tags bt JOIN tags t ON t.id = bt.tag_id AND t.deleted = 0
             WHERE bt.deleted = 0
@@ -862,21 +896,62 @@ fn build_book_query(
               AND t.name IN (",
         ));
         for tag in tags {
-            sql.push_str(&format!("?{}", params.len() + 1));
+            filter.push_str(&format!("?{}", params.len() + 1));
             params.push(Box::new(tag.clone()));
-            sql.push(',');
+            filter.push(',');
         }
-        sql.pop();
-        sql.push_str("))");
+        filter.pop();
+        filter.push_str("))");
     }
-    sql.push_str(&format!(
-        " ORDER BY title COLLATE NOCASE LIMIT ?{} OFFSET ?{}",
-        params.len() + 1,
-        params.len() + 2
-    ));
-    sql
+    // opaque 远端书源的规范索引同时包含 zip 容器目录（ContainerDir）与内部
+    // ArchiveFile、PlainDir/Other；跨书源搜索只返回可阅读的漫画单元，避免同一
+    // 压缩包因容器目录+文件两行而重复。非 opaque 源（本地 legacy、WebDAV 等）
+    // 保持原行为，旧版 asset_kind 为空的合法索引仍可搜索。
+    filter.push_str(
+        " AND (s.type NOT IN ('115','quark','baidu','139') OR li.asset_kind IN ('ArchiveFile','ImageFolder'))",
+    );
+    let select_prefix = format!(
+        "{catalog_cte}SELECT li.id, s.id, s.name, s.type, li.path,
+                COALESCE(NULLIF(m.title, ''), li.name),
+                s.remote_only, s.origin_device_id,
+                COALESCE(r.last_read_at, 0),
+                s.username, s.password, s.refresh_token, s.cookie, s.client_secret,
+                (SELECT GROUP_CONCAT(t.name, ',') FROM book_tags bt
+                 JOIN tags t ON t.id = bt.tag_id AND t.deleted = 0
+                 WHERE bt.deleted = 0
+                   AND bt.book_key = {book_key_expr}),
+                s.credential_ref, s.sftp_auth_method"
+    );
+    let limit_idx = params.len() + 1;
+    let offset_idx = params.len() + 2;
+    let select_sql = format!(
+        "{select_prefix}{from_where}{filter} ORDER BY COALESCE(NULLIF(m.title, ''), li.name) COLLATE NOCASE LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    );
+    let count_sql = format!("{catalog_cte}SELECT COUNT(*){from_where}{filter}");
+    BookQueryParts { select_sql, count_sql, params }
 }
 
+#[cfg(test)]
+fn build_book_query(
+    source_id: Option<&str>,
+    own_id: &str,
+    query: &str,
+    tags: &[String],
+    include_remote: bool,
+    include_preview: bool,
+    include_progress: bool,
+) -> String {
+    build_book_query_parts(
+        source_id,
+        own_id,
+        query,
+        tags,
+        include_remote,
+        include_preview,
+        include_progress,
+    )
+    .select_sql
+}
 fn run_book_query(
     conn: &rusqlite::Connection,
     sql: &str,
@@ -991,28 +1066,59 @@ pub fn db_search_books(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<BookSearchDto>, String> {
+    Ok(db_search_books_page(query, tags, include_remote, limit, offset)?.items)
+}
+
+/// 跨设备资料库搜索分页 + 真实总数（total 与 items 使用完全相同的过滤条件）。
+pub fn db_search_books_page(
+    query: String,
+    tags: Vec<String>,
+    include_remote: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<BookSearchPageDto, String> {
     let conn = db::get().lock().unwrap();
     let own_id = db::get_or_create_device_id_on(&conn).map_err(|e| e.to_string())?;
-    let include_preview = remote_preview_tables_available(&conn);
-    let sql = build_book_query(
+    run_book_search_page_on(
+        &conn,
         None,
         &own_id,
         &query,
         &tags,
         include_remote,
-        include_preview,
+        limit,
+        offset,
+    )
+}
+
+fn run_book_search_page_on(
+    conn: &rusqlite::Connection,
+    source_id: Option<&str>,
+    own_id: &str,
+    query: &str,
+    tags: &[String],
+    include_remote: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<BookSearchPageDto, String> {
+    let parts = build_book_query_parts(
+        source_id,
+        own_id,
+        query,
+        tags,
+        include_remote,
+        remote_preview_tables_available(conn),
+        remote_progress_table_available(conn),
     );
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if !query.trim().is_empty() {
-        params.push(Box::new(format!("%{}%", query.trim())));
-        params.push(Box::new(own_id));
-    }
-    for t in &tags {
-        params.push(Box::new(t.clone()));
-    }
+    let count_refs: Vec<&dyn rusqlite::ToSql> = parts.params.iter().map(|p| p.as_ref()).collect();
+    let total: i64 = conn
+        .query_row(&parts.count_sql, count_refs.as_slice(), |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    let mut params = parts.params;
     params.push(Box::new(limit));
     params.push(Box::new(offset));
-    run_book_query(&conn, &sql, &params)
+    let items = run_book_query(conn, &parts.select_sql, &params)?;
+    Ok(BookSearchPageDto { items, total })
 }
 
 /// 某书源下的漫画（分页；三级树书源节点展开时懒加载）。
@@ -1025,31 +1131,27 @@ pub fn db_source_books(
 ) -> Result<Vec<BookSearchDto>, String> {
     let conn = db::get().lock().unwrap();
     let own_id = db::get_or_create_device_id_on(&conn).map_err(|e| e.to_string())?;
-    let include_preview = remote_preview_tables_available(&conn);
-    let sql = build_book_query(
+    let parts = build_book_query_parts(
         Some(&source_id),
         &own_id,
         &query,
         &tags,
         true,
-        include_preview,
+        remote_preview_tables_available(&conn),
+        remote_progress_table_available(&conn),
     );
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(source_id)];
-    if !query.trim().is_empty() {
-        params.push(Box::new(format!("%{}%", query.trim())));
-        params.push(Box::new(own_id));
-    }
-    for t in &tags {
-        params.push(Box::new(t.clone()));
-    }
+    let mut params = parts.params;
     params.push(Box::new(limit));
     params.push(Box::new(offset));
-    run_book_query(&conn, &sql, &params)
+    run_book_query(&conn, &parts.select_sql, &params)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{cloud_has_credentials, query_random_library_candidates, source_status};
+    use super::{
+        build_book_query, build_book_query_parts, cloud_has_credentials,
+        query_random_library_candidates, source_status,
+    };
 
     #[test]
     fn vault_backed_sftp_private_key_is_available_to_local_search() {
@@ -1112,4 +1214,221 @@ mod tests {
             .is_empty());
     }
 
+    #[test]
+    fn running_progress_preview_is_readable_without_complete_stage_row() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE book_sources(id TEXT, type TEXT, deleted INTEGER, remote_only INTEGER, fingerprint TEXT);
+             CREATE TABLE book_metas(key TEXT, title TEXT, deleted INTEGER);
+             CREATE TABLE library_index(id TEXT, source_id TEXT, parent_id TEXT, name TEXT, path TEXT, entry_type TEXT, asset_kind TEXT, scan_generation INTEGER, listing_complete INTEGER, deleted INTEGER);
+             CREATE TABLE remote_scan_state(source_id TEXT, status TEXT, generation INTEGER);
+             CREATE TABLE remote_scan_epoch(source_id TEXT, generation INTEGER, session_epoch TEXT);
+             CREATE TABLE remote_scan_listing_stage(source_id TEXT, generation INTEGER, logical_path TEXT, session_epoch TEXT);
+             CREATE TABLE remote_scan_dir_progress(source_id TEXT, generation INTEGER, logical_path TEXT, session_epoch TEXT);
+             CREATE TABLE remote_scan_preview(source_id TEXT, generation INTEGER, session_epoch TEXT, source_fingerprint TEXT, logical_path TEXT, name TEXT, entry_type TEXT, asset_kind TEXT);
+             CREATE TABLE remote_listing_state(source_id TEXT, logical_path TEXT, scan_generation INTEGER, listing_complete INTEGER);
+             INSERT INTO book_sources VALUES('s','115',0,0,'fp');
+             INSERT INTO remote_scan_state VALUES('s','Running',1);
+             INSERT INTO remote_scan_epoch VALUES('s',1,'epoch-1');
+             INSERT INTO remote_scan_dir_progress VALUES('s',1,'/root/books','epoch-1');
+             INSERT INTO remote_scan_preview VALUES('s',1,'epoch-1','fp','/root/books/book.zip','book.zip','file','ArchiveFile');",
+        )
+        .unwrap();
+        let rows = query_random_library_candidates(&conn, vec![], vec![], 32).unwrap();
+        assert_eq!(rows.len(), 1, "in-progress page previews are readable via durable progress proof");
+        assert_eq!(rows[0].title, "book.zip");
+        conn.execute("DELETE FROM remote_scan_dir_progress", []).unwrap();
+        assert!(query_random_library_candidates(&conn, vec![], vec![], 32).unwrap().is_empty());
+    }
+
+    fn catalog_search_fixture() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE book_sources(id TEXT, type TEXT, name TEXT, remote_only INTEGER, origin_device_id TEXT, username TEXT, password TEXT, refresh_token TEXT, cookie TEXT, client_secret TEXT, credential_ref TEXT, sftp_auth_method TEXT, deleted INTEGER, fingerprint TEXT);
+             CREATE TABLE library_index(id TEXT, source_id TEXT, parent_id TEXT, name TEXT, path TEXT, entry_type TEXT, asset_kind TEXT, size INTEGER, modified_at INTEGER, deleted INTEGER);
+             CREATE TABLE book_metas(key TEXT, title TEXT, chinese_title TEXT, series TEXT, author TEXT, deleted INTEGER);
+             CREATE TABLE read_records(key TEXT, title TEXT, last_read_at INTEGER, deleted INTEGER);
+             CREATE TABLE book_tags(tag_id INTEGER, book_key TEXT, deleted INTEGER);
+             CREATE TABLE tags(id INTEGER, name TEXT, deleted INTEGER);
+             CREATE TABLE sync_devices(device_id TEXT, device_name TEXT);
+             CREATE TABLE remote_scan_state(source_id TEXT, status TEXT, generation INTEGER);
+             CREATE TABLE remote_scan_epoch(source_id TEXT, generation INTEGER, session_epoch TEXT);
+             CREATE TABLE remote_scan_listing_stage(source_id TEXT, generation INTEGER, logical_path TEXT, session_epoch TEXT);
+             CREATE TABLE remote_scan_dir_progress(source_id TEXT, generation INTEGER, session_epoch TEXT, logical_path TEXT);
+             CREATE TABLE remote_scan_preview(asset_id TEXT, source_id TEXT, parent_asset_id TEXT, name TEXT, logical_path TEXT, entry_type TEXT, asset_kind TEXT, size INTEGER, modified_at INTEGER, generation INTEGER, session_epoch TEXT, source_fingerprint TEXT);
+             INSERT INTO book_sources VALUES('s','quark','漫画',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,'fp');
+             INSERT INTO sync_devices VALUES('own','本机');
+             INSERT INTO library_index VALUES('1','s',NULL,'001 妖刀浩劫.pdf','/root/folder/001 妖刀浩劫.pdf','file','ArchiveFile',1,0,0);
+             INSERT INTO library_index VALUES('2','s',NULL,'beta.pdf','/root/folder/beta.pdf','file','ArchiveFile',1,0,0);
+             INSERT INTO library_index VALUES('3','s',NULL,'Alpha.pdf','/root/folder/Alpha.pdf','file','ArchiveFile',1,0,0);
+             INSERT INTO library_index VALUES('4','s',NULL,'Beta.zip','/root/folder/Beta.zip','dir','ContainerDir',1,0,0);
+             INSERT INTO library_index VALUES('5','s',NULL,'Shadow001.pdf','shadow-provider-id','file',NULL,1,0,0);
+             INSERT INTO library_index VALUES('6','s',NULL,'Beta.zip','/root/folder/Beta.zip/Beta.zip','file','ArchiveFile',1,0,0);
+             INSERT INTO library_index VALUES('7','s',NULL,'plain-dir','/root/folder/plain-dir','dir','PlainDir',1,0,0);
+             INSERT INTO book_sources VALUES('l','local','本地',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,'fpl');
+             INSERT INTO library_index VALUES('8','l',NULL,'Legacy.cbz','D:/Comics/Legacy.cbz','file',NULL,1,0,0);
+             INSERT INTO book_metas VALUES('quark|s|/root/folder/beta.pdf','Zeta cover title','','','',0);
+             INSERT INTO book_metas VALUES('quark|s|/root/folder/001 妖刀浩劫.pdf','','','','',0);
+             INSERT INTO read_records VALUES('quark|s|/root/folder/beta.pdf','Read record title',123,0);
+             INSERT INTO read_records VALUES('quark|s|/root/folder/001 妖刀浩劫.pdf','001 妖刀浩劫.pdf',456,0);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn run_catalog_search(
+        conn: &rusqlite::Connection,
+        source_id: Option<&str>,
+        query: &str,
+    ) -> Vec<(String, String, i64)> {
+        let sql = build_book_query(source_id, "own", query, &[], true, true, true);
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(sid) = source_id {
+            params.push(Box::new(sid.to_string()));
+        }
+        if !query.trim().is_empty() {
+            params.push(Box::new(format!("%{}%", query.trim())));
+            params.push(Box::new("own".to_string()));
+        }
+        params.push(Box::new(100_i64));
+        params.push(Box::new(0_i64));
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql).expect("catalog search SQL must prepare");
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })
+            .expect("catalog search SQL must execute");
+        rows.map(|row| row.expect("catalog row must decode"))
+            .collect()
+    }
+
+    fn run_catalog_search_page(
+        conn: &rusqlite::Connection,
+        source_id: Option<&str>,
+        query: &str,
+        limit: i64,
+        offset: i64,
+    ) -> (Vec<(String, String, i64)>, i64) {
+        let parts = build_book_query_parts(source_id, "own", query, &[], true, true, true);
+        let count_refs: Vec<&dyn rusqlite::ToSql> =
+            parts.params.iter().map(|p| p.as_ref()).collect();
+        let total: i64 = conn
+            .query_row(&parts.count_sql, count_refs.as_slice(), |row| row.get(0))
+            .expect("catalog count SQL must execute");
+        let mut params = parts.params;
+        params.push(Box::new(limit));
+        params.push(Box::new(offset));
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = conn
+            .prepare(&parts.select_sql)
+            .expect("catalog page SQL must prepare");
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })
+            .expect("catalog page SQL must execute");
+        (
+            rows.map(|row| row.expect("catalog page row must decode"))
+                .collect(),
+            total,
+        )
+    }
+
+    #[test]
+    fn catalog_search_page_total_is_real_count_not_page_length() {
+        let conn = catalog_search_fixture();
+        // 5 readable rows in fixture (> page size 2); total stays 5 across pages.
+        let (page0, total0) = run_catalog_search_page(&conn, None, "", 2, 0);
+        assert_eq!(total0, 5);
+        assert_eq!(page0.len(), 2);
+        let (page1, total1) = run_catalog_search_page(&conn, None, "", 2, 2);
+        assert_eq!(total1, 5);
+        assert_eq!(page1.len(), 2);
+        let (tail, total2) = run_catalog_search_page(&conn, None, "", 2, 4);
+        assert_eq!(total2, 5);
+        assert_eq!(tail.len(), 1);
+        let (after, total3) = run_catalog_search_page(&conn, None, "", 2, 99);
+        assert_eq!(total3, 5, "out-of-range page still reports real total");
+        assert!(after.is_empty());
+
+        let (filtered, filtered_total) = run_catalog_search_page(&conn, None, "Beta.zip", 100, 0);
+        assert_eq!(filtered_total, 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, "6");
+
+        let (scoped, scoped_total) = run_catalog_search_page(&conn, Some("s"), "", 2, 0);
+        assert_eq!(scoped_total, 4);
+        assert_eq!(scoped.len(), 2);
+    }
+
+    #[test]
+    fn catalog_search_orders_by_display_title_and_dedupes_opaque_container_rows() {
+        let conn = catalog_search_fixture();
+        let all = run_catalog_search(&conn, None, "");
+        let titles: Vec<&str> = all.iter().map(|(_, title, _)| title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "001 妖刀浩劫.pdf",
+                "Alpha.pdf",
+                "Beta.zip",
+                "Legacy.cbz",
+                "Zeta cover title"
+            ],
+            "ORDER BY must use the display title; shadow/container rows must not appear"
+        );
+        assert_eq!(
+            all[4].2, 123,
+            "read_records join must keep its progress value for metadata-titled rows"
+        );
+
+        let filtered = run_catalog_search(&conn, None, "妖刀");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, "1");
+        assert_eq!(filtered[0].1, "001 妖刀浩劫.pdf");
+
+        let by_meta_title = run_catalog_search(&conn, None, "Zeta");
+        assert_eq!(by_meta_title.len(), 1);
+        assert_eq!(by_meta_title[0].1, "Zeta cover title");
+
+        let container_and_inner = run_catalog_search(&conn, None, "Beta.zip");
+        assert_eq!(
+            container_and_inner.len(),
+            1,
+            "ContainerDir container row must not duplicate its ArchiveFile hit"
+        );
+        assert_eq!(container_and_inner[0].0, "6");
+
+        let shadow_query = run_catalog_search(&conn, None, "Shadow001");
+        assert!(
+            shadow_query.is_empty(),
+            "legacy opaque provider-ID rows without asset_kind must not be searchable"
+        );
+        let plain_dir_query = run_catalog_search(&conn, None, "plain-dir");
+        assert!(plain_dir_query.is_empty());
+
+        let legacy_local = run_catalog_search(&conn, None, "Legacy");
+        assert_eq!(
+            legacy_local.len(),
+            1,
+            "non-opaque local legacy rows stay searchable"
+        );
+
+        let scoped = run_catalog_search(&conn, Some("s"), "");
+        assert_eq!(
+            scoped.len(),
+            4,
+            "source-scoped search shares the same filter"
+        );
+        assert!(run_catalog_search(&conn, Some("missing"), "").is_empty());
+    }
 }

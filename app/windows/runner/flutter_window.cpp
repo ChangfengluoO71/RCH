@@ -1,12 +1,19 @@
 #include "flutter_window.h"
 
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
 
 
 namespace {
+
+constexpr UINT kTrayCallbackMessage = WM_APP + 0x51;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kTrayShowCommand = 0x5201;
+constexpr UINT kTrayExitCommand = 0x5202;
 
 const char* ReaderFullscreenStateName(ReaderFullscreen::State state) {
   switch (state) {
@@ -203,6 +210,40 @@ bool FlutterWindow::OnCreate() {
         result->NotImplemented();
       });
 
+  tray_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "rch/desktop_tray",
+      &flutter::StandardMethodCodec::GetInstance());
+  tray_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        const auto& method = call.method_name();
+        if (method == "getCapabilities") {
+          flutter::EncodableMap capabilities;
+          capabilities[flutter::EncodableValue("tray")] =
+              flutter::EncodableValue(true);
+          result->Success(flutter::EncodableValue(capabilities));
+          return;
+        }
+        if (method == "hideToTray") {
+          result->Success(flutter::EncodableValue(HideToTray()));
+          return;
+        }
+        if (method == "showWindow") {
+          ShowFromTray();
+          result->Success();
+          return;
+        }
+        if (method == "requestClose") {
+          if (HWND hwnd = GetHandle()) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+          }
+          result->Success();
+          return;
+        }
+        result->NotImplemented();
+      });
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -218,6 +259,11 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  RemoveTrayIcon();
+  if (tray_channel_) {
+    tray_channel_->SetMethodCallHandler(nullptr);
+    tray_channel_.reset();
+  }
   if (window_material_channel_) {
     window_material_channel_->SetMethodCallHandler(nullptr);
     window_material_channel_.reset();
@@ -227,6 +273,91 @@ void FlutterWindow::OnDestroy() {
   }
 
   Win32Window::OnDestroy();
+}
+
+bool FlutterWindow::EnsureTrayIcon() {
+  if (tray_icon_added_) return true;
+  HWND hwnd = GetHandle();
+  if (!hwnd || !IsWindow(hwnd)) return false;
+  NOTIFYICONDATAW data{};
+  data.cbSize = sizeof(data);
+  data.hWnd = hwnd;
+  data.uID = kTrayIconId;
+  data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  data.uCallbackMessage = kTrayCallbackMessage;
+  data.hIcon = LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
+  if (!data.hIcon) data.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+  wcscpy_s(data.szTip, L"RCH");
+  if (!Shell_NotifyIconW(NIM_ADD, &data)) return false;
+  tray_icon_added_ = true;
+  return true;
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (!tray_icon_added_) return;
+  HWND hwnd = GetHandle();
+  if (hwnd && IsWindow(hwnd)) {
+    NOTIFYICONDATAW data{};
+    data.cbSize = sizeof(data);
+    data.hWnd = hwnd;
+    data.uID = kTrayIconId;
+    Shell_NotifyIconW(NIM_DELETE, &data);
+  }
+  tray_icon_added_ = false;
+}
+
+bool FlutterWindow::HideToTray() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || !IsWindow(hwnd)) return false;
+  // Only hide the window after the tray icon exists; if the shell rejects
+  // NIM_ADD the caller keeps RCH visible instead of losing access to it.
+  if (!EnsureTrayIcon()) return false;
+  ShowWindow(hwnd, SW_HIDE);
+  return true;
+}
+
+void FlutterWindow::ShowFromTray() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || !IsWindow(hwnd)) return;
+  ShowWindow(hwnd, SW_SHOW);
+  if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+  SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::ShowTrayMenu() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || !IsWindow(hwnd)) return;
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+  AppendMenuW(menu, MF_STRING, kTrayShowCommand, L"显示主窗口");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kTrayExitCommand, L"退出 RCH");
+  POINT cursor{};
+  GetCursorPos(&cursor);
+  SetForegroundWindow(hwnd);
+  const UINT command = TrackPopupMenu(
+      menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, cursor.x, cursor.y,
+      0, hwnd, nullptr);
+  if (command) PostMessageW(hwnd, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+  if (command == kTrayShowCommand) {
+    ShowFromTray();
+  } else if (command == kTrayExitCommand) {
+    RequestTrayExit();
+  }
+}
+
+void FlutterWindow::RequestTrayExit() {
+  // Reveal the window first so active-task confirmation dialogs are visible,
+  // then let Dart run the real exit flow through WM_CLOSE/didRequestAppExit.
+  ShowFromTray();
+  if (tray_channel_) {
+    tray_channel_->InvokeMethod(
+        "trayExitRequested",
+        std::make_unique<flutter::EncodableValue>(flutter::EncodableValue()));
+  } else if (HWND hwnd = GetHandle()) {
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+  }
 }
 
 bool FlutterWindow::ExitReaderFullscreen(bool notify) {
@@ -247,6 +378,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   using FullscreenState = ReaderFullscreen::State;
+  if (message == kTrayCallbackMessage) {
+    switch (LOWORD(lparam)) {
+      case WM_LBUTTONUP:
+      case WM_LBUTTONDBLCLK:
+        ShowFromTray();
+        return 0;
+      case WM_RBUTTONUP:
+      case WM_CONTEXTMENU:
+        ShowTrayMenu();
+        return 0;
+      default:
+        return 0;
+    }
+  }
   if (message == ReaderFullscreen::kRestoreAfterDisplayChange) {
     if (reader_fullscreen_.state() == FullscreenState::kEntered &&
         wparam == reader_fullscreen_.generation()) {

@@ -1,5 +1,34 @@
 # RCH 当前项目状态
 
+## 2026-12-30 v0.7.8 已发布（第一阶段收口）
+
+状态：**v0.7.8 已创建 GitHub Release 并上传 Android Release APK**。实现、自动化测试和 Android Studio AVD 验收已完成；真实手机硬件、旧正式包升级中断和部分真实 provider 链路保持 `UNVERIFIED`，不能等同正式硬件放行。
+
+- GitHub Release：`v0.7.8`；提交：`1b78ecb`（版本文档）及 `4e43a1c`（第一阶段实现）；Release 地址：`https://github.com/ChangfengluoO71/RCH/releases/tag/v0.7.8`。
+- APK：`app-release.apk`，`versionName=0.7.8`，`versionCode=100708`。
+- Android Studio AVD：SDK/AVD 在 `D:\Android`；手机 `emulator-5554` 与平板 `emulator-5556` 均安装并启动 v0.7.8。
+- 自动化：退出保存、扫描恢复、Rust DB/同步回归通过；手机/平板 AVD 集成探针按当前 `task_indicator_bar + Semantics` 契约均 10/10。
+- Android 验收：清缓存后用户数据/阅读进度保留；受控低空间安装启动通过；启动中断恢复通过；迁移提交点安全测试 5/5。
+- OpenList：仅将用户指定的本地漫画挂载作为真实漫画验收范围；其它非漫画、过期或不可连接内容不计入覆盖承诺。
+
+### 当前未验证（保持显式）
+
+- 真实手机/平板硬件；
+- 旧正式包升级过程中断；
+- 真实 provider 双向同步的完整矩阵；
+- 完整漫画目录 100% 覆盖；
+- 真实硬件性能、功耗和厂商后台限制。
+
+### 下一阶段入口
+
+- Agent 快速索引：[AGENT_GUIDE.md](AGENT_GUIDE.md)
+- 详细规划：[NEXT_PLAN_v0.7.8.md](NEXT_PLAN_v0.7.8.md)
+- 长期结构方案：[next-architecture-plan.md](next-architecture-plan.md)
+- 路线原始证据：[`audit071/roadmap.md`](../../audit071/roadmap.md)
+
+---
+# RCH 当前项目状态
+
 ## 2026-12-29 v0.7.7 发布（远程扫描收敛、云端去重、搜索改版与桌面退出行为）
 
 状态：**v0.7.7 已发布**（tag `v0.7.7` 触发 GitHub Release 工作流构建 Windows 安装包与 Android 分 ABI APK；`master` 已推送并在发布前通过 CI 门禁）。本节取代下方 2026-12-28 / 2026-12-27 小节的“未提交/未推送/未发布”工作树状态；旧小节保留为历史证据，不再代表当前状态。

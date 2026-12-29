@@ -849,6 +849,7 @@ RCH 的用户、开发和项目文档统一位于 `docs/`。
 | **[行为准则](CODE_OF_CONDUCT.md)** | 社区行为规范                                  |
 | **[`docs/`](docs/)**           | 项目设计、架构及其他技术文档                          |
 | **[AGENTS.md](AGENTS.md)**     | 项目开发与 Agent 协作约定                        |
+| **[Agent 快速索引](docs/project/AGENT_GUIDE.md)** | Agent/模型快速导航与验收口径 |
 
 ### 推荐阅读顺序
 

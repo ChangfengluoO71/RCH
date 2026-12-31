@@ -6,78 +6,26 @@ permissions:
   contents: read
   actions: read
 jobs:
-  upgrade:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: candidate
-          run-id: 52965740976
-          github-token: ${{ github.token }}
-      - name: Verify published baseline and candidate signers
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh release download v0.7.8 -R "$GITHUB_REPOSITORY" -p "app-*.apk" -D baseline
-          echo '4d6d351495e0cda02dc0bd9f8bb7e74ee103f4bc6bb8c9e4619ea86494f6a8f2  baseline/app-release.apk' | sha256sum --check
-          tools="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          aapt=$(dirname "$tools")/aapt
-          cert() { "$tools" verify --print-certs "$1" | sed -n "s/^Signer #1 certificate SHA-256 digest: //p"; }
-          pkg() { "$aapt" dump badging "$1" | sed -n "1p"; }
-          echo "Legacy universal signer $(cert baseline/app-release.apk)"
-          ref=$(cert baseline/app-arm64-v8a-release.apk)
-          [[ "$ref" =~ ^[0-9a-f]{64}$ ]]
-          echo "v0.7.8 signer $ref"
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            file="app-$abi-release.apk"
-            echo "$abi old=$(cert baseline/"$file") new=$(cert "$file")"
-            test "$(cert baseline/"$file")" = "$ref"
-            test "$(cert "$file")" = "$ref"
-            old=$(pkg "baseline/$file")
-            new=$(pkg "$file")
-            echo "$abi $old -> $new"
-            [[ "$new" == "package: name='com.rch.reader' "*"versionName='0.7.9-rc.1' "* ]]
-            code() { sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$1"; }
-            test "$(code "$new")" -gt "$(code "$old")"
-            sha256sum "$file"
-          done
-      - name: Enable emulator acceleration
-        run: sudo chmod 666 /dev/kvm
-      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 35
-          arch: x86_64
-          script: |
-            adb install baseline/app-x86_64-release.apk
-            adb shell am start -W -n com.rch.reader/.MainActivity
-            sleep 12
-            adb shell pidof com.rch.reader
-            adb shell dumpsys package com.rch.reader | grep firstInstallTime > before.txt
-            adb shell am force-stop com.rch.reader
-            adb install -r app-x86_64-release.apk
-            adb shell am start -W -n com.rch.reader/.MainActivity
-            sleep 15
-            adb shell pidof com.rch.reader
-            adb shell dumpsys package com.rch.reader | grep -F versionName=0.7.9-rc.1
-            adb shell dumpsys package com.rch.reader | grep firstInstallTime | diff before.txt -
-            adb shell dumpsys activity activities | grep -E "mResumedActivity.*com.rch.reader|topResumedActivity.*com.rch.reader"
-  draft:
-    needs: upgrade
+  upload-verified:
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: candidate
           run-id: 52965740976
           github-token: ${{ github.token }}
           path: apks
-      - name: Prepare draft for review
+      - name: Attach only the three verified binaries to the existing draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create v0.7.9-rc.1 --draft --prerelease --latest=false --target ba81543b3969c3d8e448498a1bc84b7e8822ccf1 --title "RCH v0.7.9-rc.1" --notes-file docs/releases/release_notes_v0.7.9-rc.1.md apks/*.apk
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view v0.7.9-rc.1 --json isDraft,isPrerelease,targetCommitish --jq 'select(.isDraft and .isPrerelease) | .targetCommitish')" = 'ba81543b3969c3d8e448498a1bc84b7e8822ccf1'
+          echo 'a86d918c8d3d09c32f7283ab3001aaaae3b10447ea66b9f499938b9b31136a30  apks/app-arm64-v8a-release.apk' | sha256sum --check
+          echo 'eeedfa8756b9b7489dafa11b0f78567a4319655c62a9095e6c557b633526adea  apks/app-armeabi-v7a-release.apk' | sha256sum --check
+          echo 'ee67cd8a421d5db41163ed74c43fdc8a78d45a44308011ae66ce50c48633e43a  apks/app-x86_64-release.apk' | sha256sum --check
+          gh release upload v0.7.9-rc.1 apks/app-arm64-v8a-release.apk apks/app-armeabi-v7a-release.apk apks/app-x86_64-release.apk

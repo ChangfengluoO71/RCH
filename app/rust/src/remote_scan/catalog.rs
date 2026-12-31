@@ -616,8 +616,42 @@ pub fn directory_view_on(
         children.sort_by(natural_cmp);
         let has_more = children.len() > skip.saturating_add(requested);
         let page: Vec<IndexRow> = children.into_iter().skip(skip).take(requested).collect();
-        for row in page {
-            entries.push(catalog_entry_for(conn, source_id, &row, None)?);
+        // Preview determines membership. Reuse only the published classification
+        // and cover for the same route, never children omitted from this page.
+        let page_ids = page.iter().map(|row| row.id.clone()).collect();
+        let mut previous = conn.prepare(
+            "SELECT l.asset_kind FROM remote_scan_preview p
+             JOIN library_index l ON l.source_id=p.source_id AND l.id=p.asset_id
+             JOIN remote_asset_route r ON r.source_id=p.source_id AND r.asset_id=p.asset_id
+             WHERE p.source_id=?1 AND p.generation=?2 AND p.asset_id=?3
+               AND l.deleted=0 AND l.entry_type='dir' AND l.path=p.logical_path
+               AND r.source_fingerprint=p.source_fingerprint
+               AND r.provider_file_id IS p.provider_file_id",
+        )?;
+        for mut row in page {
+            let mut representative = None;
+            if row.entry_type == "dir" {
+                let old_kind: Option<String> = previous
+                    .query_row(params![source_id, generation, row.id], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                if let Some(kind) = old_kind {
+                    let kind = CatalogEntryKind::parse(Some(kind), "dir");
+                    if row.kind == CatalogEntryKind::PlainDir {
+                        row.kind = kind;
+                    }
+                    if row.kind == kind && kind == CatalogEntryKind::ContainerDir {
+                        representative =
+                            resolve_representative_bounded(conn, source_id, &row, &page_ids)?;
+                    }
+                }
+            }
+            entries.push(catalog_entry_for(
+                conn,
+                source_id,
+                &row,
+                representative.as_deref(),
+            )?);
         }
         return Ok(DirectoryView {
             source_id: source_id.to_string(),

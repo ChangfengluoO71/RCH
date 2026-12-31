@@ -19,7 +19,7 @@ use rust_lib_app::remote_scan::{cover_store, persistence};
 use rust_lib_app::{cache, db};
 
 const SELECTION: &str = "page:2|crop:|asset:";
-const PROFILE: &str = "340x480@1";
+const PROFILE: &str = "170x240@1";
 const GENERATION: i64 = 1;
 
 struct Guard;
@@ -116,9 +116,9 @@ fn write_material(source: &str, asset: &str) {
         "content",
         SELECTION,
         PROFILE,
-        4,
-        4,
-        &vec![5_u8; 4 * 4 * 4],
+        170,
+        240,
+        &vec![5_u8; 170 * 240 * 4],
     )
     .unwrap();
 }
@@ -142,6 +142,60 @@ fn assert_invariant(s: &rust_lib_app::api::remote_scan::RemoteScanStatusDto, wha
 }
 
 // --------------------------------------------------- F-1 / F-2：available 与 stale-ready
+#[test]
+fn switched_profile_before_queue_and_invalid_material() {
+    let source = "f-switch-before-job";
+    let _guard = prepare(source, 2);
+    let old = format!("{source}-idx-0");
+    cache::remote_cover_cache_write(
+        source,
+        &old,
+        "cf",
+        "default",
+        "510x720@1",
+        510,
+        720,
+        &vec![1; 510 * 720 * 4],
+    )
+    .unwrap();
+    let bad = format!("{source}-idx-1");
+    seed_job(source, &bad, CoverJobState::Ready);
+    cache::remote_cover_cache_write(source, &bad, "content", SELECTION, PROFILE, 1, 1, &[1; 4])
+        .unwrap();
+    let s = status_of(source);
+    assert_eq!(
+        (s.available_books, s.waiting_books, s.ready_books),
+        (1, 1, 1)
+    );
+    assert_invariant(&s, "before demand");
+}
+
+#[test]
+fn available_larger_cover_is_not_a_failure_or_a_second_book() {
+    let source = "f-prog-reuse";
+    let _guard = prepare(source, 3);
+    for asset in ["a", "b", "c"] {
+        seed_job(source, asset, CoverJobState::Failed);
+        cache::remote_cover_cache_write(
+            source,
+            asset,
+            if asset == "b" { "older" } else { "content" },
+            if asset == "c" { "different" } else { SELECTION },
+            "340x480@1",
+            340,
+            480,
+            &vec![7; 340 * 480 * 4],
+        )
+        .unwrap();
+    }
+    let s = status_of(source);
+    assert_eq!(
+        (s.available_books, s.failed_books, s.ready_books),
+        (1, 2, 0)
+    );
+    assert_invariant(&s, "same content and selection only");
+}
+
 #[test]
 fn f_availability_and_stale_ready_split_the_ready_bucket() {
     let source = "f-prog-ready";

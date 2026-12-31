@@ -265,7 +265,7 @@ class UpdateManager {
 
   /// "0.4.0" / "0.4.0+400" → [0, 4, 0]。
   static List<int> parseVersion(String v) {
-    final main = v.split('+').first.trim();
+    final main = v.split('+').first.split('-').first.trim();
     final parts = main
         .split('.')
         .map((p) => int.tryParse(p.trim()) ?? 0)
@@ -282,7 +282,9 @@ class UpdateManager {
     for (var i = 0; i < 3; i++) {
       if (r[i] != l[i]) return r[i] > l[i];
     }
-    return false;
+    // Latest only serves stable releases. A matching stable build supersedes an RC.
+    return local.split('+').first.contains('-rc.') &&
+        !remote.split('+').first.contains('-');
   }
 
   /// 按平台挑选安装包资产：Windows 取 RCH-*-windows-x64.exe；

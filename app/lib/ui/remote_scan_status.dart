@@ -100,12 +100,23 @@ class RemoteScanStatusPanel extends StatelessWidget {
   }
 
   static String _detailedProgress(RemoteScanViewState state) {
-    final listing = state.discoveryComplete
-        ? '目录：已检查 ${state.directoriesChecked} 个，已发现 ${state.discoveredBooks} 本'
-        : '目录：已检查 ${state.directoriesChecked} 个，已发现 ${state.discoveredBooks} 本，仍在发现';
-    // P1-F：主文案以 **available / discovered** 为准（source scope，不新增 folder progress）。
+    final currentRound = const {
+      'running',
+      'queued',
+      'pausing',
+      'cancelling',
+    }.contains(state.status.trim().toLowerCase());
+    final scanning = currentRound && state.discoveredBooks == 0;
+    final listing = scanning
+        ? '本轮已检查 ${state.directoriesChecked} 个目录'
+        : '目录：已检查 ${state.directoriesChecked} 个，已发现 ${state.discoveredBooks} 本'
+              '${state.discoveryComplete ? '' : '，仍在发现'}';
+    final label = currentRound ? '本轮封面' : '封面';
+    final summary = scanning
+        ? '本轮尚未发现漫画'
+        : '$label：可用 ${state.availableBooks} / 共 ${state.discoveredBooks} 本';
     final cover =
-        '封面：可用 ${state.availableBooks} / 共 ${state.discoveredBooks} 本，'
+        '$summary，'
         '等待 ${state.waitingBooks}，进行中 ${state.activeBooks}，'
         '失败 ${state.failedBooks}，暂不支持 ${state.unsupportedBooks}，'
         '暂不可用 ${state.blockedBooks}';

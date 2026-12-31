@@ -1017,8 +1017,13 @@ class _SourceBrowserState extends State<SourceBrowser>
             old.length != view.entries.length ||
             old.asMap().entries.any((entry) {
               final before = entry.value.cover;
-              final after = view.entries[entry.key].cover;
-              return before.state != after.state ||
+              final next = view.entries[entry.key];
+              final after = next.cover;
+              return entry.value.assetId != next.assetId ||
+                  entry.value.assetKind != next.assetKind ||
+                  entry.value.logicalPath != next.logicalPath ||
+                  entry.value.representativeAssetId != next.representativeAssetId ||
+                  before.state != after.state ||
                   before.revision != after.revision ||
                   before.ready != after.ready ||
                   before.errorCode != after.errorCode;
@@ -2627,8 +2632,10 @@ class _SourceBrowserState extends State<SourceBrowser>
         // 目录：按封面形态区分卡片
         if (e.isDir) {
           if (!widget.source.isLocalFs &&
-              remoteEntry?.representativeAssetId != null) {
-            final remoteKind = remoteEntry!.assetKind == 'ImageFolder'
+              remoteEntry != null &&
+              (remoteEntry.assetKind == 'ImageFolder' ||
+                  remoteEntry.representativeAssetId != null)) {
+            final remoteKind = remoteEntry.assetKind == 'ImageFolder'
                 ? _FolderCoverKind.book
                 : _FolderCoverKind.container;
             return _folderCoverCard(e, remoteKind, remoteEntry: remoteEntry);

@@ -77,6 +77,14 @@ void main() {
       expect(UpdateManager.parseVersion('x.y.z'), [0, 0, 0]);
     });
 
+    test('候选版只提示同版本正式版及更新版本', () {
+      const rc = '0.7.9-rc.1+100709';
+      expect(UpdateManager.isNewerVersion('0.7.8', rc), isFalse);
+      expect(UpdateManager.isNewerVersion('0.7.9', rc), isTrue);
+      expect(UpdateManager.isNewerVersion(rc, rc), isFalse);
+      expect(UpdateManager.isNewerVersion(rc, '0.7.9'), isFalse);
+    });
+
     test('isNewerVersion 只在远端更高时为真', () {
       expect(UpdateManager.isNewerVersion('0.6.0', '0.5.8'), isTrue);
       expect(UpdateManager.isNewerVersion('0.6.1', '0.6.0'), isTrue);

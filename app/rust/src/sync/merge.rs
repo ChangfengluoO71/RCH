@@ -207,6 +207,14 @@ fn merge_metas(
     })
 }
 
+// 阅读时间相同时优先更远页码，最后按规范化载荷排序，避免两端各选本机。
+fn record_rank(entry: &SyncEntry) -> (i64, i64, String) {
+    let number = |field: &str| entry.data[field].as_i64().unwrap_or(0);
+    let mut data = entry.data.clone();
+    data.sort_all_objects();
+    (number("lastReadAt"), number("lastPage"), data.to_string())
+}
+
 /// 双端都变化时的实体策略入口。
 fn merge_both(
     entity: &str,
@@ -216,6 +224,17 @@ fn merge_both(
 ) -> Option<SyncEntry> {
     match entity {
         base::ENTITY_METAS => merge_metas(base, local, remote),
+        base::ENTITY_RECORDS => {
+            let (l, r) = (local?, remote?);
+            if l.updated_at == r.updated_at && l.deleted == r.deleted {
+                return Some(if record_rank(l) >= record_rank(r) {
+                    l.clone()
+                } else {
+                    r.clone()
+                });
+            }
+            Some(lww(l, r))
+        }
         _ => {
             let l = local?;
             let r = remote?;
@@ -576,6 +595,35 @@ mod tests {
             .0
             .unwrap();
         assert!(m.deleted);
+    }
+
+    #[test]
+    fn record_conflicts_are_order_independent() {
+        let row = |at, time, page, title: &str| {
+            SyncEntry::live(
+                "book",
+                at,
+                json!({"lastReadAt":time,"lastPage":page,"title":title}),
+            )
+        };
+        let b = row(1, 1, 7, "base");
+        let older = row(10, 10, 80, "a");
+        for winner in [
+            row(11, 11, 3, "a"),
+            row(10, 11, 3, "a"),
+            row(10, 10, 81, "a"),
+            row(10, 10, 80, "b"),
+            SyncEntry::tombstone("book", 10, json!({})),
+        ] {
+            for (l, r) in [(&older, &winner), (&winner, &older)] {
+                assert_eq!(
+                    three_way(base::ENTITY_RECORDS, Some(&b), Some(l), Some(r))
+                        .0
+                        .as_ref(),
+                    Some(&winner)
+                );
+            }
+        }
     }
 
     #[test]

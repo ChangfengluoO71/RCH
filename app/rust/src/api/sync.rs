@@ -92,6 +92,74 @@ pub fn sync_remote_revision(session: u64, dir: String) -> Result<i64, String> {
     Ok(rev)
 }
 
+/// 历史预览仅列出可唯一定位的旧文件，不执行同步或绑定。
+pub fn sync_preview_versions(session: u64, dir: String) -> Result<String, String> {
+    let client = source::get_session(session).map_err(|_| "连接已失效")?;
+    let Some(manifest) =
+        sync::webdav::read_manifest(&client, &dir).map_err(|_| "无法读取同步清单")?
+    else {
+        return Ok("[]".into());
+    };
+    sync::preview::check_library(&*db::get().lock().map_err(|_| "本地库不可用")?, &manifest)
+        .map_err(|_| "同步库不匹配")?;
+    Ok(serde_json::Value::Array(sync::preview::choices(&manifest)).to_string())
+}
+fn preview_state(row: &sync::preview::RowState) -> serde_json::Value {
+    use sync::preview::RowState::*;
+    let (kind, time, hash) = match row {
+        Missing => ("missing", 0, ""),
+        Live {
+            updated_at,
+            data_hash,
+        } => ("live", *updated_at, data_hash.as_str()),
+        Tombstone {
+            updated_at,
+            data_hash,
+        } => ("deleted", *updated_at, data_hash.as_str()),
+    };
+    serde_json::json!({"kind":kind,"updatedAt":time,"hash":hash})
+}
+/// 比对单实体。限制跨桥返回量，不传原始记录键、路径或载荷。
+pub fn sync_preview_history(
+    session: u64,
+    dir: String,
+    entity: String,
+    revision: String,
+) -> Result<String, String> {
+    let client = source::get_session(session).map_err(|_| "连接已失效")?;
+    let revision = revision.parse::<i64>().map_err(|_| "版本号无效")?;
+    let manifest = sync::webdav::read_manifest(&client, &dir)
+        .map_err(|_| "无法读取同步清单")?
+        .ok_or("未找到同步清单")?;
+    sync::preview::check_library(&*db::get().lock().map_err(|_| "本地库不可用")?, &manifest)
+        .map_err(|_| "同步库不匹配")?;
+    let files = sync::preview::fetch_versions(&client, &dir, &manifest, &entity, revision)
+        .map_err(|_| "无法读取所选历史，请刷新后重试")?;
+    let result = sync::preview::compare_versions(
+        &*db::get().lock().map_err(|_| "本地库不可用")?,
+        &manifest,
+        &entity,
+        revision,
+        files,
+    )
+    .map_err(|_| "本地比对失败，请核对同步库")?;
+    let rows: Vec<_> = result
+        .differences
+        .iter()
+        .take(200)
+        .map(|r| {
+            serde_json::json!({
+                "key": &sync::state::entity_hash(r.key.as_bytes())[..12],
+                "local": preview_state(&r.local),
+                "remote": preview_state(&r.remote),
+                "base": preview_state(&r.base),
+                "history": preview_state(&r.history),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({"manifestRevision":result.manifest_revision.to_string(),"total":result.differences.len(),"differences":rows}).to_string())
+}
+
 /// 读取同步状态。
 pub fn sync_status() -> Result<SyncStatusDto, String> {
     let conn = db::get().lock().unwrap();

@@ -312,6 +312,35 @@ pub fn remote_cover_cache_present(
     matches!(std::fs::metadata(&path), Ok(meta) if meta.len() > 0)
 }
 
+/// Validate standard cover dimensions without loading the pixel buffer during polling.
+pub(crate) fn standard_cover_present(
+    source: &str,
+    asset: &str,
+    content: &str,
+    selection: &str,
+    profile: &str,
+) -> bool {
+    use std::io::Read;
+    let (w, h): (u32, u32) = match profile {
+        "170x240@1" => (170, 240),
+        "340x480@1" => (340, 480),
+        "510x720@1" => (510, 720),
+        _ => return false,
+    };
+    let path = CacheDir::Cover.path().join(remote_cover_cache_key(
+        source, asset, content, selection, profile,
+    ));
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0; 8];
+    file.metadata()
+        .is_ok_and(|m| m.len() == u64::from(8 + 4 * w * h))
+        && file.read_exact(&mut header).is_ok()
+        && header[..4] == w.to_le_bytes()
+        && header[4..] == h.to_le_bytes()
+}
+
 pub fn remote_cover_cache_read(
     source_id: &str,
     asset_id: &str,

@@ -690,7 +690,7 @@ fn cover_job_failure_state(
 /// 扫描辛苦抓回来的封面，卡片一张都用不上（要么占位、要么靠跨档回退凑）。
 ///
 /// 档位映射与 Dart `CoverQuality.size`（`app/lib/store/models.dart`）保持一致；
-/// 设置缺失/未知时回落到 `DEFAULT_COVER_PROFILE`（= 中档 340x480@1，与历史行为一致）。
+/// 未保存或未知值与 Flutter 的 CoverQuality.low 一致，历史中档缓存仍可复用。
 pub(crate) fn cover_quality_profile_on(conn: &rusqlite::Connection) -> String {
     let quality: Option<String> = conn
         .query_row(
@@ -702,10 +702,47 @@ pub(crate) fn cover_quality_profile_on(conn: &rusqlite::Connection) -> String {
         .ok()
         .flatten();
     match quality.as_deref().map(str::trim) {
-        Some("low") => "170x240@1".to_string(),
+        Some("medium") => crate::remote_scan::cover_store::DEFAULT_COVER_PROFILE.to_string(),
         Some("high") => "510x720@1".to_string(),
-        _ => crate::remote_scan::cover_store::DEFAULT_COVER_PROFILE.to_string(),
+        _ => "170x240@1".to_string(),
     }
+}
+
+/// Reuse only the same version and selection. The cached pixels are already cropped.
+fn local_cover_for_job(
+    key: &crate::remote_scan::cover_model::CoverJobKey,
+) -> Option<crate::decode::DecodedImage> {
+    if key.content_revision.is_empty() {
+        return None;
+    }
+    let (width, height) = parse_cover_profile(&key.profile);
+    for profile in crate::remote_scan::cover_progress::larger_profiles(&key.profile) {
+        let Some((rgba, w, h)) = crate::cache::remote_cover_cache_read(
+            &key.source_id,
+            &key.asset_id,
+            &key.content_revision,
+            &key.selection_revision,
+            profile,
+        ) else {
+            continue;
+        };
+        if (w, h) != parse_cover_profile(profile) {
+            continue;
+        }
+        let source = image::RgbaImage::from_raw(w, h, rgba)?;
+        let scaled = image::imageops::resize(
+            &source,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        );
+        return Some(crate::decode::DecodedImage {
+            rgba: scaled.into_raw(),
+            width,
+            height,
+        });
+    }
+    None
 }
 
 fn parse_cover_profile(profile: &str) -> (u32, u32) {
@@ -968,26 +1005,29 @@ fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
             }
             continue;
         };
-        let budget_key = cover_budget_key(source_id, &provider_id);
-        let budget_decision =
-            crate::remote_scan::provider_budget::global().try_reserve(&budget_key, db::now_ms());
-        if wait_for_provider_budget_decision(
-            worker_key,
-            budget_decision,
-            db::now_ms,
-            || {
-                if let Ok(conn) = db::get().lock() {
-                    let _ = crate::remote_scan::cover_store::release_job_lease_on(
-                        &conn,
-                        &job.key,
-                        &owner,
-                        db::now_ms(),
-                    );
-                }
-            },
-            std::thread::sleep,
-        ) {
-            continue;
+        let local = local_cover_for_job(&job.key);
+        if local.is_none() {
+            let budget_key = cover_budget_key(source_id, &provider_id);
+            let budget_decision =
+                crate::remote_scan::provider_budget::global().try_reserve(&budget_key, db::now_ms());
+            if wait_for_provider_budget_decision(
+                worker_key,
+                budget_decision,
+                db::now_ms,
+                || {
+                    if let Ok(conn) = db::get().lock() {
+                        let _ = crate::remote_scan::cover_store::release_job_lease_on(
+                            &conn,
+                            &job.key,
+                            &owner,
+                            db::now_ms(),
+                        );
+                    }
+                },
+                std::thread::sleep,
+            ) {
+                continue;
+            }
         }
         let adapter = crate::api::source::remote_provider_adapter(
             if provider_id == "unknown" {
@@ -1018,7 +1058,7 @@ fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
         let (cover_page, cover_crop) = parse_cover_selection(&job.key.selection_revision);
         // 标注 Cover 优先级：底层 CDN Range 门按它决定排队次序，否则封面会被
         // 当作前台请求去抢当前阅读页的许可。
-        let result = crate::source::gate::with_priority(RequestPriority::Cover, || {
+        let fetch = || crate::source::gate::with_priority(RequestPriority::Cover, || {
             cover_source_info(source_id, &logical_path, cover_page)
                 .ok_or(RemoteScanError::NotFound)
                 .and_then(|mut info| {
@@ -1050,6 +1090,7 @@ fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
                     )
                 })
         });
+        let result = local.map_or_else(fetch, Ok);
         match result {
             Ok(image) => {
                 // The legacy path-only cache is kept for the default profile
@@ -3062,7 +3103,27 @@ fn refresh_status_counts(
             }
             let tracked_distinct = latest_by_asset.len() as u64;
             let mut other_unknown = 0_u64;
-            let mut ready_identities: Vec<(String, String, String, String)> = Vec::new();
+            let mut candidates: Vec<_> = Vec::new();
+            // A profile switch can leave only the previous profile on disk.
+            // Use the published scan identity for books without a current job.
+            if source_wide && tracked_distinct < indexed_books {
+                if let Ok(mut books) = conn.prepare(
+                    "SELECT id,content_fingerprint FROM library_index
+                     WHERE source_id=?1 AND deleted=0 AND content_fingerprint<>''
+                       AND ((entry_type='file' AND asset_kind='ArchiveFile')
+                         OR (entry_type='dir' AND asset_kind='ImageFolder'))",
+                ) {
+                    if let Ok(rows) = books.query_map([source_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    }) {
+                        for (asset, content) in rows.flatten() {
+                            if !latest_by_asset.contains_key(&asset) {
+                                candidates.push((asset, content, "default".into(), current_profile.clone(), 7));
+                            }
+                        }
+                    }
+                }
+            }
             for (asset_id, (state, _, content_revision, selection_revision, profile, error_code)) in
                 latest_by_asset.into_iter()
             {
@@ -3088,19 +3149,20 @@ fn refresh_status_counts(
                     Some(index) => counts[index] = counts[index].saturating_add(1),
                     None => other_unknown = other_unknown.saturating_add(1),
                 }
-                if state == "ready" {
-                    ready_identities.push((
+                if let Some(index) = index {
+                    candidates.push((
                         asset_id,
                         content_revision,
                         selection_revision,
                         profile,
+                        index,
                     ));
                 }
             }
             crate::remote_scan::cover_progress::publish_cover_availability_inputs(
                 tracked_distinct,
                 other_unknown,
-                ready_identities,
+                candidates,
             );
         }
     }
@@ -5663,6 +5725,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn local_cover_matches_only_same_version_and_selection() {
+        let _guard = crate::test_globals::db_test_lock();
+        let key = crate::remote_scan::cover_model::CoverJobKey {
+            source_id: format!("reuse-{}", std::process::id()),
+            asset_id: "book".into(),
+            content_revision: "v1".into(),
+            selection_revision: "page:2".into(),
+            profile: "170x240@1".into(),
+        };
+        let src = &key.source_id;
+        crate::cache::remote_cover_cache_write(
+            src,
+            "book",
+            "v1",
+            "page:2",
+            "340x480@1",
+            340,
+            480,
+            &vec![77; 340 * 480 * 4],
+        )
+        .unwrap();
+        let image = local_cover_for_job(&key).unwrap();
+        assert_eq!((image.width, image.height), (170, 240));
+        assert_eq!(image.rgba, vec![77; 170 * 240 * 4]);
+        for i in 0..6 {
+            let mut other = key.clone();
+            match i {
+                0 => other.source_id.push_str("2"),
+                1 => other.asset_id.push_str("2"),
+                2 => other.content_revision.push_str("2"),
+                3 => other.selection_revision.push_str("2"),
+                4 => other.profile = "510x720@1".into(),
+                _ => other.content_revision.clear(),
+            }
+            assert!(local_cover_for_job(&other).is_none());
+        }
+        crate::cache::remote_cover_cache_delete(src, "book", "v1", "page:2", "340x480@1").unwrap();
+    }
+
     /// 第 79 轮续7（用户确认）：扫描/预览建封面任务用的 profile 必须跟随设置
     /// `coverQuality`。真机证据：固定 340 档时，586 本 PDF 里 340 ready 142 本而
     /// 卡片要的 170 档只有 42 本 ⇒ 抓回来的图卡片用不上。
@@ -5688,8 +5790,8 @@ mod tests {
         scoped.set(None);
         assert_eq!(
             cover_quality_profile_on(&conn),
-            crate::remote_scan::cover_store::DEFAULT_COVER_PROFILE,
-            "设置缺失时必须回落到历史默认档"
+            "170x240@1",
+            "设置缺失时与 Flutter 默认低档一致"
         );
         // 恢复由 scoped 的 Drop 完成，不需要手工 set(restore)
     }
@@ -6221,7 +6323,7 @@ mod wake_tests {
             asset_id: asset_id.into(),
             content_revision: "v1".into(),
             selection_revision: "default".into(),
-            profile: "340x480@1".into(),
+            profile: "170x240@1".into(),
         }
     }
 
@@ -6472,7 +6574,7 @@ mod session_ready_tests {
             asset_id: asset_id.into(),
             content_revision: "v1".into(),
             selection_revision: cover_store::DEFAULT_SELECTION_REVISION.into(),
-            profile: cover_store::DEFAULT_COVER_PROFILE.into(),
+            profile: "170x240@1".into(),
         }
     }
 

@@ -39,6 +39,46 @@ void main() {
     mode: 'full',
   );
 
+  testWidgets('扫描中零发现不表示历史封面为零', (tester) async {
+    for (final mode in ['full', 'incremental']) {
+      await tester.pumpWidget(
+        panel(
+          state: RemoteScanViewState(
+            sourceId: 'source-a',
+            status: 'running',
+            mode: mode,
+            directoriesChecked: 8,
+            waitingBooks: 2,
+          ),
+        ),
+      );
+      expect(find.textContaining('本轮尚未发现漫画'), findsOneWidget);
+      expect(find.textContaining('可用 0 / 共 0'), findsNothing);
+      expect(find.textContaining('等待 2'), findsOneWidget);
+    }
+  });
+
+  testWidgets('本轮与结束后的封面统计分开标注', (tester) async {
+    for (final status in ['running', 'complete']) {
+      await tester.pumpWidget(
+        panel(
+          state: RemoteScanViewState(
+            sourceId: 'source-a',
+            status: status,
+            mode: 'full',
+            discoveredBooks: 360,
+            availableBooks: 198,
+          ),
+        ),
+      );
+      expect(find.textContaining('可用 198 / 共 360 本'), findsOneWidget);
+      expect(
+        find.textContaining('本轮封面'),
+        status == 'running' ? findsOneWidget : findsNothing,
+      );
+    }
+  });
+
   testWidgets('unconfirmed stopping states are not shown as completed', (
     tester,
   ) async {

@@ -1,15 +1,11 @@
 //! WebDAV Sync State 传输（ADR-024 §2/§17）。
 //!
 //! 复用 `source::webdav::WebDavClient`（书源与同步共用同一会话模型）。
-//! 协议要点：
-//! - manifest.json 是唯一提交点：先写**本轮变化实体**的版本化状态文件，再直接 PUT manifest。
-//! - 版本化文件（`state/<entity>-<rev>.*`）新文件名直接 PUT，天然避免半覆盖；
-//!   未变化实体不写文件，沿用旧引用（ADR-028）。
-//! - CAS：写入前校验远端 revision（expected）；冲突返回错误，由编排层重拉重并。
+//! 以首次读取的强 ETag 提交，初始化及实体文件仅允许创建。
 
 use std::collections::HashMap;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::source::webdav::WebDavClient;
 use crate::sync::actor::DeviceFile;
@@ -52,14 +48,18 @@ pub fn read_manifest(client: &WebDavClient, dir: &str) -> Result<Option<Manifest
     }
 }
 
-/// 读取远端完整状态：(manifest, entity -> bytes)。
-pub fn download_state(
+type Remote = (Manifest, HashMap<String, Vec<u8>>);
+pub(super) fn download_state(
     client: &WebDavClient,
     dir: &str,
-) -> Result<Option<(Manifest, HashMap<String, Vec<u8>>)>> {
-    let Some(manifest) = read_manifest(client, dir)? else {
-        return Ok(None);
+) -> Result<(Option<Remote>, Option<String>)> {
+    let current = client.versioned_get(&join(dir, state::MANIFEST_FILE))?;
+    probe(client, dir)?;
+    let Some((bytes, tag)) = current else {
+        return Ok((None, None));
     };
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    verify_manifest(&manifest)?;
     let mut files = HashMap::new();
     for (entity, name) in &manifest.files {
         let data = client
@@ -75,48 +75,58 @@ pub fn download_state(
         }
         files.insert(entity.clone(), data);
     }
-    Ok(Some((manifest, files)))
+    Ok((Some((manifest, files)), Some(tag)))
 }
-
-/// 写入远端状态（CAS）。
-///
-/// - `expected_revision`：Some(r) 要求远端当前 revision == r；None 表示初始化（远端不存在）。
-/// - 顺序：版本化文件（仅 `files` 中的变化实体）→ manifest 直接 PUT → 修剪旧文件（尽力而为）。
-/// - 冲突时返回错误（消息含 "revision 冲突"），编排层应重新拉取合并再试。
-pub fn upload_state(
+/// 用独立随机资源验证服务确实拒绝重复创建和过期覆盖。
+fn probe(client: &WebDavClient, dir: &str) -> Result<()> {
+    ensure_dirs(client, dir)?;
+    let path = join(
+        dir,
+        &format!("rch-probe-{:032x}.json", rand::random::<u128>()),
+    );
+    if !client.conditional_put(&path, b"0", None)? {
+        bail!("无法创建条件写探针")
+    }
+    let result = (|| -> Result<()> {
+        if client.conditional_put(&path, b"1", None)? {
+            bail!("服务忽略 If-None-Match，已停写")
+        }
+        let (body, tag) = client.versioned_get(&path)?.context("探针不可读")?;
+        if body != b"0"
+            || !client.conditional_put(&path, b"1", Some(&tag))?
+            || client.conditional_put(&path, b"2", Some(&tag))?
+        {
+            bail!("服务未通过 If-Match 验证，已停写")
+        }
+        let (body, next) = client.versioned_get(&path)?.context("探针不可读")?;
+        if body != b"1" || next == tag {
+            bail!("条件写回读异常，已停写")
+        }
+        Ok(())
+    })();
+    let cleanup = client.delete_file(&path);
+    result?;
+    cleanup
+}
+pub(super) fn upload_state(
     client: &WebDavClient,
     dir: &str,
     manifest: &Manifest,
     files: &HashMap<String, Vec<u8>>,
-    expected_revision: Option<i64>,
+    etag: Option<&str>,
 ) -> Result<()> {
-    ensure_dirs(client, dir)?;
-    match read_manifest(client, dir)? {
-        None if expected_revision.is_none() => {}
-        Some(m) if expected_revision == Some(m.revision) => {}
-        _ => bail!("远端状态已变化（revision 冲突），请重新合并后重试"),
-    }
-
     for (entity, data) in files {
-        let name = manifest
-            .files
-            .get(entity)
-            .ok_or_else(|| anyhow!("manifest 缺少实体 {entity} 的文件引用"))?;
-        client
-            .upload_file(&join(dir, name), data)
-            .with_context(|| format!("上传状态文件 {name} 失败"))?;
+        let name = manifest.files.get(entity).context("缺少实体引用")?;
+        if data.is_empty() || !client.conditional_put(&join(dir, name), data, None)? {
+            bail!("实体为空或文件名冲突，已停写")
+        }
     }
-
-    let manifest_bytes = serde_json::to_vec(manifest).context("序列化 manifest 失败")?;
-    // 提交点：所有状态文件写完之后，manifest 直接 PUT 覆盖。
-    // 坚果云等对 MOVE 的 Overwrite 支持不可靠（目标存在时 409 DuplicateName），
-    // 且 manifest 体积小，原地覆盖的"半写窗口"可接受（解析失败会走重试）。
-    client.upload_file(&join(dir, state::MANIFEST_FILE), &manifest_bytes)?;
-    // 清理旧版本遗留的半写入 tmp 文件（尽力而为）。
-    let _ = client.delete_file(&join(dir, "manifest.json.tmp"));
-
-    for old in manifest.prune_targets() {
-        let _ = client.delete_file(&join(dir, &old));
+    if !client.conditional_put(
+        &join(dir, state::MANIFEST_FILE),
+        &serde_json::to_vec(manifest)?,
+        etag,
+    )? {
+        bail!("远端状态已变化（revision 冲突），请重新合并后重试")
     }
     Ok(())
 }
@@ -152,6 +162,10 @@ pub fn upload_device_file(client: &WebDavClient, dir: &str, device: &DeviceFile)
     client.upload_file(&path, &bytes)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "conditional_tests.rs"]
+mod conditional_tests;
 
 #[cfg(test)]
 mod tests {

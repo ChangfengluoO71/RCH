@@ -71,8 +71,7 @@ pub fn touch_variant_accessed_on(
 /// `updated_at` first (LRU).  Eviction deletes the file first and then makes
 /// the durable state non-ready *only if the file is really gone*: a failed
 /// unlink leaves the variant ready, so the card never shows a broken state
-/// for bytes that still exist.  The job row goes back to `pending` so the
-/// cover is fetched again on demand (visible cards re-raise demand).
+/// for bytes that still exist. Cancel the ready job until fresh demand.
 ///
 /// Returns the number of variants evicted.  Never touches non-cover caches,
 /// pages, raw downloads or user data.
@@ -81,13 +80,13 @@ pub fn enforce_cover_disk_budget_on(
     budget_bytes: u64,
     now: i64,
 ) -> rusqlite::Result<usize> {
-    let total: i64 = conn
-        .query_row(
-            "SELECT COALESCE(SUM(b.byte_size),0) FROM remote_cover_blob b",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
+    // Retain blob metadata for read fallback, but count each live blob only once.
+    let total: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(byte_size),0) FROM remote_cover_blob
+         WHERE blob_key IN (SELECT blob_key FROM remote_cover_variant WHERE state='ready')",
+        [],
+        |row| row.get(0),
+    )?;
     let mut excess = (total.max(0) as u64).saturating_sub(budget_bytes);
     if excess == 0 {
         return Ok(0);
@@ -144,7 +143,7 @@ pub fn enforce_cover_disk_budget_on(
             "UPDATE remote_cover_variant SET eviction_pending=1
              WHERE source_id=?1 AND asset_id=?2 AND content_revision=?3
                AND selection_revision=?4 AND profile=?5 AND state='ready'
-               AND COALESCE(eviction_pending,0)=0",
+               AND COALESCE(pinned,0)=0 AND COALESCE(eviction_pending,0)=0",
             params![
                 source_id,
                 asset_id,
@@ -156,59 +155,65 @@ pub fn enforce_cover_disk_budget_on(
         if marked == 0 {
             continue;
         }
-        let removed_file = crate::cache::remote_cover_cache_delete(
+        // Both successful deletion and NotFound confirm absence. A real I/O
+        // error must leave the cover ready.
+        let absent = crate::cache::remote_cover_cache_delete(
             &source_id,
             &asset_id,
             &content_revision,
             &selection_revision,
             &profile,
         )
-        .unwrap_or(0);
-        let tx = conn.unchecked_transaction()?;
-        let variant_changed = if removed_file > 0 {
-            tx.execute(
-                "UPDATE remote_cover_variant SET state='pending', eviction_pending=0, updated_at=?1
-                 WHERE source_id=?2 AND asset_id=?3 AND content_revision=?4
-                   AND selection_revision=?5 AND profile=?6 AND state='ready'",
-                params![
-                    now,
-                    source_id,
-                    asset_id,
-                    content_revision,
-                    selection_revision,
-                    profile
-                ],
-            )?
-        } else {
-            // Unlink failed: the bytes are still there, keep Ready.
-            tx.execute(
-                "UPDATE remote_cover_variant SET eviction_pending=0
-                 WHERE source_id=?1 AND asset_id=?2 AND content_revision=?3
-                   AND selection_revision=?4 AND profile=?5",
-                params![
-                    source_id,
-                    asset_id,
-                    content_revision,
-                    selection_revision,
-                    profile
-                ],
-            )?;
-            0
+        .is_ok();
+        let key = CoverJobKey {
+            source_id,
+            asset_id,
+            content_revision,
+            selection_revision,
+            profile,
         };
-        if variant_changed > 0 {
-            let _ = tx.execute(
-                "UPDATE remote_cover_job SET state='pending', error_code=NULL,
-                    next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL,
-                    updated_at=?1
-                 WHERE job_key=?2 AND state='ready'",
-                params![now, blob_key],
-            )?;
+        if settle_eviction_on(conn, &key, absent, now)? > 0 && absent {
             evicted += 1;
             excess = excess.saturating_sub(blob_bytes);
         }
-        tx.commit()?;
     }
     Ok(evicted)
+}
+
+fn settle_eviction_on(
+    conn: &Connection,
+    key: &CoverJobKey,
+    removed: bool,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
+        "UPDATE remote_cover_variant SET eviction_pending=0,
+            state=CASE WHEN ?6 THEN 'pending' ELSE state END,
+            updated_at=CASE WHEN ?6 THEN ?7 ELSE updated_at END
+         WHERE source_id=?1 AND asset_id=?2 AND content_revision=?3
+           AND selection_revision=?4 AND profile=?5 AND eviction_pending=1",
+        params![
+            key.source_id,
+            key.asset_id,
+            key.content_revision,
+            key.selection_revision,
+            key.profile,
+            removed,
+            now
+        ],
+    )?;
+    if removed && changed > 0 {
+        // Demand revives cancelled jobs. Pending jobs would be reclaimed immediately.
+        tx.execute(
+            "UPDATE remote_cover_job SET state='cancelled', error_code='cache_evicted',
+                next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL, updated_at=?1
+             WHERE job_key=?2 AND state='ready'",
+            params![now, key.encode()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Finish evictions interrupted by a crash between "marked" and "deleted":
@@ -216,55 +221,34 @@ pub fn enforce_cover_disk_budget_on(
 /// payload file actually exists; if it is gone mark the variant pending, if
 /// it still exists clear the flag and keep Ready.  Called at startup.
 pub fn reconcile_interrupted_evictions_on(conn: &Connection) -> rusqlite::Result<usize> {
-    let rows: Vec<(String, String, String, String, String)> = {
+    let rows: Vec<CoverJobKey> = {
         let mut stmt = conn.prepare(
             "SELECT source_id,asset_id,content_revision,selection_revision,profile
              FROM remote_cover_variant WHERE COALESCE(eviction_pending,0)=1",
         )?;
         let mapped = stmt
             .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok(CoverJobKey {
+                    source_id: row.get(0)?,
+                    asset_id: row.get(1)?,
+                    content_revision: row.get(2)?,
+                    selection_revision: row.get(3)?,
+                    profile: row.get(4)?,
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         mapped
     };
     let mut settled = 0usize;
-    for (source_id, asset_id, content_revision, selection_revision, profile) in rows {
+    for key in rows {
         let present = crate::cache::remote_cover_cache_present(
-            &source_id,
-            &asset_id,
-            &content_revision,
-            &selection_revision,
-            &profile,
+            &key.source_id,
+            &key.asset_id,
+            &key.content_revision,
+            &key.selection_revision,
+            &key.profile,
         );
-        if present {
-            settled += conn.execute(
-                "UPDATE remote_cover_variant SET eviction_pending=0
-                 WHERE source_id=?1 AND asset_id=?2 AND content_revision=?3
-                   AND selection_revision=?4 AND profile=?5",
-                params![
-                    source_id,
-                    asset_id,
-                    content_revision,
-                    selection_revision,
-                    profile
-                ],
-            )?;
-        } else {
-            settled += conn.execute(
-                "UPDATE remote_cover_variant SET state='pending', eviction_pending=0, updated_at=?6
-                 WHERE source_id=?1 AND asset_id=?2 AND content_revision=?3
-                   AND selection_revision=?4 AND profile=?5",
-                params![
-                    source_id,
-                    asset_id,
-                    content_revision,
-                    selection_revision,
-                    profile,
-                    crate::db::now_ms()
-                ],
-            )?;
-        }
+        settled += settle_eviction_on(conn, &key, !present, crate::db::now_ms())?;
     }
     Ok(settled)
 }
@@ -1072,7 +1056,19 @@ pub fn upsert_job_on(
         Some(tx) => tx,
         None => conn,
     };
-    let existing = load_job_on(scope, &job_key)?.map(|job| job.state);
+    let previous = load_job_on(scope, &job_key)?;
+    // Discovery and final publication both submit background demand. Neither
+    // should undo eviction of this exact version. Visible demand can revive it.
+    if demand_kind == "background" && cause == CoverJobUpsertCause::Demand {
+        if let Some(job) = previous.as_ref() {
+            if job.state == CoverJobState::Cancelled
+                && job.error_code.as_deref() == Some("cache_evicted")
+            {
+                return Ok(job.clone());
+            }
+        }
+    }
+    let existing = previous.map(|job| job.state);
     let resolved = resolve_upsert_state(existing, state, cause);
     // 被显式拉回候选队列的任务获得全新的短重试预算（attempt / 退避 / lease）。
     // 注意：长期补偿的额度**不在这里重置**（见 mark_job_failure_owned_on 的 episode 语义）。
@@ -2079,6 +2075,146 @@ mod queue_priority_tests {
             selection_revision: "default".into(),
             profile: "340x480@1".into(),
         }
+    }
+
+    #[test]
+    fn budget_stays_satisfied_after_eviction_and_recovery() {
+        let _guard = crate::test_globals::db_test_lock();
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let seed = |asset: &str, now| {
+            let k = key(asset);
+            upsert_job_on(
+                &conn,
+                &k,
+                CoverJobState::Pending,
+                "background",
+                1,
+                1,
+                "epoch",
+                now,
+                CoverJobUpsertCause::Demand,
+            )
+            .unwrap();
+            assert!(claim_next_job_on(&conn, "worker", now, 100)
+                .unwrap()
+                .is_some());
+            assert!(mark_job_ready_owned_on(&conn, &k, "worker", now, 1, 1, 4, "x").unwrap());
+            crate::cache::cache_root().join(crate::cache::remote_cover_cache_relative_path(
+                &k.source_id,
+                &k.asset_id,
+                &k.content_revision,
+                &k.selection_revision,
+                &k.profile,
+            ))
+        };
+        let pinned = seed("budget-pinned", 1);
+        let failed = seed("budget-failed", 2);
+        let missing = seed("budget-missing", 2);
+        let oldest = seed("budget-old", 3);
+        let interrupted = seed("budget-interrupted", 4);
+        let newest = seed("budget-new", 5);
+        std::fs::create_dir_all(&failed).unwrap();
+        for file in [&pinned, &oldest, &newest] {
+            std::fs::write(file, [1; 4]).unwrap();
+        }
+        set_variant_pinned(&conn, "source", "budget-pinned", true).unwrap();
+        assert!(!interrupted.exists());
+        conn.execute(
+            "UPDATE remote_cover_variant SET eviction_pending=1
+             WHERE asset_id IN ('budget-interrupted','budget-new')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(reconcile_interrupted_evictions_on(&conn).unwrap(), 2);
+        assert!(!missing.exists());
+        assert_eq!(enforce_cover_disk_budget_on(&conn, 16, 6).unwrap(), 1);
+        assert!(oldest.is_file());
+        assert_eq!(enforce_cover_disk_budget_on(&conn, 12, 7).unwrap(), 1);
+        assert_eq!(enforce_cover_disk_budget_on(&conn, 12, 8).unwrap(), 0);
+        assert!(!oldest.exists());
+        assert!(pinned.is_file() && newest.is_file());
+        let ready: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM remote_cover_variant
+                 WHERE asset_id IN ('budget-pinned','budget-failed','budget-new')
+                   AND state='ready' AND eviction_pending=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ready, 3);
+        assert!(claim_next_job_on(&conn, "worker", 9, 100)
+            .unwrap()
+            .is_none());
+        for asset in ["budget-interrupted", "budget-old"] {
+            let background = upsert_job_on(
+                &conn,
+                &key(asset),
+                CoverJobState::Pending,
+                "background",
+                1,
+                1,
+                "epoch",
+                9,
+                CoverJobUpsertCause::Demand,
+            )
+            .unwrap();
+            assert_eq!(background.state, CoverJobState::Cancelled);
+            assert!(claim_next_job_on(&conn, "worker", 9, 100)
+                .unwrap()
+                .is_none());
+            let job = upsert_job_on(
+                &conn,
+                &key(asset),
+                CoverJobState::Pending,
+                "visible",
+                10,
+                1,
+                "epoch",
+                10,
+                CoverJobUpsertCause::Demand,
+            )
+            .unwrap();
+            assert_eq!(job.state, CoverJobState::Pending);
+            let claimed = claim_next_job_on(&conn, "worker", 11, 100)
+                .unwrap()
+                .unwrap();
+            assert_eq!(claimed.key, key(asset));
+            let k = claimed.key;
+            crate::cache::remote_cover_cache_write(
+                &k.source_id,
+                &k.asset_id,
+                &k.content_revision,
+                &k.selection_revision,
+                &k.profile,
+                1,
+                1,
+                &[1, 2, 3, 255],
+            )
+            .unwrap();
+            assert!(mark_job_ready_owned_on(&conn, &k, "worker", 12, 1, 1, 4, "x").unwrap());
+            let image = crate::cache::remote_cover_cache_read(
+                &k.source_id,
+                &k.asset_id,
+                &k.content_revision,
+                &k.selection_revision,
+                &k.profile,
+            )
+            .unwrap();
+            assert_eq!(image.0, [1, 2, 3, 255]);
+            crate::cache::remote_cover_cache_delete(
+                &k.source_id,
+                &k.asset_id,
+                &k.content_revision,
+                &k.selection_revision,
+                &k.profile,
+            )
+            .unwrap();
+        }
+        std::fs::remove_dir(failed).unwrap();
+        std::fs::remove_file(pinned).unwrap();
+        std::fs::remove_file(newest).unwrap();
     }
 
     #[test]

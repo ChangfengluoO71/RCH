@@ -38,7 +38,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.12.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 768690443;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 260632469;
 
 // Section: executor
 
@@ -9634,6 +9634,81 @@ fn wire__crate__api__sync__sync_now_impl(
         },
     )
 }
+fn wire__crate__api__sync__sync_preview_history_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_preview_history",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session = <u64>::sse_decode(&mut deserializer);
+            let api_dir = <String>::sse_decode(&mut deserializer);
+            let api_entity = <String>::sse_decode(&mut deserializer);
+            let api_revision = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::sync::sync_preview_history(
+                        api_session,
+                        api_dir,
+                        api_entity,
+                        api_revision,
+                    )?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__sync__sync_preview_versions_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_preview_versions",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session = <u64>::sse_decode(&mut deserializer);
+            let api_dir = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::sync::sync_preview_versions(api_session, api_dir)?;
+                    Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__sync__sync_record_sync_failure_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -13427,32 +13502,36 @@ fn pde_ffi_dispatcher_primary_impl(
         252 => wire__crate__api__sync__sync_history_recent_impl(port, ptr, rust_vec_len, data_len),
         253 => wire__crate__api__sync__sync_local_counts_impl(port, ptr, rust_vec_len, data_len),
         254 => wire__crate__api__sync__sync_now_impl(port, ptr, rust_vec_len, data_len),
-        255 => {
+        255 => wire__crate__api__sync__sync_preview_history_impl(port, ptr, rust_vec_len, data_len),
+        256 => {
+            wire__crate__api__sync__sync_preview_versions_impl(port, ptr, rust_vec_len, data_len)
+        }
+        257 => {
             wire__crate__api__sync__sync_record_sync_failure_impl(port, ptr, rust_vec_len, data_len)
         }
-        256 => wire__crate__api__sync__sync_remote_revision_impl(port, ptr, rust_vec_len, data_len),
-        257 => wire__crate__api__sync__sync_set_last_error_impl(port, ptr, rust_vec_len, data_len),
-        258 => wire__crate__api__sync__sync_status_impl(port, ptr, rust_vec_len, data_len),
-        259 => wire__crate__api__cache__total_cache_size_impl(port, ptr, rust_vec_len, data_len),
-        260 => wire__crate__api__source__webdav_connect_impl(port, ptr, rust_vec_len, data_len),
-        261 => wire__crate__api__source__webdav_cover_impl(port, ptr, rust_vec_len, data_len),
-        262 => wire__crate__api__source__webdav_delete_file_impl(port, ptr, rust_vec_len, data_len),
-        263 => wire__crate__api__source__webdav_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        264 => {
+        258 => wire__crate__api__sync__sync_remote_revision_impl(port, ptr, rust_vec_len, data_len),
+        259 => wire__crate__api__sync__sync_set_last_error_impl(port, ptr, rust_vec_len, data_len),
+        260 => wire__crate__api__sync__sync_status_impl(port, ptr, rust_vec_len, data_len),
+        261 => wire__crate__api__cache__total_cache_size_impl(port, ptr, rust_vec_len, data_len),
+        262 => wire__crate__api__source__webdav_connect_impl(port, ptr, rust_vec_len, data_len),
+        263 => wire__crate__api__source__webdav_cover_impl(port, ptr, rust_vec_len, data_len),
+        264 => wire__crate__api__source__webdav_delete_file_impl(port, ptr, rust_vec_len, data_len),
+        265 => wire__crate__api__source__webdav_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        266 => {
             wire__crate__api__source__webdav_download_file_impl(port, ptr, rust_vec_len, data_len)
         }
-        265 => wire__crate__api__source__webdav_download_progress_impl(
+        267 => wire__crate__api__source__webdav_download_progress_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        266 => {
+        268 => {
             wire__crate__api__source__webdav_has_raw_cache_impl(port, ptr, rust_vec_len, data_len)
         }
-        267 => wire__crate__api__source__webdav_list_impl(port, ptr, rust_vec_len, data_len),
-        268 => wire__crate__api__source__webdav_make_dir_impl(port, ptr, rust_vec_len, data_len),
-        269 => wire__crate__api__source__webdav_upload_file_impl(port, ptr, rust_vec_len, data_len),
+        269 => wire__crate__api__source__webdav_list_impl(port, ptr, rust_vec_len, data_len),
+        270 => wire__crate__api__source__webdav_make_dir_impl(port, ptr, rust_vec_len, data_len),
+        271 => wire__crate__api__source__webdav_upload_file_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

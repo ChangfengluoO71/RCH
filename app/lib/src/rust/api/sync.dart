@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `check_sync_write_admission`, `outcome_to_dto`
+// These functions are ignored because they are not marked as `pub`: `check_sync_write_admission`, `outcome_to_dto`, `preview_state`
 
 /// 执行一次完整同步（WebDAV session + 同步目录 + 本机平台标识）。
 Future<SyncOutcomeDto> syncNow({
@@ -28,6 +28,28 @@ Future<PlatformInt64> syncRemoteRevision({
 }) => RustLib.instance.api.crateApiSyncSyncRemoteRevision(
   session: session,
   dir: dir,
+);
+
+/// 历史预览仅列出可唯一定位的旧文件，不执行同步或绑定。
+Future<String> syncPreviewVersions({
+  required BigInt session,
+  required String dir,
+}) => RustLib.instance.api.crateApiSyncSyncPreviewVersions(
+  session: session,
+  dir: dir,
+);
+
+/// 比对单实体。限制跨桥返回量，不传原始记录键、路径或载荷。
+Future<String> syncPreviewHistory({
+  required BigInt session,
+  required String dir,
+  required String entity,
+  required String revision,
+}) => RustLib.instance.api.crateApiSyncSyncPreviewHistory(
+  session: session,
+  dir: dir,
+  entity: entity,
+  revision: revision,
 );
 
 /// 读取同步状态。

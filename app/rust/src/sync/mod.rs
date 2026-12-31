@@ -8,6 +8,7 @@ pub mod base;
 pub mod history;
 pub mod identity;
 pub mod merge;
+pub mod preview;
 pub mod snapshot;
 pub mod state;
 pub mod webdav;
@@ -159,6 +160,8 @@ fn changed_counts(merged: &HashMap<String, HashMap<String, SyncEntry>>) -> HashM
 
 /// 一次同步的已就绪产物（DB 阶段输出，网络阶段消费）。
 pub struct SyncPrepared {
+    writer_device: Option<String>,
+    local_version: (i64, i64),
     pub merged: HashMap<String, HashMap<String, SyncEntry>>,
     pub plans: Vec<SyncPlanItem>,
     pub counts: MergeCounts,
@@ -167,7 +170,14 @@ pub struct SyncPrepared {
     pub next_rev: i64,
 }
 
-/// DB 阶段：合并 + 应用本地（事务）+ 构建远端文件/manifest。
+// 同一连接上的写入由 total_changes 捕获，其他连接的提交由 data_version 捕获。
+fn local_version(conn: &Connection) -> Result<(i64, i64)> {
+    let changes = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+    let version = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    Ok((changes, version))
+}
+
+/// 仅准备合并结果。远端确认前不应用本地变更。
 /// 返回 None = 无变化（不写远端、不推进 base）。
 fn prepare_sync(
     conn: &mut Connection,
@@ -175,6 +185,7 @@ fn prepare_sync(
     own: &actor::DeviceFile,
     remote: Option<&(state::Manifest, HashMap<String, Vec<u8>>)>,
 ) -> Result<Option<SyncPrepared>> {
+    let local_version = local_version(conn)?;
     let remote_rev = remote.map(|(m, _)| m.revision);
     let mut base = Snapshot::new();
     let (merged, plans, counts) = match remote {
@@ -210,7 +221,12 @@ fn prepare_sync(
     // ADR-028 全量引用：只有变化实体写新文件；未变化实体沿用远端 manifest 的旧引用。
     let changed_files: HashMap<String, String> = files
         .keys()
-        .map(|e| (e.clone(), state::state_file_name(e, next_rev, true)))
+        .map(|e| {
+            (
+                e.clone(),
+                format!("state/{e}-{next_rev}-{:032x}.jsonl", rand::random::<u128>()),
+            )
+        })
         .collect();
     let writer = Some(state::WriterInfo {
         device_id: own.device_id.clone(),
@@ -223,17 +239,12 @@ fn prepare_sync(
         remote.map(|(m, _)| m),
         writer,
     );
-    let tx = conn.transaction().context("开启本地事务失败")?;
     let writer_device = remote
         .and_then(|(m, _)| m.writer.as_ref())
         .map(|w| w.device_id.clone());
-    for (entity, entries) in &merged {
-        apply::apply_merged(&tx, entity, entries, writer_device.as_deref())?;
-    }
-    // ADR-028：新源加入后，把此前无法解析的 pending 条目落真实表。
-    apply::reapply_pending(&tx)?;
-    tx.commit().context("应用合并结果失败")?;
     Ok(Some(SyncPrepared {
+        writer_device,
+        local_version,
         merged,
         plans,
         counts,
@@ -248,19 +259,14 @@ fn push_sync(
     client: &WebDavClient,
     dir: &str,
     prepared: &SyncPrepared,
-    expected_rev: Option<i64>,
+    etag: Option<&str>,
 ) -> Result<()> {
-    webdav::upload_state(
-        client,
-        dir,
-        &prepared.manifest,
-        &prepared.files,
-        expected_rev,
-    )?;
+    webdav::upload_state(client, dir, &prepared.manifest, &prepared.files, etag)?;
     match webdav::read_manifest(client, dir)? {
         Some(m)
             if m.revision == prepared.manifest.revision
-                && m.library_id == prepared.manifest.library_id =>
+                && m.library_id == prepared.manifest.library_id
+                && m.files == prepared.manifest.files =>
         {
             Ok(())
         }
@@ -275,8 +281,21 @@ fn finalize_sync(
     own: &actor::DeviceFile,
     remotes: &[actor::DeviceFile],
 ) -> Result<()> {
-    actor::register_devices_on(conn, own, remotes, prepared.next_rev)?;
-    snapshot::advance_base(conn, prepared.next_rev, &prepared.merged)?;
+    let tx = conn.unchecked_transaction()?;
+    if base::get_meta_on(&tx, base::META_LIBRARY_ID).as_ref() != Some(&prepared.manifest.library_id)
+    {
+        bail!("同步库绑定已变化，已停止应用");
+    }
+    if local_version(&tx)? != prepared.local_version {
+        bail!("网络提交期间本地数据已变化，未应用合并或推进基线，请重新同步");
+    }
+    for (entity, entries) in &prepared.merged {
+        apply::apply_merged(&tx, entity, entries, prepared.writer_device.as_deref())?;
+    }
+    apply::reapply_pending(&tx)?;
+    actor::register_devices_on(&tx, own, remotes, prepared.next_rev)?;
+    snapshot::advance_base(&tx, prepared.next_rev, &prepared.merged)?;
+    tx.commit().context("应用合并结果和推进基线失败")?;
     // 墓碑 GC：软删超过 30 天的 library_index 行（足够各端传播删除）。
     let _ = db::gc_library_index_tombstones(conn, db::now_ms() - 30 * 24 * 3600 * 1000);
     Ok(())
@@ -296,6 +315,13 @@ fn resolve_library_id(
 ) -> Result<String> {
     let local = base::get_meta_on(conn, base::META_LIBRARY_ID);
     let remote_id = remote.map(|(m, _)| m.library_id.clone());
+    if local
+        .iter()
+        .chain(&remote_id)
+        .any(|id| id.trim().is_empty())
+    {
+        bail!("同步库身份为空，已停止同步");
+    }
     match (local, remote_id) {
         (Some(l), Some(r)) if l != r => {
             let synced = base::get_meta_on(conn, base::META_LAST_REVISION)
@@ -403,7 +429,7 @@ fn run_sync_loop(
     let mut conflict_retries = 0i64;
 
     for _attempt in 0..3 {
-        let remote = webdav::download_state(client, dir)?;
+        let (remote, etag) = webdav::download_state(client, dir)?;
         let library_id = resolve_library_id(conn, remote.as_ref())?;
         let remote_rev = remote.as_ref().map(|(m, _)| m.revision);
         let Some(prepared) = prepare_sync(conn, &library_id, &own, remote.as_ref())? else {
@@ -419,7 +445,7 @@ fn run_sync_loop(
                 conflict_retries,
             });
         };
-        match push_sync(client, dir, &prepared, remote_rev) {
+        match push_sync(client, dir, &prepared, etag.as_deref()) {
             Ok(()) => {
                 webdav::upload_device_file(client, dir, &own)?;
                 let remotes = webdav::read_devices(client, dir)?;
@@ -464,16 +490,12 @@ pub fn sync_with_webdav_global(
         let mut conflict_retries = 0i64;
         for _attempt in 0..3 {
             // 网络（无锁）
-            let remote = webdav::download_state(client, dir)?;
+            let (remote, etag) = webdav::download_state(client, dir)?;
             let remote_rev = remote.as_ref().map(|(m, _)| m.revision);
-            // DB 短锁：库身份首接协调
-            let library_id = {
-                let conn = db::get().lock().unwrap();
-                resolve_library_id(&conn, remote.as_ref())?
-            };
-            // DB 短锁：合并 + 应用 + 构建
+            // 身份协调与版本采样共用同一把锁，避免首接期间改绑。
             let prepared = {
                 let mut conn = db::get().lock().unwrap();
+                let library_id = resolve_library_id(&conn, remote.as_ref())?;
                 prepare_sync(&mut conn, &library_id, &own, remote.as_ref())?
             };
             let Some(prepared) = prepared else {
@@ -492,7 +514,7 @@ pub fn sync_with_webdav_global(
                 });
             };
             // 网络（无锁）：上传 + 设备文件 + 读远端设备
-            match push_sync(client, dir, &prepared, remote_rev) {
+            match push_sync(client, dir, &prepared, etag.as_deref()) {
                 Ok(()) => {
                     webdav::upload_device_file(client, dir, &own)?;
                     let remotes = webdav::read_devices(client, dir)?;
@@ -524,6 +546,9 @@ pub fn sync_with_webdav_global(
     }
     result
 }
+
+#[cfg(all(test, target_os = "android"))]
+mod avd_live;
 
 #[cfg(test)]
 mod tests {

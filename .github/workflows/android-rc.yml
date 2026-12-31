@@ -1,0 +1,132 @@
+name: Android RC
+on:
+  push:
+    branches: ['rc/0.7.9-1']
+permissions:
+  contents: read
+jobs:
+  build-android:
+    name: Build signed Android candidate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          # 2026-09-21：Rust 工程在 app/rust（仓库根没有 Cargo.toml）。浮动的 @v1 action
+          # 新版本会让 rust-cache 在**仓库根**探测 workspace 并调用 cargo ⇒
+          # "could not find Cargo.toml（仓库根）D:\RCH\RCH" 直接让 Flutter Analyze job 失败。
+          # 显式声明 workspace 路径后不再依赖它在根目录探测。
+          cache-workspaces: app/rust
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.44'
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Flutter pub get (cargokit)
+        run: dart pub get
+        working-directory: app/rust_builder/cargokit/build_tool
+
+      - name: Configure release signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android/upload-keystore.jks
+            printf 'storeFile=upload-keystore.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > android/key.properties
+            echo "release signing configured"
+          else
+            echo "::error::RELEASE_KEYSTORE_B64 未配置，发布包必须使用正式签名，请先在仓库 Secrets 中配置"
+            exit 1
+          fi
+      - name: Build candidate
+        run: flutter build apk --release --split-per-abi --build-name=0.7.9-rc.1 --build-number=100709
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: app/build/app/outputs/flutter-apk/app-*-release.apk
+          if-no-files-found: error
+          retention-days: 7
+  upgrade:
+    runs-on: ubuntu-latest
+    needs: build-android
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+      - name: Verify published baseline and candidate signers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release download v0.7.8 -R "$GITHUB_REPOSITORY" -p "app-*.apk" -D baseline
+          echo '4d6d351495e0cda02dc0bd9f8bb7e74ee103f4bc6bb8c9e4619ea86494f6a8f2  baseline/app-release.apk' | sha256sum --check
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          aapt=$(dirname "$tools")/aapt
+          cert() { "$tools" verify --print-certs "$1" | sed -n "s/^Signer #1 certificate SHA-256 digest: //p"; }
+          pkg() { "$aapt" dump badging "$1" | sed -n "1p"; }
+          ref=$(cert baseline/app-release.apk)
+          test -n "$ref"
+          echo "v0.7.8 signer $ref"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            file="app-$abi-release.apk"
+            test "$(cert baseline/"$file")" = "$ref"
+            test "$(cert "$file")" = "$ref"
+            old=$(pkg "baseline/$file")
+            new=$(pkg "$file")
+            echo "$abi $old -> $new"
+            [[ "$new" == "package: name='com.rch.reader' "*"versionName='0.7.9-rc.1' "* ]]
+            code() { sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$1"; }
+            test "$(code "$new")" -gt "$(code "$old")"
+            sha256sum "$file"
+          done
+      - name: Enable emulator acceleration
+        run: sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          script: |
+            adb install baseline/app-x86_64-release.apk
+            adb shell am start -W -n com.rch.reader/.MainActivity
+            sleep 12
+            adb shell pidof com.rch.reader
+            adb shell dumpsys package com.rch.reader | grep firstInstallTime > before.txt
+            adb shell am force-stop com.rch.reader
+            adb install -r app-x86_64-release.apk
+            adb shell am start -W -n com.rch.reader/.MainActivity
+            sleep 15
+            adb shell pidof com.rch.reader
+            adb shell dumpsys package com.rch.reader | grep -F versionName=0.7.9-rc.1
+            adb shell dumpsys package com.rch.reader | grep firstInstallTime | diff before.txt -
+            adb shell dumpsys activity activities | grep -E "mResumedActivity.*com.rch.reader|topResumedActivity.*com.rch.reader"
+  draft:
+    needs: upgrade
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: apks
+      - name: Prepare draft for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v0.7.9-rc.1 --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "RCH v0.7.9-rc.1" --notes-file docs/releases/release_notes_v0.7.9-rc.1.md apks/*.apk

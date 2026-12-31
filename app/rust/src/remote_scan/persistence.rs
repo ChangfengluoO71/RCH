@@ -4300,6 +4300,106 @@ mod verified_remote_deletion_tests {
         finalize_scan_fenced(conn, "source", 1, epoch, "/", "full", partial, None)
     }
     #[test]
+    fn staged_directory_preserves_only_matching_live_cover_assets() {
+        let _guard = crate::test_globals::db_test_lock();
+        let (conn, epoch) = terminal_fixture();
+        terminal_stage_root(&conn, &epoch, "[]");
+        let fp = "canonical-source";
+        let folder = crate::db::library_index_id(fp, "/Book");
+        let root = crate::db::library_index_id(fp, "/");
+        insert_child(&conn, "source", fp, "/Book");
+        insert_child(&conn, "source", fp, "/Book/a.cbz");
+        conn.execute(
+            "UPDATE library_index SET entry_type='dir', asset_kind='ContainerDir' WHERE id=?1",
+            [&folder],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE library_index SET asset_kind='ArchiveFile' WHERE entry_type='file'",
+            [],
+        )
+        .unwrap();
+        super::super::cover_store::upsert_route_on(
+            &conn,
+            "source",
+            &folder,
+            "/Book",
+            Some(&root),
+            "115",
+            Some("cid1"),
+            fp,
+            0,
+            "old",
+            1,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO remote_scan_preview(source_id,generation,asset_id,parent_asset_id,logical_path,name,
+             entry_type,asset_kind,content_fingerprint,provider_file_id,source_fingerprint,session_epoch)
+             VALUES('source',1,?1,?2,'/Book','Book','dir','PlainDir','v','cid1',?3,?4)",
+            params![folder, root, fp, epoch],
+        ).unwrap();
+        let view = || {
+            let rows = crate::remote_scan::catalog::directory_view_on(&conn, "source", "/", 0, 200)
+                .unwrap();
+            assert_eq!(rows.entries.len(), 1);
+            rows.entries.into_iter().next().unwrap()
+        };
+        let asset = crate::db::library_index_id(fp, "/Book/a.cbz");
+        assert_eq!(view().representative_asset_id.as_ref(), Some(&asset));
+        conn.execute(
+            "INSERT INTO remote_directory_cover(source_id,directory_asset_id,representative_asset_id,selection_reason,revision)
+             VALUES('source',?1,?2,'natural_order',1)",
+            params![folder, asset],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO remote_cover_variant(source_id,asset_id,content_revision,selection_revision,profile,state,revision,updated_at)
+             VALUES('source',?1,'v','default','340x480@1','ready',1,1)",
+            [&asset],
+        ).unwrap();
+        let profile = super::super::cover_store::DEFAULT_COVER_PROFILE;
+        crate::cache::remote_cover_cache_write(
+            "source",
+            &asset,
+            "v",
+            "default",
+            profile,
+            1,
+            1,
+            &[1, 2, 3, 255],
+        )
+        .unwrap();
+        let card = view();
+        assert!(card.cover.ready);
+        let selected = card.representative_asset_id.unwrap();
+        let cached =
+            crate::cache::remote_cover_cache_read("source", &selected, "v", "default", profile);
+        assert_eq!(cached.unwrap().0, [1, 2, 3, 255]);
+        crate::cache::remote_cover_cache_delete("source", &asset, "v", "default", profile).unwrap();
+        conn.execute(
+            "UPDATE library_index SET deleted=1 WHERE entry_type='file'",
+            [],
+        )
+        .unwrap();
+        assert!(view().representative_asset_id.is_none());
+        conn.execute(
+            "UPDATE library_index SET asset_kind='ImageFolder' WHERE id=?1",
+            [&folder],
+        )
+        .unwrap();
+        assert_eq!(
+            view().kind,
+            crate::remote_scan::catalog::CatalogEntryKind::ImageFolder
+        );
+        conn.execute("UPDATE remote_scan_preview SET provider_file_id='cid2'", [])
+            .unwrap();
+        assert_eq!(
+            view().kind,
+            crate::remote_scan::catalog::CatalogEntryKind::PlainDir
+        );
+    }
+
+    #[test]
     fn terminal_fence_rejects_unproven_or_stale_and_preserves_stage() {
         let (conn, epoch) = terminal_fixture();
         assert!(terminal_call(&conn, &epoch, None).is_err());

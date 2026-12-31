@@ -151,6 +151,119 @@ pub fn raw_cache_path(origin: &str, path: &str) -> Option<PathBuf> {
 }
 
 impl WebDavClient {
+    fn jianguoyun(&self) -> bool {
+        self.origin == "https://dav.jianguoyun.com"
+    }
+    fn accepts_tag(&self, tag: &str) -> bool {
+        let standard = tag.len() >= 2
+            && tag.starts_with('"')
+            && tag.ends_with('"')
+            && tag[1..tag.len() - 1]
+                .bytes()
+                .all(|b| b == 33 || (35..=126).contains(&b));
+        // 坚果云 GET 返回不带引号的令牌，补引号后服务端拒绝匹配。
+        standard
+            || (self.jianguoyun()
+                && tag.len() == 22
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-+/".contains(&b)))
+    }
+    fn sync_http() -> Result<Client> {
+        Ok(Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+            .build()?)
+    }
+    // 首次创建不能直接 PUT。冲突只清理本次随机候选，绝不删除目标。
+    fn create_by_move(&self, http: &Client, path: &str, body: &[u8]) -> Result<bool> {
+        let candidate = self.url(&format!("{path}.rch-{:032x}.tmp", rand::random::<u128>()));
+        let upload = http
+            .put(&candidate)
+            .basic_auth(&self.user, Some(&self.pass))
+            .body(body.to_vec())
+            .send()?;
+        if upload.status() != StatusCode::CREATED {
+            bail!("候选文件创建异常 HTTP {}", upload.status())
+        }
+        let moved = http
+            .request(Method::from_bytes(b"MOVE")?, &candidate)
+            .basic_auth(&self.user, Some(&self.pass))
+            .header("Destination", self.url(path))
+            .header("Overwrite", "F")
+            .send();
+        if matches!(&moved,Ok(r) if r.status()==StatusCode::CREATED) {
+            return Ok(true);
+        }
+        let cleanup = http
+            .delete(&candidate)
+            .basic_auth(&self.user, Some(&self.pass))
+            .send()?;
+        if !matches!(cleanup.status().as_u16(), 200 | 204 | 404) {
+            bail!("候选文件清理失败 HTTP {}", cleanup.status())
+        }
+        match moved?.status().as_u16() {
+            409 | 412 => Ok(false),
+            s => bail!("条件移动失败 HTTP {s}"),
+        }
+    }
+    pub(crate) fn versioned_get(&self, path: &str) -> Result<Option<(Vec<u8>, String)>> {
+        let url = self.url(path);
+        let resp = Self::sync_http()?
+            .get(&url)
+            .basic_auth(&self.user, Some(&self.pass))
+            .header("Cache-Control", "no-cache")
+            .send()?;
+        if resp.url() != &Url::parse(&url)? {
+            bail!("同步资源发生重定向，已停写");
+        }
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if resp.status() != StatusCode::OK {
+            bail!("同步读取失败 HTTP {}", resp.status())
+        }
+        if resp.headers().get_all("ETag").iter().count() != 1 {
+            bail!("服务未返回唯一 ETag，已停写");
+        }
+        let tag = resp
+            .headers()
+            .get("ETag")
+            .context("服务未提供强 ETag，已停写")?
+            .to_str()?
+            .to_owned();
+        if !self.accepts_tag(&tag) {
+            bail!("无效或弱 ETag，已停写")
+        }
+        Ok(Some((resp.bytes()?.to_vec(), tag)))
+    }
+    pub(crate) fn conditional_put(
+        &self,
+        path: &str,
+        body: &[u8],
+        etag: Option<&str>,
+    ) -> Result<bool> {
+        let http = Self::sync_http()?;
+        if etag.is_none() && self.jianguoyun() {
+            return self.create_by_move(&http, path, body);
+        }
+        let req = http
+            .put(self.url(path))
+            .basic_auth(&self.user, Some(&self.pass));
+        let req = match etag {
+            Some(tag) if !self.accepts_tag(tag) => bail!("版本令牌非法，已停写"),
+            Some(tag) => req.header("If-Match", tag),
+            None => req.header("If-None-Match", "*"),
+        };
+        match req.body(body.to_vec()).send()?.status().as_u16() {
+            200 | 201 | 204 => Ok(true),
+            412 => Ok(false),
+            s => bail!("条件上传失败 HTTP {s}"),
+        }
+    }
+}
+
+impl WebDavClient {
     /// 创建客户端;返回 (client, 初始浏览路径)。
     pub fn new(base: &str, user: &str, pass: &str) -> Result<(Self, String)> {
         let client = Client::builder()
@@ -933,6 +1046,113 @@ fn parse_multistatus(xml: &str) -> Result<Vec<Entry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_tokens_are_origin_scoped() {
+        let token = "abcdefghij0123456789_-";
+        for (url, allowed) in [
+            ("https://dav.jianguoyun.com/dav/", true),
+            ("http://dav.jianguoyun.com/dav/", false),
+            ("https://dav.jianguoyun.com.example.org/dav/", false),
+            ("https://dav.jianguoyun.com:8443/dav/", false),
+        ] {
+            let c = WebDavClient::new(url, "", "").unwrap().0;
+            assert_eq!(c.accepts_tag(token), allowed);
+            assert!(c.accepts_tag("\"standard\""));
+            for bad in [
+                "*",
+                "W/\"weak\"",
+                "abcdefghij0123456789 ,",
+                "abcdefghij0123456789*-",
+            ] {
+                assert!(!c.accepts_tag(bad));
+            }
+        }
+    }
+    #[test]
+    #[ignore = "在线隔离验收，标准输入提供坚果云账号及应用密码，以冒号分隔"]
+    fn jianguoyun_live_race() -> Result<()> {
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input)?;
+        let (user, pass) = input.trim().split_once(':').context("缺少测试授权")?;
+        let client =
+            || WebDavClient::new("https://dav.jianguoyun.com/dav/", user, pass).map(|v| v.0);
+        let a = client()?;
+        let b = client()?;
+        let dir = format!("CFL/rch-check-{:032x}", rand::random::<u128>());
+        let path = format!("{dir}/manifest.json");
+        let status = WebDavClient::sync_http()?
+            .request(Method::from_bytes(b"MKCOL")?, a.url(&dir))
+            .basic_auth(user, Some(pass))
+            .send()?
+            .status();
+        anyhow::ensure!(status == StatusCode::CREATED, "隔离目录创建失败 {status}");
+        println!("隔离目录 {dir}");
+        let result = (|| -> Result<()> {
+            let mut version = None;
+            for round in 0..=2 {
+                let left = format!("left-{round}");
+                let right = format!("right-{round}");
+                let gate = std::sync::Barrier::new(2);
+                let (x, y) = std::thread::scope(|s| {
+                    let worker = s.spawn(|| {
+                        gate.wait();
+                        a.conditional_put(&path, left.as_bytes(), version.as_deref())
+                    });
+                    gate.wait();
+                    let y = b.conditional_put(&path, right.as_bytes(), version.as_deref());
+                    (worker.join().unwrap(), y)
+                });
+                let (x, y) = (x?, y?);
+                anyhow::ensure!(x != y, "竞争结果不唯一 {round}");
+                let (body, tag) = a.versioned_get(&path)?.context("未读到提交结果")?;
+                anyhow::ensure!(
+                    body == if x { left.as_bytes() } else { right.as_bytes() },
+                    "回读不符"
+                );
+                anyhow::ensure!(version.as_ref() != Some(&tag), "版本未变化");
+                version = Some(tag);
+                println!("第 {round} 轮唯一提交且回读一致");
+            }
+            let folder = format!("{dir}/library");
+            let db = |id: &str| -> Result<rusqlite::Connection> {
+                let conn = rusqlite::Connection::open_in_memory()?;
+                crate::db::init_tables(&conn)?;
+                conn.execute(
+                    "INSERT INTO tags(id,name,created_at,updated_at,deleted) VALUES(?1,?1,1,10,0)",
+                    [id],
+                )?;
+                Ok(conn)
+            };
+            let mut first = db("first")?;
+            let mut second = db("second")?;
+            for (conn, client, platform) in [(&mut first, &a, "a"), (&mut second, &b, "b")] {
+                let outcome = crate::sync::sync_with_webdav(conn, client, &folder, platform)?;
+                println!("{platform} 提交版本 {}", outcome.revision);
+            }
+            crate::sync::sync_with_webdav(&mut first, &a, &folder, "a")?;
+            for conn in [&first, &second] {
+                anyhow::ensure!(
+                    conn.query_row(
+                        "SELECT count(*) FROM tags WHERE id IN ('first','second') AND deleted=0",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )? == 2,
+                    "双方记录未收敛"
+                );
+            }
+            let preview = crate::sync::preview::preview_history(&a, &folder, &first, "tags", 1)?;
+            anyhow::ensure!(
+                preview.differences.iter().any(|row| row.key == "second"),
+                "旧版本差异未展示"
+            );
+            println!("双库记录收敛且历史差异可读");
+            Ok(())
+        })();
+        let cleanup = a.delete_file(&dir);
+        cleanup?;
+        anyhow::ensure!(a.versioned_get(&path)?.is_none(), "清理后仍能读取测试资源");
+        result
+    }
 
     const SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">

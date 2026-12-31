@@ -6,10 +6,12 @@
 
 // ignore_for_file: unused_element
 
+import 'package:app/src/rust/api/source.dart' as source;
 import 'package:app/src/rust/api/sync.dart' as syncapi;
 import 'package:app/store/automation_coordinator.dart';
 import 'package:app/store/sync_engine.dart';
 import 'package:app/store/sync_manager.dart';
+import 'package:app/ui/sync_preview.dart';
 import 'package:flutter/material.dart';
 
 class SyncPanel extends StatefulWidget {
@@ -56,7 +58,7 @@ class _SyncPanelState extends State<SyncPanel> {
     try {
       final st = await syncapi.syncStatus();
       if (st.lastError.isNotEmpty) {
-        _lastSyncText = '上次失败: ${st.lastError}';
+        _lastSyncText = '上次同步失败';
       } else if (!st.initialized) {
         _lastSyncText = '从未';
       } else {
@@ -85,6 +87,44 @@ class _SyncPanelState extends State<SyncPanel> {
     await SyncManager.instance.save();
   }
 
+  void _previewHistory() {
+    final url = _urlCtrl.text.trim();
+    if (url.isEmpty) {
+      _snack('请先填写 WebDAV 地址');
+      return;
+    }
+    final username = _userCtrl.text.trim();
+    final password = _passCtrl.text;
+    final dir = _dirCtrl.text.trim().isEmpty
+        ? 'RCH/sync'
+        : _dirCtrl.text.trim();
+
+    Future<String> load(PreviewVersion? version) async {
+      final session = (await source.webdavConnect(
+        url: url,
+        username: username,
+        password: password,
+      )).id;
+      try {
+        if (version == null) {
+          return await syncapi.syncPreviewVersions(session: session, dir: dir);
+        }
+        return await syncapi.syncPreviewHistory(
+          session: session,
+          dir: dir,
+          entity: version.entity,
+          revision: version.revision,
+        );
+      } finally {
+        await source.webdavDisconnect(id: session);
+      }
+    }
+
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute<void>(builder: (_) => SyncPreview(load: load)));
+  }
+
   Future<void> _testWebdav() async {
     await _saveWebdav();
     final r = await SyncManager.instance.testWebdavConnection();
@@ -96,7 +136,7 @@ class _SyncPanelState extends State<SyncPanel> {
     TextEditingController ctrl, {
     bool obscure = false,
     String hint = '',
-    required void Function(String) onChanged,
+    void Function(String)? onChanged,
   }) {
     return Padding(
       padding: const EdgeInsets.only(top: 6),
@@ -154,21 +194,11 @@ class _SyncPanelState extends State<SyncPanel> {
           'WebDAV 地址',
           _urlCtrl,
           hint: 'https://dav.example.com/dav',
-          onChanged: (_) => _saveWebdav(),
+          onChanged: (_) => _passCtrl.clear(),
         ),
-        _configField('账号', _userCtrl, onChanged: (_) => _saveWebdav()),
-        _configField(
-          '密码',
-          _passCtrl,
-          obscure: true,
-          onChanged: (_) => _saveWebdav(),
-        ),
-        _configField(
-          '远程目录',
-          _dirCtrl,
-          hint: 'RCH/sync（留空用默认）',
-          onChanged: (_) => _saveWebdav(),
-        ),
+        _configField('账号', _userCtrl),
+        _configField('密码', _passCtrl, obscure: true),
+        _configField('远程目录', _dirCtrl, hint: 'RCH/sync（留空用默认）'),
         _configField(
           '设备名称',
           _deviceNameCtrl,
@@ -184,7 +214,12 @@ class _SyncPanelState extends State<SyncPanel> {
             TextButton.icon(
               onPressed: _testWebdav,
               icon: const Icon(Icons.wifi_tethering, size: 18),
-              label: const Text('测试连接'),
+              label: const Text('保存并测试连接'),
+            ),
+            TextButton.icon(
+              onPressed: _previewHistory,
+              icon: const Icon(Icons.history, size: 18),
+              label: const Text('历史预览'),
             ),
             Row(
               mainAxisSize: MainAxisSize.min,
@@ -192,10 +227,12 @@ class _SyncPanelState extends State<SyncPanel> {
                 const Text('自动同步', style: TextStyle(fontSize: 12)),
                 Switch(
                   value: AutomationCoordinator.instance.autoRun,
-                  onChanged: SyncEngine.instance.protectionActive ? null : (v) async {
-                    await AutomationCoordinator.instance.setAutoRun(v);
-                    if (mounted) setState(() {});
-                  },
+                  onChanged: SyncEngine.instance.protectionActive
+                      ? null
+                      : (v) async {
+                          await AutomationCoordinator.instance.setAutoRun(v);
+                          if (mounted) setState(() {});
+                        },
                 ),
               ],
             ),
@@ -227,7 +264,10 @@ class _SyncPanelState extends State<SyncPanel> {
         if (_devices.isEmpty)
           Text(
             '暂无',
-            style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
           )
         else
           ..._devices.map(
@@ -247,7 +287,10 @@ class _SyncPanelState extends State<SyncPanel> {
         if (_history.isEmpty)
           Text(
             '暂无',
-            style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
           )
         else
           ..._history.map((h) {
@@ -256,13 +299,16 @@ class _SyncPanelState extends State<SyncPanel> {
             ).toLocal();
             final s = t.toString();
             final time = s.substring(0, s.length > 19 ? 19 : s.length);
-            final err = h.error.isEmpty ? '' : ' · 失败: ${h.error}';
+            final err = h.error.isEmpty ? '' : ' · 失败';
             return Padding(
               padding: const EdgeInsets.only(top: 2),
               child: Text(
                 '$time  v${h.revisionBefore}→v${h.revisionAfter}'
                 '  拉${h.pullCount} 推${h.pushCount} 合${h.mergeCount} 冲突${h.conflictCount}$err',
-                style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),

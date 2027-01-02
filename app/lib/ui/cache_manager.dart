@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:app/src/rust/api/cache.dart';
 import 'package:app/src/rust/api/db.dart';
+import 'package:app/store/cache_diagnostics.dart';
 import 'package:app/store/library_store.dart';
 import 'package:app/store/cache_root_marker.dart';
 import 'package:app/store/folder_snapshot_store.dart';
@@ -12,6 +13,7 @@ import 'package:app/ui/common.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:app/ui/rch_overlay.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:path_provider/path_provider.dart';
 
 /// 缓存管理面板：展示5类缓存各占空间、独立清理按钮、自定义缓存目录。
@@ -423,6 +425,46 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
     return p == s || p.startsWith('$s/');
   }
 
+  Future<void> _showDiagnostics() async {
+    final report = cacheRootPath().then(cacheDiagnostics);
+    await showRchDialog<void>(
+      context: context,
+      builder: (dialog) => FutureBuilder<String>(
+        future: report,
+        builder: (_, snapshot) {
+          final text = snapshot.data;
+          return AlertDialog(
+            title: const Text('封面与扫描诊断'),
+            content: SingleChildScrollView(
+              child: SelectableText(
+                text ?? (snapshot.hasError ? '诊断读取失败' : '正在检查磁盘封面…'),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialog).pop(),
+                child: const Text('关闭'),
+              ),
+              FilledButton(
+                onPressed: text == null
+                    ? null
+                    : () async {
+                        try {
+                          await Clipboard.setData(ClipboardData(text: text));
+                          _snack('已复制脱敏报告');
+                        } catch (_) {
+                          _snack('复制失败，请手动选择文字');
+                        }
+                      },
+                child: const Text('复制脱敏报告'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   void _snack(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -441,6 +483,11 @@ class _CacheManagerPanelState extends State<CacheManagerPanel> {
         Text(
           '各分类独立清理，可自动重建。',
           style: Theme.of(context).textTheme.bodySmall,
+        ),
+        TextButton.icon(
+          onPressed: _purging ? null : _showDiagnostics,
+          icon: const Icon(Icons.fact_check_outlined),
+          label: const Text('封面与扫描诊断'),
         ),
         const SizedBox(height: 12),
         if (_loading)

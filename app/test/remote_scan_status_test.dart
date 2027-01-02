@@ -39,6 +39,21 @@ void main() {
     mode: 'full',
   );
 
+  testWidgets('ENUMERATED 显示本轮目录扫描已完成', (tester) async {
+    await tester.pumpWidget(
+      panel(
+        state: const RemoteScanViewState(
+          sourceId: 'source-a',
+          status: 'complete',
+          mode: 'incremental',
+          sourceState: 'ENUMERATED',
+        ),
+      ),
+    );
+    expect(find.textContaining('本轮目录扫描已完成'), findsOneWidget);
+    expect(find.textContaining('已验证完整'), findsNothing);
+  });
+
   testWidgets('扫描中零发现不表示历史封面为零', (tester) async {
     for (final mode in ['full', 'incremental']) {
       await tester.pumpWidget(
@@ -52,7 +67,10 @@ void main() {
           ),
         ),
       );
-      expect(find.textContaining('本轮尚未发现漫画'), findsOneWidget);
+      final message = mode == 'incremental'
+          ? '正在核对目录，已有漫画仍可查看'
+          : '本轮尚未发现漫画';
+      expect(find.textContaining(message), findsOneWidget);
       expect(find.textContaining('可用 0 / 共 0'), findsNothing);
       expect(find.textContaining('等待 2'), findsOneWidget);
     }

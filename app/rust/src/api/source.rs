@@ -1047,6 +1047,18 @@ pub(crate) fn remote_session_is_registered(session: u64) -> bool {
         || has(&MOBILE139_SESSIONS, session)
 }
 
+/// Test-only registration of a disposable WebDAV client (no network I/O).
+#[cfg(test)]
+pub(crate) fn register_test_webdav_session(id: u64) {
+    let (client, _) = WebDavClient::new("http://127.0.0.1:9", "", "").expect("test client");
+    sessions().lock().unwrap().insert(id, Arc::new(client));
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_test_webdav_session(id: u64) {
+    sessions().lock().unwrap().remove(&id);
+}
+
 pub(crate) fn remote_provider_adapter(
     source_type: &str,
     session: u64,

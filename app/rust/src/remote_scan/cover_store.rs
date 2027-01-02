@@ -241,13 +241,19 @@ pub fn reconcile_interrupted_evictions_on(conn: &Connection) -> rusqlite::Result
     };
     let mut settled = 0usize;
     for key in rows {
-        let present = crate::cache::remote_cover_cache_present(
+        let path = crate::cache::CacheDir::Cover.path().join(crate::cache::remote_cover_cache_filename(
             &key.source_id,
             &key.asset_id,
             &key.content_revision,
             &key.selection_revision,
             &key.profile,
-        );
+        ));
+        // Leave the marker for a later pass when storage is inaccessible.
+        let present = match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => meta.len() > 0,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            _ => continue,
+        };
         settled += settle_eviction_on(conn, &key, !present, crate::db::now_ms())?;
     }
     Ok(settled)

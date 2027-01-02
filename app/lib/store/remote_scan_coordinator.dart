@@ -246,7 +246,7 @@ class RemoteScanCoordinator {
   final Map<String, ValueNotifier<RemoteScanViewState?>> _viewStates = {};
   final Map<String, DateTime> _completedAt = {};
   final Map<String, RemoteScanStatus> _lastCompleted = {};
-  final Set<String> _recoveringSources = {};
+  final Map<String, String> _recoveryModes = {};
   // --- P1-E：cover durable-truth wake-up bridge -------------------------
   //
   // 语义（冻结）：事件只表示«该 source 的 cover durable truth 可能变了»，**不携带**
@@ -396,6 +396,7 @@ class RemoteScanCoordinator {
       final status = await _status(source.id);
       if (status == null) continue;
       _setStatus(source.id, status);
+      _recoveryModes.remove(source.id);
       if (_isSuccessfulTerminalStatus(status.status)) {
         _observedSources.add(source.id);
         _lastCompleted[source.id] = status;
@@ -408,7 +409,12 @@ class RemoteScanCoordinator {
           status.status == 'interrupted' ||
           status.sourceState == 'WAITING_RETRY' ||
           status.sourceState == 'PAUSED') {
-        _recoveringSources.add(source.id);
+        _completedAt.remove(source.id);
+        _lastCompleted.remove(source.id);
+        _recoveryModes[source.id] =
+            status.status == 'interrupted' && status.mode == 'incremental'
+            ? 'incremental'
+            : 'full';
       }
     }
   }
@@ -467,7 +473,9 @@ class RemoteScanCoordinator {
                       session: session,
                     ).then<void>((_) {}, onError: (_) {}),
                   );
-                } else if (restored?.status == 'interrupted' && !source.remoteOnly) {
+                } else if (restored?.status == 'interrupted' &&
+                    !source.remoteOnly &&
+                    _automaticEnabled()) {
                   unawaited(
                     ensureForSession(source, session)
                         .then<void>((_) {}, onError: (_) {}),
@@ -545,10 +553,16 @@ class RemoteScanCoordinator {
         _clock().difference(completedAt) < _debounce) {
       return Future.value(completed);
     }
-    final recovering = _recoveringSources.remove(source.id);
-    final mode = recovering
-        ? 'full'
-        : (_observedSources.contains(source.id) ? 'incremental' : 'full');
+    final restored = _statuses[source.id]?.value;
+    if (restored != null &&
+        (restored.status == 'paused' ||
+            (restored.sourceState == 'PAUSED' &&
+                restored.status != 'interrupted'))) {
+      return Future.value(restored);
+    }
+    // A rejected start can replace the UI state before a worker exists.
+    final mode = _recoveryModes[source.id] ??
+        (_observedSources.contains(source.id) ? 'incremental' : 'full');
     return _startShared(
       source,
       session,
@@ -740,6 +754,7 @@ class RemoteScanCoordinator {
     future = startFuture
         .then<RemoteScanStatus>(
           (status) {
+            _recoveryModes.remove(source.id);
             if (_isSuccessfulTerminalStatus(status.status)) {
               _observedSources.add(source.id);
             } else if (!_isActiveScanStatus(status.status)) {

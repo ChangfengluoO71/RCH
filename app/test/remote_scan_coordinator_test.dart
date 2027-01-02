@@ -858,6 +858,110 @@ void main() {
     );
   });
 
+  test('reopening a source preserves an explicit pause', () async {
+    final coordinator = RemoteScanCoordinator(
+      statusCall: (_) async => const RemoteScanStatus(
+        sourceId: 'paused',
+        status: 'paused',
+        mode: 'incremental',
+        generation: 9,
+      ),
+      start: ({required source, required session, required rootPath, required mode}) async {
+        throw StateError('unexpected automatic start');
+      },
+    );
+    addTearDown(coordinator.dispose);
+    final source = BookSource(id: 'paused', type: 'sftp', name: 'test', path: '/');
+    await coordinator.restoreStatuses([source]);
+    final result = await coordinator.ensureForSession(source, BigInt.two);
+    expect(result.status, 'paused');
+  });
+
+  test('interrupted incremental resumes despite a worker-pause ledger', () async {
+    final requested = <String>[];
+    final coordinator = RemoteScanCoordinator(
+      statusCall: (_) async => const RemoteScanStatus(
+        sourceId: 'killed', status: 'interrupted', mode: 'incremental',
+        sourceState: 'PAUSED', generation: 5,
+      ),
+      start: ({required source, required session, required rootPath, required mode}) async {
+        requested.add(mode);
+        return RemoteScanStatus(
+          sourceId: source.id, status: 'complete', mode: mode, generation: 5,
+        );
+      },
+    );
+    addTearDown(coordinator.dispose);
+    final source = BookSource(id: 'killed', type: 'webdav', name: 'test', path: '/');
+    await coordinator.restoreStatuses([source]);
+    final result = await coordinator.ensureForSession(source, BigInt.two);
+    expect(result.status, 'complete');
+    expect(requested, ['incremental']);
+  });
+
+  test('a rejected start preserves interrupted incremental recovery', () async {
+    final requested = <String>[];
+    final coordinator = RemoteScanCoordinator(
+      statusCall: (_) async => const RemoteScanStatus(
+        sourceId: 'resume', status: 'interrupted', mode: 'incremental', generation: 4,
+      ),
+      start: ({required source, required session, required rootPath, required mode}) async {
+        requested.add(mode);
+        if (requested.length == 1) throw StateError('session unavailable');
+        return RemoteScanStatus(
+          sourceId: source.id, status: 'complete', mode: mode, generation: 4,
+        );
+      },
+    );
+    addTearDown(coordinator.dispose);
+    final source = BookSource(id: 'resume', type: 'sftp', name: 'test', path: '/');
+    await coordinator.restoreStatuses([source]);
+    final first = await coordinator.ensureForSession(source, BigInt.one);
+    expect(first.status, 'failed');
+    final second = await coordinator.ensureForSession(source, BigInt.two);
+    expect(second.status, 'complete');
+    expect(requested, ['incremental', 'incremental']);
+  });
+
+  for (final savedMode in ['incremental', 'full']) {
+    test('interrupted $savedMode scan keeps its mode after restart', () async {
+      final modes = <String>[];
+      final coordinator = RemoteScanCoordinator(
+        statusCall: (_) async => RemoteScanStatus(
+          sourceId: 'interrupted',
+          status: 'interrupted',
+          mode: savedMode,
+          generation: 7,
+        ),
+        start:
+            ({
+              required source,
+              required session,
+              required rootPath,
+              required mode,
+            }) async {
+              modes.add(mode);
+              return RemoteScanStatus(
+                sourceId: source.id,
+                status: 'complete',
+                mode: mode,
+                generation: 8,
+              );
+            },
+      );
+      addTearDown(coordinator.dispose);
+      final source = BookSource(
+        id: 'interrupted',
+        type: 'sftp',
+        name: 'recover',
+        path: '/',
+      );
+      await coordinator.restoreStatuses([source]);
+      await coordinator.ensureForSession(source, BigInt.two);
+      expect(modes, [savedMode]);
+    });
+  }
+
   test(
     'persisted running status restarts after a new provider session succeeds',
     () async {

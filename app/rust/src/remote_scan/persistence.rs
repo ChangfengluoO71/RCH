@@ -2614,6 +2614,14 @@ pub fn commit_listing_page_fenced(
         "DELETE FROM remote_scan_dir_progress WHERE source_id=?1 AND generation=?2 AND logical_path=?3",
         params![source_id, generation, &normalized],
     )?;
+    // A foreground focus can queue a second copy while the live worker
+    // lists this path. Retire only that unpaged copy on successful commit.
+    tx.execute(
+        "DELETE FROM remote_scan_pending WHERE source_id=?1 AND generation=?2
+         AND logical_path=?3 AND session_epoch=?4 AND cursor IS NULL AND resumed_pages=0
+           AND incremental=0 AND force_recheck=0",
+        params![source_id, generation, &normalized, session_epoch],
+    )?;
     // A retry/auth pause records a waiting_retry directory row; a later
     // successful complete re-list resolves it. Leaving it behind would block
     // finalize forever because finalize counts every non-failed dir_task row.

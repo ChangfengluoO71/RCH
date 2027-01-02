@@ -158,14 +158,16 @@ pub fn read_cached_cover(
     drop(stmt);
     drop(conn);
     for (revision, observed_at) in revisions {
-        if let Some(image) = cache::remote_cover_cache_read(
+        match cache::remote_cover_cache_probe(
             source_id,
             asset_id,
             &revision,
             selection_revision,
             profile,
         ) {
-            return Ok(Some(image));
+            Ok(Some(image)) => return Ok(Some(image)),
+            Err(_) => continue, // Inconclusive I/O. Try older revisions without a state change.
+            Ok(None) => {}
         }
         // Missing/corrupt bytes are not a completed cover. Reconcile only the
         // observed ready revision; a late worker, deletion or cancellation

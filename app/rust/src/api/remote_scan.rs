@@ -505,6 +505,9 @@ pub async fn notify_source_session_ready(
     if session == 0 {
         return Err("登录状态已失效".into());
     }
+    if crate::api::source::remote_session_is_registered(session) {
+        remember_live_source_session(&source_id, session);
+    }
     let mut report = RemoteCoverReconcileDto::default();
     // 联网开关关闭时不产生新的网络工作；durable 工作保留，等开关恢复后的下一次事件。
     if !current_cover_fetch_enabled() {
@@ -867,6 +870,16 @@ fn wait_for_provider_budget_decision(
     }
 }
 
+// A newly discovered book can be claimed before its local index is published.
+// Bound this retry to the local lookup. Provider NotFound remains terminal.
+fn cover_metadata_failure(attempt: i64) -> RemoteScanError {
+    if attempt < 3 {
+        RemoteScanError::TransientNetwork("cover_metadata_pending".into())
+    } else {
+        RemoteScanError::NotFound
+    }
+}
+
 fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
     let source_type = db::get().lock().ok().and_then(|conn| {
         conn.query_row(
@@ -1060,7 +1073,7 @@ fn run_remote_cover_worker(source_id: &str, session: u64, worker_key: &str) {
         // 当作前台请求去抢当前阅读页的许可。
         let fetch = || crate::source::gate::with_priority(RequestPriority::Cover, || {
             cover_source_info(source_id, &logical_path, cover_page)
-                .ok_or(RemoteScanError::NotFound)
+                .ok_or_else(|| cover_metadata_failure(job.attempt))
                 .and_then(|mut info| {
                     // 索引 size 可能因早期"浏览即索引"漏写而为空；这里用远端
                     // stat 补一次，避免封面永久被判 cover_size_missing。
@@ -2007,6 +2020,14 @@ fn error_code(error: &RemoteScanError) -> &'static str {
         RemoteScanError::Provider(message) => provider_failure_code(message),
         RemoteScanError::HttpStatus { .. } => "httpStatus",
     }
+}
+
+/// Recover only a proven incremental run. Explicit full requests and
+/// interrupted snapshots must still take the snapshot path.
+fn recover_incremental(requested: &str, status: Option<&str>, previous: Option<&str>, baseline: bool, resume: bool) -> bool {
+    baseline && previous == Some("Incremental")
+        && ((requested == "incremental" && status == Some("interrupted"))
+            || (resume && matches!(status, Some("interrupted" | "paused" | "WaitingRetry"))))
 }
 
 /// Choose the mode for an automatic/manual start using the last durable
@@ -3251,7 +3272,7 @@ fn refresh_status_counts(
             // for a worker that ended in degraded/failed state.
             if matches!(state.as_str(), "ENUMERATED" | "VERIFIED") && !status.discovery_complete {
                 state.clear();
-            } else if (matches!(state.as_str(), "SCANNING" | "WAITING_RETRY") && !matches!(status.status.as_str(), "running" | "queued" | "pausing" | "cancelling")) || (state == "PAUSED" && matches!(status.status.as_str(), "degraded" | "failed")) {
+            } else if (matches!(state.as_str(), "SCANNING" | "WAITING_RETRY") && !matches!(status.status.as_str(), "running" | "queued" | "pausing" | "cancelling")) || (state == "PAUSED" && matches!(status.status.as_str(), "degraded" | "failed" | "interrupted")) {
                 state.clear();
             } else if state == "WAITING_RETRY" && run.not_before > 0 && run.not_before <= crate::db::now_ms() {
                 state = "SCANNING".into();
@@ -3512,6 +3533,9 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
         &provider_root_for_scan,
     )
     .map_err(|_| "remote session unavailable".to_string())?;
+    if crate::api::source::remote_session_is_registered(config.session) {
+        remember_live_source_session(&config.source_id, config.session);
+    }
     let initial_listing = if resume {
         None
     } else {
@@ -3563,30 +3587,42 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
     let persisted_error = stored.as_ref().and_then(|(_, _, _, _, error)| error.clone());
     let has_full_baseline = persistence::has_full_scan_baseline(&conn, &config.source_id)
         .map_err(|_| "scan baseline unavailable".to_string())?;
+    let previous_run = persistence::scan_run_on(&conn, &config.source_id)
+        .map_err(|_| "scan state unavailable".to_string())?
+        .filter(|run| Some(run.logical_scan_id) == old_generation);
+    let retry_deadline = previous_run.as_ref()
+        .filter(|run| run.state == "WAITING_RETRY" && run.not_before > db::now_ms())
+        .map_or(0, |run| run.not_before);
     let progressive_first_publish = !has_full_baseline;
-    let mode = effective_scan_mode(
-        &config.mode,
-        persisted_status.as_deref(),
-        has_full_baseline,
-        resume,
+    let incremental_recovery = recover_incremental(
+        &config.mode, persisted_status.as_deref(), persisted_mode.as_deref(), has_full_baseline, resume,
     );
+    let mode = if incremental_recovery {
+        "incremental".to_string()
+    } else {
+        effective_scan_mode(
+            &config.mode,
+            persisted_status.as_deref(),
+            has_full_baseline,
+            resume,
+        )
+    };
     // 自动增量只做浅扫（根目录）；每 12 小时或手动刷新才强制整树深扫。
     let deep_sweep_due = mode == "incremental"
         && !config.force_recheck
         && persistence::deep_sweep_due_on(&conn, &config.source_id, &configured_root, db::now_ms())
             .unwrap_or(true);
     let force_recheck = config.force_recheck || deep_sweep_due;
-    let checkpoint = stored.as_ref().and_then(|(_, checkpoint, _, _, _)| checkpoint.clone());
 
     // ---- Stable logical scan id -------------------------------------------
-    // A full scan that was cut off (crash, pause, retry-pause, app exit) is
+    // A resumable scan cut off by process death, pause or retry is
     // continued under the SAME logical scan (generation).  Page data already
     // staged stays in place; only the fencing epoch is rotated to the new
     // runtime session.  A *new* logical scan still copies the finished stage
     // of the previous interrupted/partial scan of the same source so that a
     // deliberate fresh run keeps old progress; this is the legacy path and is
     // bounded to cases where the previous generation was interrupted.
-    let continue_previous = mode == "full"
+    let continue_previous = incremental_recovery || mode == "full"
         && matches!(
             (persisted_status.as_deref(), persisted_mode.as_deref()),
             (Some("interrupted") | Some("paused") | Some("WaitingRetry"), Some("Snapshot"))
@@ -3606,9 +3642,9 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
     // the continuation is refused and a fresh generation is bound instead.
     // Binding the fresh generation into a shadowed local would leave identity,
     // run, worker and terminal writes on different generations (review item).
-    let mut resumed_existing_generation = snapshot_continue;
+    let mut resumed_existing_generation = snapshot_continue && previous_run.is_some();
     let session_epoch;
-    if snapshot_continue {
+    if resumed_existing_generation {
         // Rotate the epoch token to this runtime session (fencing: the old
         // worker's epoch no longer matches the epoch table).  Staged pages,
         // cover stage and the persisted frontier are not touched.
@@ -3639,6 +3675,10 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
             }
         }
     } else {
+        if snapshot_continue {
+            // No matching ledger: never reuse a possibly stale generation.
+            generation = generation.saturating_add(1);
+        }
         session_epoch = persistence::bind_scan_epoch(
             &conn,
             &config.source_id,
@@ -3724,32 +3764,51 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
         }
     }
     // ---- source-level state machine ---------------------------------------
-    // Entering a running state always clears any pause/retry marker; the
-    // resume of a paused scan is only reachable through `remote_scan_resume`
-    // (user action) or `remote_scan_recover_due` (retry deadline), never from
-    // an automatic session trigger.
+    // A process restart must not shorten the provider retry window.
     persistence::set_scan_run_state_on(
         &conn,
         &config.source_id,
         generation,
-        "SCANNING",
-        None,
-        0,
-        false,
+        if retry_deadline > 0 { "WAITING_RETRY" } else { "SCANNING" },
+        (retry_deadline > 0).then_some("rateLimited"),
+        retry_deadline,
+        retry_deadline > 0,
     ).map_err(|_| "scan state unavailable".to_string())?;
     // Legacy rows (pre-P1 builds, sync imports) have no natural sort key:
     // fill a bounded batch so the indexed parent read orders them the same
     // way as freshly scanned rows.  Remaining rows keep working via the
     // NULL-tolerant ORDER BY and are healed on later starts.
     let _ = persistence::backfill_library_index_sort_keys_on(&conn, &config.source_id);
+    // Count durable jobs, not books. Never include provider paths or credentials.
+    let counts = conn.query_row(
+        "SELECT COUNT(CASE WHEN state='ready' THEN 1 END), COUNT(CASE WHEN state='pending' THEN 1 END)
+         FROM remote_cover_job WHERE source_id=?1",
+        [&config.source_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    );
     drop(conn);
+    if let Ok((ready, pending)) = counts {
+        let reason = if !has_full_baseline { "no_baseline" }
+            else if incremental_recovery { "interrupted_incremental" }
+            else if snapshot_continue { "resume_full" }
+            else if config.mode != mode { "previous_not_successful" }
+            else if deep_sweep_due { "deep_due" }
+            else { "requested" };
+        crate::remote_scan::diag::note(&format!(
+            "rch_scan_v2 requested={} effective={mode} reason={reason} generation={generation} baseline={} deep={} ready={ready} pending={pending}",
+            config.mode, u8::from(has_full_baseline), u8::from(force_recheck),
+        ));
+    }
     let token = CancellationToken::new();
     let status = RemoteScanStatusDto {
         source_id: config.source_id.clone(),
         status: "running".into(),
         mode: mode.clone(),
         generation,
-        checkpoint: checkpoint.clone(),
+        // A fresh generation never inherits a previous scan checkpoint.
+        checkpoint: stored.as_ref()
+            .filter(|(old, ..)| snapshot_continue && *old == generation)
+            .and_then(|(_, checkpoint, ..)| checkpoint.clone()),
         last_success_at: None,
         error_code: None,
         processed: 0,
@@ -3807,6 +3866,19 @@ fn start_job(config: StartConfig, resume: bool) -> std::result::Result<RemoteSca
     let root = initial_scan_path(&job.config.root_path);
     std::thread::spawn(move || {
         let _completion = ScanCompletionGuard(Arc::clone(&job.completion));
+        if retry_deadline > 0 {
+            wait_until_or_nudge(&token, &job.config.source_id, retry_deadline);
+            if token.is_cancelled() {
+                finalize_worker_outcome(&job, generation, &session_epoch, Err(RemoteScanError::Cancelled));
+                return;
+            }
+            let saved = db::get().lock().ok().and_then(|conn|
+                persistence::set_scan_run_state_fenced(&conn, &job.config.source_id, generation, &session_epoch, "SCANNING", None, 0, false).ok());
+            if saved.is_none() {
+                finalize_worker_outcome(&job, generation, &session_epoch, Err(RemoteScanError::Io("scan_state_failed".into())));
+                return;
+            }
+        }
         let sink_impl = Arc::new(
             SqliteScanSink::new(job.config.session, progressive_first_publish)
                 .with_source(&job.config.source_id),
@@ -4197,7 +4269,7 @@ pub fn remote_scan_status(source_id: String) -> Option<RemoteScanStatusDto> {
             let persisted_mode: String = row.get(1)?;
             Ok(RemoteScanStatusDto {
                 source_id: source_id.clone(),
-                status: match persisted_status.as_str() { "Succeeded" => "complete", "Running" => "running", _ => "degraded" }.into(),
+                status: match persisted_status.as_str() { "Succeeded" => "complete", "Running" => "running", "interrupted" => "interrupted", _ => "degraded" }.into(),
                 mode: if persisted_mode == "Incremental" { "incremental" } else { "full" }.into(),
                 generation: row.get(2)?, checkpoint: row.get(3)?, last_success_at: row.get(4)?, error_code: row.get(5)?, processed: 0, total: 0,
                 listing_phase: "pending".into(), directories_checked: 0,
@@ -4227,7 +4299,10 @@ pub fn remote_scan_status(source_id: String) -> Option<RemoteScanStatusDto> {
         .ok()
         .flatten();
     if let Some(durable_status) = durable_status {
-        status.status = durable_status;
+        // Startup recovery updates scan_state before the old config is replaced.
+        if status.status != "interrupted" {
+            status.status = durable_status;
+        }
     }
     // Older versions only persisted `Succeeded`/`Incremental` and therefore
     // cannot prove that a complete full-tree baseline ever existed.  Surface
@@ -4303,17 +4378,41 @@ pub fn nudge_running_scan(source_id: &str) {
 
 /// Per-source notify handle used by the running scan worker to sleep between
 /// directory passes until a retry deadline OR until a focus push wakes it.
+/// Sessions are process-local: never resume a scan from a persisted token.
+static LIVE_SOURCE_SESSIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn live_source_sessions() -> &'static Mutex<HashMap<String, u64>> {
+    LIVE_SOURCE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_live_source_session(source_id: &str, session: u64) {
+    if session != 0 {
+        live_source_sessions()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(source_id.to_string(), session);
+    }
+}
+
+/// Return a currently registered session only when this source owns it.
+fn live_source_session(source_id: &str) -> Option<u64> {
+    let session = live_source_sessions()
+        .lock()
+        .ok()?
+        .get(source_id)
+        .copied()?;
+    (session != 0 && crate::api::source::remote_session_is_registered(session))
+        .then_some(session)
+}
+
 fn running_scan_wakes() -> &'static Mutex<HashMap<String, Arc<Condvar>>> {
     static WAKES: OnceLock<Mutex<HashMap<String, Arc<Condvar>>>> = OnceLock::new();
     WAKES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Application-level recovery: called by the startup/coordinator flow with
-/// the live session of each source.  Non-blocking: starts a worker only when
-/// the source is WAITING_RETRY (deadline passed, or the provider window is
-/// due) or PAUSED *by retry*, and never resumes a user pause.
+/// Restore a waiting worker even before its deadline. The worker waits
+/// outside the database lock before issuing directory requests.
 pub fn remote_scan_recover_due(source_id: String, session: u64) -> bool {
-    let now = db::now_ms();
     let due: Option<(String, i64, String, String)> = db::get()
         .lock()
         .ok()
@@ -4339,12 +4438,13 @@ pub fn remote_scan_recover_due(source_id: String, session: u64) -> bool {
     let Some((state, not_before, source_type, root_path)) = due else {
         return false;
     };
-    if state != "WAITING_RETRY" || not_before <= 0 || not_before > now {
+    if state != "WAITING_RETRY" || not_before <= 0 {
         return false;
     }
     if session == 0 || !crate::api::source::remote_session_is_registered(session) {
         return false;
     }
+    remember_live_source_session(&source_id, session);
     if jobs().lock().unwrap().contains_key(&source_id) {
         return false;
     }
@@ -4363,9 +4463,8 @@ pub fn remote_scan_recover_due(source_id: String, session: u64) -> bool {
     .is_ok()
 }
 
-/// Wait until `unix_ms` while holding no database lock.  The wait is sliced
-/// (30 s) so a cancellation or app exit is observed promptly; the pending
-/// stage is reloaded on every slice so an earlier stop request is honoured.
+/// Wait until `unix_ms` while holding no database lock.
+/// Bound cancellation latency below the 10 s stop timeout even without a nudge.
 fn wait_until_or_nudge(cancel: &CancellationToken, source_id: &str, unix_ms: i64) {
     let cond = running_scan_wakes()
         .lock()
@@ -4376,7 +4475,7 @@ fn wait_until_or_nudge(cancel: &CancellationToken, source_id: &str, unix_ms: i64
     let mut guard = running_scan_wakes().lock().unwrap();
     while !cancel.is_cancelled() && db::now_ms() < unix_ms {
         let remaining = (unix_ms - db::now_ms()).max(0) as u64;
-        let slice = remaining.min(30_000);
+        let slice = remaining.min(250);
         if slice == 0 {
             break;
         }
@@ -4439,30 +4538,37 @@ pub fn remote_scan_resume(source_id: String) -> std::result::Result<(), String> 
             .control
             .try_lock()
             .map_err(|_| "scan control unavailable or busy")?;
-        let config = job.config.clone();
+        let mut config = job.config.clone();
         drop(_control);
+        // Same-process reconnect: prefer the live session currently owned by
+        // this source; keep the original only while it is still registered.
+        let old_session = config.session;
+        config.session = live_source_session(&config.source_id)
+            .or_else(|| {
+                (old_session != 0
+                    && crate::api::source::remote_session_is_registered(old_session))
+                    .then_some(old_session)
+            })
+            .ok_or_else(|| "remote session unavailable".to_string())?;
         return start_job(config, true).map(|_| ());
     }
-    // The job table is empty after an app restart: resume the source identity
-    // from the database.  The runtime session is the one last bound to this
-    // source's scan epoch (the startup session warm-up registers it); the
-    // logical scan id stays the same and only the epoch rotates.
-    let (source_type, root_path, session): (String, String, u64) = db::get()
+    // The job table is empty after an app restart. The session token stored
+    // in the epoch belongs to the previous process: a new process may have
+    // no such id or may have assigned it to a different source. Use only the
+    // live session registered for this source in the current process.
+    let (source_type, root_path): (String, String) = db::get()
         .lock()
         .map_err(|_| "scan state unavailable".to_string())?
         .query_row(
-            "SELECT s.type, COALESCE(s.path,'/'), COALESCE((SELECT MAX(e.session_token)
-                FROM remote_scan_epoch e WHERE e.source_id=s.id),0)
-             FROM book_sources s WHERE s.id=?1 AND s.deleted=0",
+            "SELECT type, COALESCE(path,'/') FROM book_sources WHERE id=?1 AND deleted=0",
             [&source_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as u64)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|_| "scan state unavailable".to_string())?
         .ok_or_else(|| "scan job not found".to_string())?;
-    if session == 0 {
-        return Err("remote session unavailable".into());
-    }
+    let session = live_source_session(&source_id)
+        .ok_or_else(|| "remote session unavailable".to_string())?;
     start_job(
         StartConfig {
             source_type,
@@ -7276,6 +7382,222 @@ mod p2_stop_contract_tests {
     }
 
     #[test]
+    fn swipe_completed_focus_does_not_replay_root() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("focus-complete");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let (source, epoch) = seed_partial_scan(&ns, 9511);
+        let conn = db::get().lock().unwrap();
+        assert!(persistence::push_directory_front_on(&conn, &source, "/").unwrap());
+        assert_eq!(persistence::pending_task_count(&conn, &source, 1).unwrap(), 2);
+        persistence::commit_listing_page_fenced(
+            &conn, &source, "/", &[], 1, &epoch, "end", None,
+            &crate::remote_scan::model::RemoteAssetKind::ContainerDir,
+            true, true, true, false, false, false,
+        ).unwrap();
+        assert_eq!(persistence::pending_task_count(&conn, &source, 1).unwrap(), 1);
+        let later = persistence::take_pending_task(&conn, &source, 1).unwrap().unwrap();
+        assert_eq!(later.cursor.as_deref(), Some("later-cursor"));
+        let forced = ScanDirectoryTask::new(&source, "/forced", 1)
+            .with_session_epoch(epoch.clone()).incremental().force_recheck();
+        persistence::store_pending_task(&conn, &forced).unwrap();
+        persistence::commit_listing_page_fenced(
+            &conn, &source, "/forced", &[], 1, &epoch, "forced", None,
+            &crate::remote_scan::model::RemoteAssetKind::ContainerDir,
+            true, false, true, false, false, false,
+        ).unwrap();
+        let pending = persistence::take_pending_task(&conn, &source, 1).unwrap().unwrap();
+        assert!(pending.force_recheck && pending.incremental);
+    }
+
+    #[test]
+    fn swipe_local_metadata_gap_retries_but_remote_missing_stays_terminal() {
+        use crate::remote_scan::cover_model::CoverJobState;
+        for attempt in 1..=2 {
+            let (state, _, delay) = cover_job_failure_state(&cover_metadata_failure(attempt), attempt);
+            assert_eq!(state, CoverJobState::RetryWait);
+            assert_eq!(delay, Some(1000 << attempt));
+        }
+        for (error, attempt) in [(cover_metadata_failure(3), 3), (RemoteScanError::NotFound, 1)] {
+            let (state, code, delay) = cover_job_failure_state(&error, attempt);
+            assert_eq!(state, CoverJobState::Failed);
+            assert_eq!(code.as_deref(), Some("notFound"));
+            assert_eq!(delay, None);
+        }
+    }
+
+    #[test]
+    fn swipe_hot_resume_after_reconnect_uses_current_session() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("swipe-resume-hot");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let (source, _epoch) = seed_partial_scan(&ns, 9301);
+        let job = p2_job(&source, 9301);
+        persist_stop(&job, "paused").expect("pause commits");
+        {
+            let mut status = job.status.lock().unwrap();
+            status.status = "paused".into();
+            status.error_code = Some("paused".into());
+        }
+        *job.completion.state.lock().unwrap() = Some(true);
+        jobs().lock().unwrap().insert(source.clone(), Arc::clone(&job));
+        // Reconnect in the same process: the old token is gone and the source
+        // now owns a new live session.
+        crate::api::source::register_test_webdav_session(9302);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(notify_source_session_ready(source.clone(), 9302)).unwrap();
+        assert_eq!(remote_scan_resume(source.clone()), Ok(()));
+        {
+            let conn = db::get().lock().unwrap();
+            let (token, generation): (i64, i64) = conn.query_row(
+                "SELECT session_token,generation FROM remote_scan_epoch WHERE source_id=?1 AND generation=1",
+                [&source], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(token, 9302);
+            assert_eq!(generation, 1);
+        }
+        if let Some(current) = jobs().lock().unwrap().remove(&source) {
+            current.token.cancel();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while current.completion.state.lock().ok().and_then(|s| *s) != Some(true) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        crate::api::source::unregister_test_webdav_session(9302);
+    }
+
+    #[test]
+    fn swipe_cold_resume_uses_current_source_session_not_persisted_token() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("swipe-resume-live");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-source");
+        {
+            let conn = db::get().lock().unwrap();
+            conn.execute("INSERT INTO book_sources(id,type,name,path,fingerprint) VALUES(?1,'webdav','fixture','/',?2)", params![&source, format!("{ns}-fp")]).unwrap();
+            persistence::mark_full_scan_succeeded(&conn, &source, 0).unwrap();
+            persistence::bind_scan_epoch(&conn, &source, 1, "/", 9102).unwrap();
+            conn.execute("INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'paused','Incremental',1)", [&source]).unwrap();
+            conn.execute("INSERT INTO remote_scan_config(source_id,source_type,root_path,mode,generation,status,updated_at) VALUES(?1,'webdav','/','incremental',1,'paused',1)", [&source]).unwrap();
+            persistence::set_scan_run_state_on(&conn, &source, 1, "PAUSED", Some("paused"), 0, false).unwrap();
+        }
+        crate::api::source::register_test_webdav_session(9103);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(notify_source_session_ready(source.clone(), 9103)).unwrap();
+        assert_eq!(remote_scan_resume(source.clone()), Ok(()));
+        let conn = db::get().lock().unwrap();
+        let (epoch, token): (String, i64) = conn.query_row("SELECT session_epoch,session_token FROM remote_scan_epoch WHERE source_id=?1 AND generation=1", [&source], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(token, 9103);
+        assert!(!epoch.is_empty());
+        drop(conn);
+        if let Some(job) = jobs().lock().unwrap().remove(&source) {
+            job.token.cancel();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while job.completion.state.lock().ok().and_then(|s| *s) != Some(true) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        crate::api::source::unregister_test_webdav_session(9103);
+    }
+
+    #[test]
+    fn swipe_cold_resume_refuses_session_owned_by_another_source() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("swipe-resume-foreign");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let source = format!("{ns}-source");
+        let other = format!("{ns}-other");
+        {
+            let conn = db::get().lock().unwrap();
+            conn.execute("INSERT INTO book_sources(id,type,name,path,fingerprint) VALUES(?1,'webdav','fixture','/',?2)", params![&source, format!("{ns}-fp")]).unwrap();
+            persistence::mark_full_scan_succeeded(&conn, &source, 0).unwrap();
+            persistence::bind_scan_epoch(&conn, &source, 1, "/", 9202).unwrap();
+            conn.execute("INSERT INTO remote_scan_state(source_id,status,mode,generation) VALUES(?1,'paused','Incremental',1)", [&source]).unwrap();
+            conn.execute("INSERT INTO remote_scan_config(source_id,source_type,root_path,mode,generation,status,updated_at) VALUES(?1,'webdav','/','incremental',1,'paused',1)", [&source]).unwrap();
+            persistence::set_scan_run_state_on(&conn, &source, 1, "PAUSED", Some("paused"), 0, false).unwrap();
+        }
+        crate::api::source::register_test_webdav_session(9202);
+        remember_live_source_session(&other, 9202);
+        assert_eq!(remote_scan_resume(source.clone()), Err("remote session unavailable".into()));
+        assert!(!jobs().lock().unwrap().contains_key(&source));
+        let conn = db::get().lock().unwrap();
+        let token: i64 = conn.query_row("SELECT session_token FROM remote_scan_epoch WHERE source_id=?1 AND generation=1", [&source], |r| r.get(0)).unwrap();
+        assert_eq!(token, 9202);
+        crate::api::source::unregister_test_webdav_session(9202);
+    }
+
+    #[test]
+    fn swipe_retry_wait_respects_deadline_and_cancellation() {
+        let token = CancellationToken::new();
+        let deadline = db::now_ms() + 80;
+        wait_until_or_nudge(&token, "swipe-test", deadline);
+        assert!(db::now_ms() >= deadline);
+        let worker = token.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait_until_or_nudge(&worker, "swipe-test", db::now_ms() + 60_000);
+            tx.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        token.cancel();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn swipe_incremental_requires_matching_baseline_and_previous_mode() {
+        let interrupted = Some("interrupted");
+        let inc = Some("Incremental");
+        assert!(recover_incremental("incremental", interrupted, inc, true, false));
+        assert!(!recover_incremental("full", interrupted, inc, true, false));
+        assert!(!recover_incremental("incremental", interrupted, inc, false, false));
+        assert!(!recover_incremental("incremental", interrupted, Some("Snapshot"), true, false));
+        for state in ["Failed", "Cancelled", "paused", "Running", "WaitingRetry"] {
+            assert!(!recover_incremental("incremental", Some(state), inc, true, false));
+        }
+        assert!(recover_incremental("full", Some("paused"), inc, true, true));
+    }
+
+    #[test]
+    fn swipe_incremental_preserves_cursor_across_twenty_session_changes() {
+        let _guard = crate::test_globals::db_test_lock();
+        let ns = crate::test_globals::namespace("swipe-incremental");
+        let _rows = crate::test_globals::ScopedRows::new(&ns);
+        let (source, _) = seed_partial_scan(&ns, 7);
+        {
+            let conn = db::get().lock().unwrap();
+            persistence::mark_full_scan_succeeded(&conn, &source, 0).unwrap();
+            for sql in [
+                "UPDATE remote_scan_state SET mode='Incremental' WHERE source_id=?1",
+                "UPDATE remote_scan_config SET mode='incremental' WHERE source_id=?1",
+                "UPDATE remote_scan_dir_progress SET incremental=1,force_recheck=1 WHERE source_id=?1",
+                "UPDATE remote_scan_pending SET incremental=1,force_recheck=1 WHERE source_id=?1",
+            ] {
+                assert_eq!(conn.execute(sql, [&source]).unwrap(), 1);
+            }
+        }
+        for session in 8..28 {
+            {
+                let conn = db::get().lock().unwrap();
+                assert!(persistence::recover_interrupted_scan(&conn, &source).unwrap());
+            }
+            let status = remote_scan_status(source.clone()).unwrap();
+            assert_eq!(status.status, "interrupted");
+            assert_eq!(status.mode, "incremental");
+            assert_eq!(status.generation, 1);
+            let conn = db::get().lock().unwrap();
+            assert!(persistence::has_full_scan_baseline(&conn, &source).unwrap());
+            let epoch = persistence::advance_logical_scan_on(&conn, &source, 1, "/", session).unwrap().unwrap();
+            persistence::rebind_resumed_epoch_on(&conn, &source, 1, &epoch).unwrap();
+            let tasks = persistence::rebuild_resume_frontier_on(&conn, &source, 1, &epoch, "/", &status.mode, false).unwrap();
+            let root = tasks.iter().find(|t| t.logical_path == "/").unwrap();
+            assert!(root.incremental && root.force_recheck);
+            assert_eq!(root.cursor.as_deref(), Some("cursor-next"));
+            assert_eq!(root.resumed_pages, 1);
+        }
+    }
+
+    #[test]
     fn pause_stop_keeps_progress_and_resume_continues_from_durable_cursor() {
         let _guard = crate::test_globals::db_test_lock();
         let ns = crate::test_globals::namespace("p2-stop-pause");
@@ -7814,6 +8136,16 @@ mod p2_stop_contract_tests {
                     let stage: i64 = conn.query_row("SELECT COUNT(*) FROM remote_scan_listing_stage WHERE source_id=?1", [&source], |r| r.get(0)).unwrap();
                     assert_eq!(stage, 0, "terminal function must NOT have entered finalize/publish");
                     assert!(persistence::finalize_scan_fenced(&conn, &source, 1, &epoch, "/", "full", None, None).is_err(), "interrupted error must not finalize as PARTIAL");
+                }
+                {
+                    jobs().lock().unwrap().remove(&source);
+                    let cold = remote_scan_status(source.clone()).expect("interrupted DTO after process exit");
+                    assert_eq!(cold.status, "interrupted");
+                    assert_eq!(cold.source_state, "", "an interrupted worker is not a user pause");
+                    jobs().lock().unwrap().insert(source.clone(), Arc::clone(&job));
+                }
+                {
+                    let conn = db::get().lock().unwrap();
                     let epoch2 = persistence::advance_logical_scan_on(&conn, &source, 1, "/", 8).unwrap().unwrap();
                     persistence::rebind_resumed_epoch_on(&conn, &source, 1, &epoch2).unwrap();
                     let tasks = persistence::rebuild_resume_frontier_on(&conn, &source, 1, &epoch2, "/", "full", false).unwrap();

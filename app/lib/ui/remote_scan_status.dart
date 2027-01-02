@@ -113,7 +113,7 @@ class RemoteScanStatusPanel extends StatelessWidget {
               '${state.discoveryComplete ? '' : '，仍在发现'}';
     final label = currentRound ? '本轮封面' : '封面';
     final summary = scanning
-        ? '本轮尚未发现漫画'
+        ? (state.mode == 'incremental' ? '正在核对目录，已有漫画仍可查看' : '本轮尚未发现漫画')
         : '$label：可用 ${state.availableBooks} / 共 ${state.discoveredBooks} 本';
     final cover =
         '$summary，'
@@ -251,7 +251,7 @@ class RemoteScanStatusPanel extends StatelessWidget {
             ? '部分目录扫描失败（${state.failedDirectories} 个目录）'
             : '部分完成';
       case 'ENUMERATED':
-        return '本轮扫描结束，未验证全量一致性';
+        return '本轮目录扫描已完成';
       case 'VERIFIED':
         return '已验证完整';
       case 'BLOCKED':

@@ -348,6 +348,26 @@ pub fn remote_cover_cache_read(
     selection_revision: &str,
     profile: &str,
 ) -> Option<(Vec<u8>, u32, u32)> {
+    remote_cover_cache_probe(
+        source_id,
+        asset_id,
+        content_revision,
+        selection_revision,
+        profile,
+    )
+    .ok()
+    .flatten()
+}
+
+/// Only Ok(None) proves absence or invalid bytes. I/O failures preserve ready state.
+pub(crate) fn remote_cover_cache_probe(
+    source_id: &str,
+    asset_id: &str,
+    content_revision: &str,
+    selection_revision: &str,
+    profile: &str,
+) -> std::io::Result<Option<(Vec<u8>, u32, u32)>> {
+    use std::io::{ErrorKind, Read};
     let path = CacheDir::Cover.path().join(remote_cover_cache_key(
         source_id,
         asset_id,
@@ -355,22 +375,30 @@ pub fn remote_cover_cache_read(
         selection_revision,
         profile,
     ));
-    let length = std::fs::metadata(&path).ok()?.len();
-    if length < 8 || length > (8 + 16 * 1024 * 1024) as u64 {
-        return None;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
     }
-    let data = std::fs::read(path).ok()?;
-    if data.len() < 8 {
-        return None;
+    let length = meta.len();
+    if !(8..=8 + 16 * 1024 * 1024).contains(&length) {
+        return Ok(None);
     }
-    let width = u32::from_le_bytes(data[0..4].try_into().ok()?);
-    let height = u32::from_le_bytes(data[4..8].try_into().ok()?);
-    let expected = usize::try_from(width)
-        .ok()?
-        .checked_mul(usize::try_from(height).ok()?)?
-        .checked_mul(4)?;
-    let rgba = data.get(8..)?.to_vec();
-    (rgba.len() == expected).then_some((rgba, width, height))
+    let mut header = [0; 8];
+    file.read_exact(&mut header)?;
+    let width = u32::from_le_bytes(header[..4].try_into().unwrap());
+    let height = u32::from_le_bytes(header[4..].try_into().unwrap());
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels.checked_mul(4) != Some(length - 8) {
+        return Ok(None);
+    }
+    let mut rgba = vec![0; (length - 8) as usize];
+    file.read_exact(&mut rgba)?;
+    Ok(Some((rgba, width, height)))
 }
 
 #[allow(clippy::too_many_arguments)]

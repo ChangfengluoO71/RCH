@@ -4,70 +4,16 @@ on:
     branches: ['rc/0.7.9-2']
 permissions:
   contents: read
+  actions: read
 jobs:
-  build-android:
-    name: Build signed Android candidate
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: app
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          # 2026-09-21：Rust 工程在 app/rust（仓库根没有 Cargo.toml）。浮动的 @v1 action
-          # 新版本会让 rust-cache 在**仓库根**探测 workspace 并调用 cargo ⇒
-          # "could not find Cargo.toml（仓库根）D:\RCH\RCH" 直接让 Flutter Analyze job 失败。
-          # 显式声明 workspace 路径后不再依赖它在根目录探测。
-          cache-workspaces: app/rust
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
-
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: '3.44'
-
-      - name: Flutter pub get
-        run: flutter pub get
-
-      - name: Flutter pub get (cargokit)
-        run: dart pub get
-        working-directory: app/rust_builder/cargokit/build_tool
-
-      - name: Configure release signing
-        shell: bash
-        env:
-          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
-          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > android/upload-keystore.jks
-            printf 'storeFile=upload-keystore.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
-              "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > android/key.properties
-            echo "release signing configured"
-          else
-            echo "::error::RELEASE_KEYSTORE_B64 未配置，发布包必须使用正式签名，请先在仓库 Secrets 中配置"
-            exit 1
-          fi
-      - name: Build candidate
-        run: flutter build apk --release --split-per-abi --build-name=0.7.9-rc.2 --build-number=100710
-      - uses: actions/upload-artifact@v4
-        with:
-          name: candidate
-          path: app/build/app/outputs/flutter-apk/app-*-release.apk
-          if-no-files-found: error
-          retention-days: 7
   upgrade:
     runs-on: ubuntu-latest
-    needs: build-android
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: candidate
+          run-id: 53250086501
+          github-token: ${{ github.token }}
       - name: Verify published baseline and candidate signers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -78,12 +24,15 @@ jobs:
           echo 'a86d918c8d3d09c32f7283ab3001aaaae3b10447ea66b9f499938b9b31136a30  baseline/app-arm64-v8a-release.apk' | sha256sum --check
           echo 'eeedfa8756b9b7489dafa11b0f78567a4319655c62a9095e6c557b633526adea  baseline/app-armeabi-v7a-release.apk' | sha256sum --check
           echo 'ee67cd8a421d5db41163ed74c43fdc8a78d45a44308011ae66ce50c48633e43a  baseline/app-x86_64-release.apk' | sha256sum --check
-          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          echo '7e17e32dd10788e59b8efbfa0979b0b52adfd5cb4d183525eb6810e472bf7294  app-arm64-v8a-release.apk' | sha256sum --check
+          echo '59715f481819f4440a0d670e547c521faf7ef5fc4d28925432a90ac650ac4ba6  app-armeabi-v7a-release.apk' | sha256sum --check
+          echo '6f5f8dc4e33f53e331552069993d6f0b7c1a8334f8928c70fc13a23e0c836977  app-x86_64-release.apk' | sha256sum --check
+          tools="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           aapt=$(dirname "$tools")/aapt
           cert() { "$tools" verify --print-certs "$1" | sed -n "s/^Signer #1 certificate SHA-256 digest: //p"; }
           pkg() { "$aapt" dump badging "$1" | sed -n "1p"; }
           ref=$(cert baseline/app-arm64-v8a-release.apk)
-          test -n "$ref"
+          test "$ref" = ae58956ba4ee51d9d32bfc4eee26e7598b376085bbbd3df4aab918024e503fc3
           echo "v0.7.9-rc.1 signer $ref"
           for abi in arm64-v8a armeabi-v7a x86_64; do
             file="app-$abi-release.apk"
